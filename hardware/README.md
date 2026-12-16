@@ -142,7 +142,7 @@ flowchart LR
 - DUT는 DUT 호스트 포트나 같은 PC를 통해 이미 GND를 공유하므로 절연의 이득이 작습니다. 배터리로 도는 무선 마우스는 채널 단자 `G`를 마우스 GND에 연결합니다. 특수한 경우를 위해 채널마다 CPC1017N + 220 Ω 자리를 DNP로 둡니다.
 - 단자: 채널당 3핀(A = DUT가 풀업/스캔하는 노드, B = 반대쪽, G = DUT GND). VSW 점퍼로 3.3 V / 5 V DUT 로직을 고릅니다.
 - **감지**: A 노드 → 100k/100k 분압 → TLV3501(+ 0.42 V 기준, 1 MΩ 히스테리시스). DUT 쪽 임계값은 약 0.84 V라 1.8/3.3/5 V 로직에서 모두 동작합니다.
-- **극성**: 공통 GND형(대부분의 마우스 버튼)은 SENSE 엣지가 실제 닫힘 시각입니다. 공통 VCC형은 극성이 반대이므로 웹에서 채널 극성으로 처리합니다. **매트릭스 키보드**는 노드가 행 스캔 때만 LOW가 되므로 첫 SENSE 펄스가 이미 스캔 지연을 포함합니다. 이 경우 아날로그 스위치의 명령(ACT) 시각을 닫힘 시각으로 씁니다(턴온 수십 ns).
+- **극성과 배선**: 채널마다 배선(`gnd`/`vcc`/`matrix`)을 정하고, 펌웨어는 그 배선에서 닫힘(누름)/열림(뗌) 쪽으로 가는 **첫 SENSE 엣지**를 온셋으로 씁니다. 공통 GND형(대부분의 마우스 버튼)은 그 엣지가 실제 닫힘 시각입니다. 공통 VCC형은 극성이 반대입니다. **매트릭스 키보드**는 읽기 선이 스캔 선이 구동될 때만 LOW가 되므로, 누름 온셋은 클로저가 닫힌 뒤 **키보드가 그 키를 볼 수 있는 첫 스캔**이고(`onset_us` = 스캔 대기), 뗌은 노드에서 보이지 않아 클로저 명령 시각을 씁니다. 리드 연결과 한계는 4.4.
 
 ### 2.4 USB
 
@@ -243,7 +243,7 @@ HS 배선(ULPI 12가닥 60 MHz, D+/D− 90 Ω)과 연속된 GND면 때문에 PCB
 
 ## 4. 펌웨어와 웹
 
-### 4.1 펌웨어 골격 (`firmware/h743`, 0.9.0)
+### 4.1 펌웨어 골격 (`firmware/h743`, 0.10.0)
 
 STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = stm32cube`)로 작성했습니다. CI의 `h743` 잡이 `pio run`으로 빌드합니다.
 
@@ -259,10 +259,10 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 | `EMOUT` H-브리지 수동 구동 | 구현(용도 불명) |
 | 구동 출력 가드(SOL_IN, EM IN1/IN2 = TIM1 하드웨어 차단, TIM6 펄스 차단, TIM7 최대 ON 500 ms, 차단 래치) | 구현(실보드 검증 전, 아래 4.1.1 벤치 확인 항목) |
 | DUT 호스트 캡처(ULPI 호스트, HID 열거와 디스크립터 해석, bInterval 폴링, OTG_HS 인터럽트 타임스탬프, 4.3) | 구현(실보드 검증 전, 4.3.6) |
-| `CLICKRUN` 클릭/키 실행(클로저 → SENSE 캡처 → 해당 버튼/키 리포트, 누름과 뗌) | 구현(실보드 검증 전) |
+| `CLICKCH`/`CLICKRUN` 클릭/키 실행(채널 4개까지 채널별 타깃·배선, 번갈아/연속, 클로저 → 배선 방향의 SENSE 엣지 → 해당 버튼/키 리포트, 누름과 뗌, 4.4) | 구현(실보드 검증 전, 4.4.6) |
 
-명령: `STATUS`, `CLOSE/OPEN <ch>`, `PULSE <ch> <ms>`, `SOLRUN <interval> <duration> <count>`(별칭 `EMRUN`), `CLICKRUN <ch> <interval> <hold> <count> <b<n>|k<usage>> [act]`, `EMOUT FWD|REV|OFF`, `HIDMOVE <dx> <dy>`, `HIDCLICK <ms>`, `HSMODE HID|HOST`, `DUTPOLL BINTERVAL|FRAME`, `RPTLOG ON|OFF`, `STOP`. (펌웨어 0.9.0)
-출력: `EV;src=<sense1..4|motion|contact|pcin|sol>;node=<low|high>;t_us=`(`sol` = 솔레노이드 SW 노드, low = 구동 중), `ACT;…`, `SOL;n=;on=;t_us=`(게이트 명령), `EMOUT;…`, `HID;t_us=`, `DUT;…`, `DUTIF;…`, `DUTRATE;…`, `RPT;…`(`RPTLOG ON`일 때만), `RES;…`, `DONE;…`, `STOPPED`, `STATE;…`(`dut=`, `dut_vid`, `dut_pid`, `dut_speed`, `dut_binterval`, `dut_period_us`, `dut_lost`, `dut_resync` 포함), `ERR;…`(가드 동작 시 `ERR;cmd=GUARD;reason=pulse|max_on;trips=<n>`, 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio;irq=<n>`). `STATE;…`에는 `guard_latched`(0이 아니면 구동 거부 중)와 `guard_crit_cyc`(가드가 PRIMASK로 인터럽트를 막은 가장 긴 구간, 400 MHz CPU 사이클)가 붙습니다.
+명령: `STATUS`, `CLOSE/OPEN <ch>`, `PULSE <ch> <ms>`, `SOLRUN <interval> <duration> <count>`(별칭 `EMRUN`), `CLICKCH <ch> <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]`, `CLICKRUN <ch[,ch..]> <interval> <hold> <count> [alt|seq]`(옛 형식 `CLICKRUN <ch> <interval> <hold> <count> <b<n>|k<usage>> [act]`도 받음, `gnd` 배선), `EMOUT FWD|REV|OFF`, `HIDMOVE <dx> <dy>`, `HIDCLICK <ms>`, `HSMODE HID|HOST`, `DUTPOLL BINTERVAL|FRAME`, `RPTLOG ON|OFF`, `STOP`. (펌웨어 0.10.0)
+출력: `EV;src=<sense1..4|motion|contact|pcin|sol>;node=<low|high>;t_us=`(`sol` = 솔레노이드 SW 노드, low = 구동 중), `ACT;…`, `SOL;n=;on=;t_us=`(게이트 명령), `EMOUT;…`, `HID;t_us=`, `DUT;…`, `DUTIF;…`, `DUTRATE;…`, `RPT;…`(`RPTLOG ON`일 때만), `RES;…`, `CLICKCH;…`, `DONE;…`, `STOPPED`, `STATE;…`(`dut=`, `dut_vid`, `dut_pid`, `dut_speed`, `dut_binterval`, `dut_period_us`, `dut_lost`, `dut_resync` 포함), `ERR;…`(가드 동작 시 `ERR;cmd=GUARD;reason=pulse|max_on;trips=<n>`, 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio;irq=<n>`). `STATE;…`에는 `guard_latched`(0이 아니면 구동 거부 중)와 `guard_crit_cyc`(가드가 PRIMASK로 인터럽트를 막은 가장 긴 구간, 400 MHz CPU 사이클)가 붙습니다.
 
 명령 수신: USB 인터럽트가 줄을 4칸 큐에 넣고 메인 루프가 하나씩 처리합니다. `STOP`은 큐를 거치지 않고 인터럽트에서 바로 우선 플래그를 세우므로, 큐가 차 있거나 `STATUS` 등이 처리 대기 중이어도 버려지지 않습니다. 메인 루프는 STOP 확인과 줄 꺼내기를 **한 임계 구역**(`cmdq_next`)에서 하므로, 그 사이에 다른 줄과 STOP이 끼어들 수 없습니다. STOP을 받으면 STOP보다 먼저 받은 줄을 모두 버리고, 상태 플래그와 상관없이 **모든 구동 출력(솔레노이드 게이트, EM OUT IN1/IN2, MARKER)을 무조건 끄고**, 클로저를 모두 열고 HID 클릭을 놓은 뒤 `STOPPED`를 보냅니다. 호스트가 읽지 않아 전송이 실패하면 성공할 때까지 다시 보내며, 그동안 STOP 뒤에 온 줄은 실행하지 않습니다. 실행 중에 `SOLRUN`을 다시 받아도 먼저 솔레노이드를 끄고 시작합니다. 큐가 넘쳐 다른 줄을 버리면 `ERR;cmd=RX;reason=overflow;dropped=<n>`을 보냅니다.
 
@@ -325,10 +325,12 @@ USB VID/PID는 pid.codes VID(0x1209)에 임시 PID 0x0001/0x0002를 썼습니다
 기존 페이지에 H743 어댑터만 추가했습니다.
 - VID 0x1209 / PID 0x0001 포트를 고르면 `h743` 프로토콜로 연결하고, 곧바로 `HSMODE HOST`를 보내 HS 포트를 DUT 호스트로 돌립니다.
 - 'BOARD-HOST CAPTURE · DUT' 패널이 DUT의 VID/PID, 속도(High/Full/Low), bInterval과 그에 따른 폴링 주기, 보드가 잰 리포트 간격(`DUTRATE`의 평균, 최소–최대), 인터페이스 목록, 리포트 손실 수를 보여 줍니다. 결과 제목 아래 연결 기기 줄에도 `DUT VID:PID · 속도 · bInterval`이 나옵니다. 기존 'USB POLLING' 패널은 bInterval로 정한 값과 `DUTRATE`로 잰 값을 씁니다.
-- 측정 종류: 센서(`SOLRUN`), 클릭(`CLICKRUN … b<n>`), 키(`CLICKRUN … k<usage>`). 채널, 타깃(버튼 번호 또는 키 usage, `0x2C`처럼 16진도 가능), 온셋(SENSE 엣지 / 명령 시각), interval, duration(hold), count, DUT 폴링 방식(`DUTPOLL`)을 고릅니다.
+- 측정 종류: 센서(`SOLRUN`), 클릭/키(`CLICKCH` + `CLICKRUN`). 클릭/키는 채널 표에서 채널 1–4를 켜고 채널마다 타깃(L/R/M/BACK/FWD = 버튼 1–5, 또는 키 usage, `0x2C`처럼 16진도 가능), 배선(GND 공통 / VCC 공통 / 매트릭스), 온셋(SENSE 노드 / 명령 시각)을 고릅니다. 채널 순서(번갈아 / 채널별 연속), interval, duration(hold), count(채널당), DUT 폴링 방식(`DUTPOLL`)은 실행 공통입니다. 페이지는 켠 채널마다 `CLICKCH`를 보내고 보드의 `CLICKCH;` 응답을 하나씩 기다린 뒤(명령 큐 4칸이 넘치지 않게) `CLICKRUN`을 보냅니다. `ERR;cmd=CLICKCH`가 오면 실행하지 않습니다.
 - '웹에서 측정 시작' 버튼이 고른 명령(센서 기본값 `SOLRUN 300 150 110`)을 보내고 다시 누르면 `STOP`을 보냅니다. 페이지는 펌웨어의 `STOPPED`를 받은 뒤에만 대기 상태로 돌아갑니다. 2초 안에 응답이 없으면 오류 상태("STOP 확인 없음")를 띄우고 중지 버튼을 그대로 두어 다시 보낼 수 있게 합니다.
 - `RES` 줄을 샘플로 넣으므로 기존 통계, 차트, 표가 그대로 동작합니다. 클릭/키 실행의 `edge=press|release`는 기존 PRESS/RELEASE 패널로 나뉩니다. 플래그가 0이 아닌 행(4.3.4)은 지연값이 없으므로 평균, 표준편차, 중앙값, MAD, 유효 폴링레이트와 차트에서 빼고, 표에는 `FLAG n`으로 표시하며, CSV에는 플래그와 함께 남깁니다.
-- CSV 내보내기는 위 3.6의 형식과 파일 이름으로 씁니다(`b` = `board-host`). 센서 실행은 `m` = `mouse-move-latch` 파일 하나, 클릭/키 실행은 edge마다 파일 하나씩(`m` = `mouse-click-latch-press` / `-release`, `key-latch-press` / `-release`)이며 `duration`은 클로저를 잡고 있는 시간입니다. 유효 폴링레이트 식은 바꾸지 않았습니다(3.7의 주의 그대로).
+- 채널이 둘 이상이면 결과 제목 아래 **결과 채널** 선택(모든 채널 / CH n · 타깃)이 나타나고, PRESS/RELEASE 통계, 차트, 최근 샘플 표가 그 채널만 보여 줍니다. 표의 행 이름은 `CH n 타깃 · #회차`입니다.
+- DUT 패널의 `REPORT LOST · RESYNC` 칸이 `STATE`의 `dut_lost`(잃었을 수 있는 리포트, 플래그 4의 원인)와 `dut_resync`(요청 없이 온 DATA 패킷, DATA 없는 완료: 손실은 아니지만 계속 늘면 USB 경로 점검, 4.3.3)를 보여 줍니다.
+- CSV 내보내기는 위 3.6의 형식과 파일 이름으로 씁니다(`b` = `board-host`). 센서 실행은 `m` = `mouse-move-latch` 파일 하나, 클릭/키 실행은 edge마다 파일 하나씩(`m` = `mouse-click-latch-press` / `-release`, `key-latch-press` / `-release`, 타깃이 버튼이면 click, 키면 key)이며 `duration`은 클로저를 잡고 있는 시간, `count`는 채널당 회수입니다. 채널이 둘 이상인 실행은 채널마다 edge별 파일을 쓰고 이름이 겹치지 않게 모드 뒤에 `-ch<n>`을 붙입니다(예: `…mmouse-click-latch-press-ch2env…`). 본문 `index,latency,flag`의 index는 그 채널의 회차입니다. 유효 폴링레이트 식은 바꾸지 않았습니다(3.7의 주의 그대로).
 
 PC 쪽 네이티브 코드는 없습니다. 선택적으로 웹 페이지가 `event.timeStamp`로 브라우저 이벤트 시각을 함께 기록해 참고값을 보여 줄 수는 있지만, 결과값은 항상 보드 타임스탬프입니다.
 
@@ -376,10 +378,10 @@ RX FIFO를 먼저 비우는 이유: HAL은 채널 인터럽트(HCINT)를 RXFLVL�
 | 모드 | 명령 | 온셋(보드 타이머) | 리포트 조건 | 창(타임아웃) |
 |---|---|---|---|---|
 | 센서 | `SOLRUN <interval> <duration> <count>` | 구동 시작(3.4) 뒤 첫 MOTION 하강(TIM2_CH3 캡처) | X 또는 Y가 0이 아닌 첫 리포트 | 다음 구동까지 |
-| 클릭 | `CLICKRUN <ch> <interval> <hold> <count> b<n>` | 클로저를 닫은(연) 명령 뒤 그 채널 SENSE의 첫 엣지(SENSE1/2 = TIM2 캡처, 3/4 = EXTI). 방향은 보지 않음(공통 GND, 공통 VCC, 매트릭스 모두) | 누름: 그 리포트 뒤 상태에서 버튼 n이 눌림. 뗌: 놓임 | 누름: 클로저를 여는 시점까지(hold). 뗌: 다음 닫음까지 |
-| 키 | `CLICKRUN … k<usage>` (`k4` = A, `k0x2C` = Space) | 같음. `act`를 붙이면 클로저 명령 시각(매트릭스 키보드, 2.3) | 키 usage가 눌림 / 놓임 | 같음 |
+| 클릭 | `CLICKCH <ch> b<n> …` + `CLICKRUN <ch[,ch..]> <interval> <hold> <count> [alt|seq]` | 클로저를 닫은(연) 명령 뒤 그 채널 SENSE에서 **배선이 정한 방향**(닫힘 = `gnd`/`matrix`는 LOW, `vcc`는 HIGH)의 첫 엣지(SENSE1/2 = TIM2 캡처, 3/4 = EXTI). 반대 방향 글리치와 첫 엣지 뒤의 채터는 무시. `act`면 명령 시각. `matrix`의 뗌은 항상 명령 시각(4.4) | 누름: 그 리포트 뒤 상태에서 버튼 n이 눌림. 뗌: 놓임 | 누름: 클로저를 여는 시점까지(hold). 뗌: 다음 닫음까지 |
+| 키 | `CLICKCH <ch> k<usage> …` (`k4` = A, `k0x2C` = Space) | 같음. 매트릭스 키보드는 `matrix` 배선(4.4) | 키 usage가 눌림 / 놓임(부트 6키 배열, NKRO 비트맵, 인터페이스 합침) | 같음 |
 
-- 결과 줄. 센서: `RES;<i>,<latency_us>,<flag>;motion_us=;total_us=;drive=;drive_us=`(3.6과 같음). 클릭/키: `RES;<i>,<latency_us>,<flag>;edge=press|release;onset=sense|act;onset_us=<온셋 − 명령>;total_us=<리포트 − 명령>;target=b1|k4`. latency = 리포트 − 온셋.
+- 결과 줄. 센서: `RES;<i>,<latency_us>,<flag>;motion_us=;total_us=;drive=;drive_us=`(3.6과 같음). 클릭/키: `RES;<i>,<latency_us>,<flag>;edge=press|release;onset=sense|act;onset_us=<온셋 − 명령>;total_us=<리포트 − 명령>;target=b1|k4;ch=<n>`(index = 그 채널의 회차). latency = 리포트 − 온셋.
 - **플래그**: 0 = 리포트를 잡음, 1 = 창 안에 온셋 엣지 없음, 2 = 온셋 뒤 조건에 맞는 리포트 없이 창이 끝남(타임아웃), 3 = 창을 열 때 DUT가 열거되어 있지 않음(0이 아닌 다른 플래그를 덮음), 4 = 온셋과 짝 리포트 사이(짝이 없으면 창 끝까지)에 리포트를 잃었을 수 있음(링 넘침, 3회 전송 오류, babble, STALL, 응답 없는 요청, 담을 수 없어 버린 DATA 패킷), 5 = 온셋 직전에 이미 그 상태(누름 측정인데 이미 눌려 있음, 뗌 측정인데 이미 놓여 있음).
 - 짝짓기는 시각으로만 합니다. 엣지 큐와 리포트 큐를 메인 루프가 시각 순서로 합쳐 꺼내고, 온셋보다 늦은 리포트가 온셋보다 먼저 처리되어도 `match.c`가 보관했다가 온셋이 오면 다시 봅니다.
 - 타임아웃은 큐를 비운 뒤에만 판정합니다(`loop.c`). 메인 루프는 매 회 그 회의 시각(now)까지 찍힌 엣지와 리포트를 개수 제한 없이 모두 넘긴 다음 `ctl_poll(now)`로 창의 끝을 봅니다. 그래서 창 안에서 이미 잡힌 리포트가 큐에 남아 타임아웃(플래그 1, 2)으로 보고되는 일이 없습니다.
@@ -390,6 +392,7 @@ RX FIFO를 먼저 비우는 이유: HAL은 채널 인터럽트(HCINT)를 RXFLVL�
 - `test_hidparse`(`hidparse.c` 그대로): HID 1.11 부록의 부트 마우스와 부트 키보드, 조이스틱과 상대/절대 포인터 혼합 장치(절대 X/Y는 움직임 아님), 리포트 ID와 16비트 X/Y·16버튼·휠·Consumer가 섞인 게이밍 마우스, 12비트 묶음 X/Y, NKRO 비트맵 키보드(실행 병합), 확장 usage·Push/Pop·long item, 잘린 항목·ID 0·짝 없는 Pop·거꾸로 된 범위·벤더 전용 디스크립터, 짧은 리포트, ErrorRollOver, 복합 장치 구성 디스크립터(OUT 엔드포인트, 알트 세팅, 벤더 인터페이스, wTotalLength, mult), bInterval → 주기(HS/FS/LS).
 - `test_match`(`match.c` 그대로): 온셋-리포트 짝짓기, 온셋보다 이른 리포트, 큐 순서가 뒤바뀐 경우, 첫 온셋만 인정, 누름/뗌(상태형), 이미 그 상태(플래그 5)와 그 판정을 뒤집는 리포트, 리포트 손실(짝 전/후, 온셋 전/후, 손실 목록 넘침), 타임아웃(플래그 1, 2).
 - `test_ctl`의 `dut` 그룹(`ctl.c` + `match.c`): `CLICKRUN` 2주기의 누름/뗌 `RES` 줄과 값, 다른 채널 엣지 무시, 온셋 없음, 이미 놓임, `act` 온셋의 키 실행과 뗌 타임아웃, 손실(플래그 4), DUT 없음(플래그 3), 큐 순서가 뒤바뀐 센서 짝짓기, 인자 검사, 누름 창 중 `STOP`. `drain` 그룹(`loop.c`): 창 끝 시점에 SENSE 엣지와 짝 리포트(앞에 리포트 0개 또는 150개)가 아직 큐에 있어도 타임아웃이 아니라 결과가 나옴(예전 순서에서는 플래그 1, 순서만 고치고 64개 제한을 두면 플래그 2).
+- `test_ctl`의 `click` 그룹(`ctl.c` + `match.c` + `hidparse.c`, 리포트는 실제 디코더 `hid_apply`를 거침): 4.4.5.
 - 짝짓기 검사를 빼거나(대기 리포트 재검사, 손실 시각 비교, 이미-그-상태 판정) 키 배열과 비트맵의 처리 순서를 바꾸면 해당 테스트가 실패하는 것을 로컬에서 확인했습니다.
 - `pio run`(CI `h743`)이 `usbh.c`를 포함한 펌웨어 전체를 경고 없이 빌드합니다. `test_usbh`의 HAL은 실제 HAL의 처리 순서를 흉내 낸 것이고, 실제 코어의 타이밍, 8 kHz 지속 폴링, 타임스탬프 오차의 크기는 실보드에서만 확인됩니다(4.3.6의 3, 4).
 
@@ -401,8 +404,72 @@ RX FIFO를 먼저 비우는 이유: HAL은 채널 인터럽트(HCINT)를 RXFLVL�
 4. **타임스탬프 오차**: 분석기의 DATA 패킷 시각과 보드 `RPT` 시각(`RPTLOG ON`)을 공통 기준(MARKER 펄스를 분석기 디지털 입력에)으로 맞춰 비교. 목표는 보통 1 µs 미만, 최악 수 µs, 항상 보드 시각 ≥ 패킷 끝(코드의 불변식은 `test_usbh stamp`가 보지만, 크기는 실측으로만 확정). DWT로 OTG_HS 처리기 실행 시간을 재서 4.3.3의 최악값을 확정.
 5. **우선순위 영향**: 8 kHz 마우스를 움직이는 동안 SENSE3/4에 신호 발생기 엣지를 넣어 EXTI 시각의 흔들림이 USB 부하 없을 때와 같은지.
 6. **종단 비교**: 같은 유선 마우스의 클릭을 `CLICKRUN 1 … b1`과 XLAT로 각각 재서 분포가 맞는지(폴링 대기만큼의 폭, 평균 차이). 센서 지그(PAW3950)로 `SOLRUN`을 돌려 과거 `rawinput` 결과보다 작거나 같은지(3.5).
-7. **클로저와 SENSE 극성**: 공통 GND형 버튼, 공통 VCC형, 매트릭스 키보드(`act` 온셋)에서 온셋 엣지가 기대대로 잡히는지(`onset_us`가 수십 ns–µs 수준인지).
+7. **클로저와 SENSE 극성**: 4.4.6.
 8. **DUT 전원**: 고전력 키보드에서 VBUS 500 mA 제한(8장 6번)과 열거 안정성.
+
+### 4.4 클릭/키 직결 측정 (`CLICKCH`, `CLICKRUN`)
+
+오너 방식 그대로입니다. 마우스 버튼이나 키보드 키 스위치의 **입력(신호) 단자와 GND 단자**에 리드를 연결하고, 보드가 클로저(TMUX1101 채널)로 그 스위치를 전기적으로 닫고, **스위치 노드에서 실제로 닫힌 순간**을 SENSE로 찍습니다. DUT는 보드의 HS 포트(DUT 쪽 USB-A)에 꽂고, 보드가 USB 호스트로서 그 버튼/키가 바뀐 첫 HID 리포트를 같은 타이머로 찍습니다(4.3). PC는 한 대, 측정 UI는 `web/benchmark`뿐입니다.
+
+#### 4.4.1 채널 설정과 실행
+
+- `CLICKCH <ch> <타깃> [배선] [온셋]`: 채널 1–4(1 CLICK, 2 SENS, 3 KEY1, 4 KEY2)마다 타깃(`b1`–`b32` = 버튼 번호, L = `b1`, R = `b2`, M = `b3`, BACK = `b4`, FWD = `b5` / `k4`–`k255` = 키 usage), 배선(`gnd` 기본, `vcc`, `matrix`), 온셋(`sense` 기본, `act`)을 저장합니다. `off`는 채널을 끕니다. 응답 `CLICKCH;ch=;target=;wiring=;onset=`. 실행 중에는 `ERR;cmd=CLICKCH;reason=busy`.
+- `CLICKRUN <ch[,ch..]> <interval> <hold> <count> [alt|seq]`: 나열한 채널을 **한 번에 하나씩** 닫습니다. `alt`(번갈아) = 1, 2, 3, 1, 2, 3, …, `seq`(기본) = 첫 채널 `count`회, 다음 채널 `count`회. `count`는 채널당 회수, `interval`은 한 회차(닫음)에서 다음 회차까지, `hold`는 닫고 있는 시간입니다. 각 회차가 누름 창(닫음 → 열기 직전)과 뗌 창(열기 → 다음 닫음)을 만듭니다. 설정하지 않은 채널이 있으면 `ERR;cmd=CLICKRUN;reason=unconfigured;ch=<n>`.
+- `RUN;mode=click|key|mixed;actuator=closer;ch=1,2;order=alt|seq;interval_ms=;duration_ms=;count=;target=b1,b2;wiring=gnd,gnd;onset=sense,sense;capture=board-host`, 회차마다 `RES;<index>,<latency_us>,<flag>;edge=press|release;onset=sense|act;onset_us=;total_us=;target=;ch=<n>`, 끝에 `DONE;count=<전체 회차>`.
+- PR #3의 한 채널 형식 `CLICKRUN <ch> <interval> <hold> <count> <b<n>|k<usage>> [act]`도 받습니다(그 채널을 `gnd` 배선으로 설정하고 실행). 0.9.0과 다른 점: 온셋 엣지의 방향을 봅니다(0.9.0은 방향과 상관없이 첫 엣지).
+
+#### 4.4.2 리드 연결 (단자 A, B, G)
+
+| 경우 | A (SENSE 노드) | B | G | 배선 | 노드 |
+|---|---|---|---|---|---|
+| 공통 GND 스위치 (대부분의 마우스 버튼, 사이드 버튼, GND로 떨어지는 직결 키) | 스위치의 **입력(신호) 단자**(MCU 쪽, 풀업) | 스위치의 **GND 단자** | DUT GND (유선은 USB로 이미 공통. 배터리 무선 마우스는 반드시 연결) | `gnd` | 닫히면 LOW |
+| 공통 VCC 스위치 (드묾: 풀다운 입력, 스위치가 VCC로) | 입력 단자 | VCC 단자 | DUT GND | `vcc` | 닫히면 HIGH |
+| 키보드 매트릭스 (어느 쪽도 GND가 아님) | **읽기 선**(풀업이 걸린 열/행, 키보드 MCU 입력) 쪽 스위치 단자 | **스캔 선**(차례로 LOW로 구동되는 행/열) 쪽 스위치 단자 | DUT GND | `matrix` | 닫혀 있고 그 스캔 선이 구동되는 동안만 LOW |
+
+- 클로저는 A와 B만 잇는 양방향 아날로그 스위치라 어느 쪽도 보드 GND에 묶지 않습니다. 그래서 행/열 쌍 사이에서도 동작합니다. 조건: A, B 전압이 0 V–VSW 안(VSW 점퍼를 DUT 로직 전압 3.3 V / 5 V에 맞춤), DUT GND와 G가 공통(DUT USB 포트로 이미 공통).
+- 리드는 **스위치의 두 단자에 바로** 답니다. 키마다 다이오드가 있는 키보드에서도 다이오드는 리드 바깥(스위치와 스캔 선 사이)에 그대로 남아 실제 키 누름과 같은 경로가 됩니다. 다이오드 방향은 상관없습니다(클로저가 양방향).
+- 매트릭스에서 읽기 선과 스캔 선 구분: 클로저를 연 채(`OPEN n`) `EV;src=sense<n>`이 계속 나오면 A가 스캔 선에 붙은 것입니다(스캔 선은 키와 상관없이 매 스캔 LOW). A와 B를 바꿉니다. 바르게 붙이면 열려 있는 동안 EV가 없고, `CLOSE n` 동안 스캔 주기마다 LOW 펄스가 나옵니다.
+- 실제 스위치는 누르지 않습니다(리드가 스위치와 병렬). 측정 중에 같은 버튼/키, 매트릭스의 같은 읽기 선에 있는 다른 키를 누르지 마세요.
+
+#### 4.4.3 온셋과 결과의 의미
+
+| 배선 | 누름 온셋 | 뗌 온셋 | 누름 결과 | 뗌 결과 |
+|---|---|---|---|---|
+| `gnd`, `vcc` (`sense`) | 닫힌 쪽으로 가는 첫 SENSE 엣지 = 스위치 노드가 실제로 닫힌 순간 | 열린 쪽으로 가는 첫 SENSE 엣지 | 닫힘 → 첫 '눌림' 리포트: 장치 디바운스/처리 + 폴링 대기 | 열림 → 첫 '놓임' 리포트 |
+| `matrix` (`sense`) | 닫힌 뒤 노드가 처음 LOW가 된 순간 = **키보드가 그 키를 볼 수 있는 첫 스캔** | **클로저 명령 시각**(노드에서 뗌이 보이지 않음) | 첫 스캔 → 리포트: 스캔 대기를 뺀 디바운스/처리 + 폴링 대기. `onset_us` = 스캔 대기(0 – 스캔 주기), `total_us` = 닫힘 → 리포트(실제 누름이 겪는 전체) | 열림 → 리포트: 스캔 대기 + 디바운스/처리 + 폴링 대기(누름의 `total_us`와 비교할 값) |
+| 아무 배선 (`act`) | 클로저 명령 시각(턴온 수십 ns) | 명령 시각 | 닫힘 → 리포트 전체 | 열림 → 리포트 전체 |
+
+- 채터/바운스: 창 안에서 반대 방향 엣지(글리치)는 온셋이 아니고, 첫 온셋 뒤의 엣지(바운스, 매트릭스의 다음 스캔 펄스)는 무시합니다. 클로저 자체는 바운스가 없습니다.
+- 매트릭스와 스캔 레이트: 스캔 주기 T이면 누름의 `onset_us`가 0–T에 고르게 퍼지고, 그 최댓값이 대략 T입니다. 누름 `latency`(첫 스캔 기준)와 뗌 `latency`(명령 기준)는 기준점이 다르므로 매트릭스 키보드의 누름/뗌 비교는 누름 `total_us`와 뗌 `latency`로 합니다. 유효 폴링레이트 식(3.7)은 균일한 대기 하나를 가정하므로, 매트릭스의 뗌(스캔 대기 + 폴링 대기 두 개가 섞임)에서는 폴링레이트로 읽지 마세요.
+- 한계: 매트릭스 노드의 LOW 수준은 스캔 선 LOW + 다이오드 순방향 전압(실리콘 0.6–0.7 V, 쇼트키 0.3 V)이라 SENSE 임계값(DUT 쪽 약 0.84 V, 2.3)에 가깝습니다. 실리콘 다이오드 키보드는 4.4.6의 3으로 확인하세요. 스캔 슬롯이 수 µs보다 짧으면 KEY1/KEY2(SENSE3/4, EXTI)에서 놓칠 수 있습니다. 액티브 HIGH 스캔 매트릭스는 `vcc` + `act`로만 잴 수 있습니다. 홀/자석축(접점 없음)은 직결이 불가합니다(7장).
+- 플래그는 4.3.4 그대로입니다. `matrix` 누름에서 스캔이 hold 안에 오지 않으면(또는 A/B가 바뀌어 반대 방향만 보이면) 플래그 1입니다.
+
+#### 4.4.4 웹
+
+4.2 참고. 채널 표(켜기, 타깃, 키 usage, 배선, 온셋), 채널 순서, 결과 채널 선택, 채널×edge별 CSV(`-ch<n>`), `REPORT LOST · RESYNC`.
+
+#### 4.4.5 호스트 테스트 (`test_ctl click`)
+
+`ctl.c` + `match.c` + `hidparse.c`를 그대로 링크하고, 리포트는 실제 디스크립터 디코더(`hid_apply`)와 인터페이스 합침(`hid_state_merge`)을 거칩니다.
+- 마우스 비트 마스크: 5버튼 마우스(리포트 디스크립터 해석) L/R/M/FWD를 채널 1–4에 두고 `alt` 2회. 다른 버튼이 눌린 리포트는 짝이 아니고 타깃 비트만 판정, 다른 채널의 SENSE 엣지 무시, 채널별 회차(index)와 `ch=`. `seq` 순서와 채널별 index.
+- 키보드: 부트 인터페이스(6키 배열, 수식키, 배열 안 위치 무관, ErrorRollOver는 상태 유지 = 거짓 뗌 없음)와 NKRO 비트맵 인터페이스(리포트 ID 4)를 한 장치로 합쳐 같은 키를 어느 인터페이스에서 받아도 판정.
+- 스위치 노드의 채터: 닫힘 전 반대 방향 글리치, 닫힘 뒤 바운스(누름/뗌 모두), 반대 방향 엣지만 있으면 플래그 1, `vcc` 배선의 반대 극성.
+- 매트릭스: 첫 스캔 펄스가 온셋(`onset_us` = 스캔 대기), 다음 스캔 펄스 무시, 뗌은 `onset=act`.
+- 리포트 손실: 누름 온셋 뒤 손실 → 플래그 4, 짝 리포트 자체의 gap → 4, 창 사이(이전 창) 손실은 영향 없음, 눌림 리포트를 잃고 다음 상태 리포트가 온 경우 4.
+- 타임아웃(플래그 2, 누름과 뗌), 이미 눌린 상태(플래그 5), 인자 검사(`CLICKCH`, 채널 목록 `1,1`·`1,`·`5`·`12`, 순서 인자), 설정 안 된 채널, 실행 중 `CLICKCH` 거부.
+- 방향 검사를 빼거나, 매트릭스 뗌을 `act`로 바꾸지 않거나, `alt` 순서를 `seq`로 바꾸면 해당 테스트가 실패하는 것을 로컬에서 확인했습니다. `dut`, `drain` 그룹(PR #3)은 새 형식의 `RUN`/`RES` 줄로 그대로 통과합니다.
+- CI: `h743-host-test`(`make -C firmware/h743/test`)와 `h743`(`pio run`, 경고 없음).
+
+#### 4.4.6 실보드에서 확인할 것 (클릭/키)
+
+1. **리드와 극성**: 유선 마우스 L 버튼(`gnd`)에서 `CLOSE 1` → `EV;src=sense1;node=low`가 `ACT` 뒤 1 µs 안에, `OPEN 1` → `node=high`. `vcc` 장치가 있으면 반대. 리드를 단 채 열려 있는 동안 리포트가 나오지 않는지(클로저 누설로 인한 유령 클릭 없음, 긴 `interval`에서 플래그 5가 0).
+2. **채널 간 간섭**: L/R/M/사이드 4채널 `alt` 실행에서 한 채널을 닫는 동안 다른 버튼 비트가 리포트에 나오지 않는지, 다른 채널의 SENSE에 엣지가 없는지.
+3. **매트릭스 수준**: 매트릭스 키보드(실리콘 다이오드, 쇼트키, 다이오드 없음)에서 `CLOSE 3` 동안 A 노드를 스코프로 보고 LOW 수준이 SENSE 임계값(DUT 쪽 약 0.84 V)보다 충분히 낮은지, `EV;src=sense3` 펄스가 스캔 주기마다 빠짐없이 나오는지(짧은 스캔 슬롯과 EXTI).
+4. **매트릭스 온셋**: `onset_us` 분포가 0 – 스캔 주기에 고르게 퍼지는지(키보드의 알려진 스캔 레이트와 비교), `act` 실행의 누름 latency 분포 ≈ `sense` 실행의 `total_us` 분포인지.
+5. **A/B 뒤바뀜 진단**: 일부러 바꿔 달았을 때 `OPEN` 상태에서 스캔 펄스가 보이는지(4.4.2의 진단이 맞는지).
+6. **온셋 시각 정확도**: 스코프/로직 분석기로 A 노드 엣지와 MARKER(클로저 명령 미러)를 함께 찍어, 보드의 `onset_us`가 실제 엣지와 맞는지. SENSE1/2(TIM2 캡처)와 SENSE3/4(EXTI, 4.3.3 우선순위) 차이.
+7. **종단 비교**: 같은 유선 마우스 L 클릭을 `CLICKRUN`과 XLAT로 각각 재서 분포(폴링 대기만큼의 폭, 평균 차이)가 맞는지(4.3.6의 6). 무선 마우스는 G를 마우스 GND에 연결해서.
+8. **웹**: 4채널 `alt` 실행에서 결과 채널 선택, 채널×edge별 CSV 이름과 본문, `REPORT LOST · RESYNC` 값이 `STATUS`와 같은지.
 
 ---
 

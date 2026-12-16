@@ -2,8 +2,12 @@
 #   test_ctl       src/ctl.c + src/cmdq.c + src/match.c: STOP ordering, on-time bounds,
 #                  guard model, sensor and click/key result pairing through ctl.c,
 #                  src/loop.c main-loop drain (queued matches before timeouts)
+#                  click: multi-channel click/key runs through the real HID decoder
+#                  (mouse bit masks, boot/NKRO keys, wiring direction, switch chatter,
+#                  matrix scan onset, lost reports, timeouts, poll slip vs the off gap)
 #   test_guard     src/guard.c + src/ctl.c + src/cmdq.c on simulated STM32H7
-#                  registers: TIM1 hardware cutoff, expiry latch, IRQ priorities
+#                  registers: TIM1 hardware cutoff, expiry latch, IRQ priorities,
+#                  fault vectors (every closer open, every actuator pin low)
 #   test_hidparse  src/hidparse.c: configuration/report descriptors, report decoding
 #   test_match     src/match.c: onset/report pairing, press/release, lost reports, timeouts
 #   test_usbh      src/usbh.c + src/hidparse.c on a simulated OTG_HS core/HAL HCD/device:

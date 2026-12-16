@@ -17,12 +17,7 @@ void OTG_HS_IRQHandler(void)
     else HAL_PCD_IRQHandler(&hpcd_hs);
 }
 
-void HardFault_Handler(void)
-{
-    guard_all_off(); /* the guard IRQs cannot preempt a fault; TIM1 outputs also drop by hardware */
-    for (;;) {
-    }
-}
+/* NMI and fault handlers: guard.c (every actuator output and closer off, then halt) */
 
 /* SENSE3, SENSE4, CONTACT, PC_IN and SOL_SENSE: EXTI, stamped with the TIM2 counter on
  * entry (sub-microsecond). TODO: TIM5_CH1 / TIM4_CH1-3 hardware capture. */

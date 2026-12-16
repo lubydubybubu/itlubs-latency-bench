@@ -14,10 +14,20 @@
  *   HIDMOVE <dx> <dy> | HIDCLICK <ms>              board-generated input on the HS HID port
  *   HSMODE HID | HSMODE HOST                       route the HS PHY: HS HID device, or DUT host
  *                                                  (the mouse/keyboard under test on the USB-A port)
+ *   CLICKCH <ch> <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]
+ *                                                  set up closer ch for click/key runs: target
+ *                                                  button n / key usage, how the leads sit on the
+ *                                                  switch (ctl.h), onset (default sense; matrix
+ *                                                  release is always act). Refused during a run.
+ *   CLICKRUN <ch[,ch..]> <interval_ms> <hold_ms> <count> [alt|seq]
+ *                                                  click/key run on the listed channels (CLICKCH),
+ *                                                  one at a time: alt = 1,2,1,2.., seq = all cycles
+ *                                                  of each channel in list order; count per channel.
+ *                                                  Each cycle: closer on -> SENSE edge to the closed
+ *                                                  level -> first report with the target down;
+ *                                                  closer off -> edge to the open level -> ... up
  *   CLICKRUN <ch> <interval_ms> <hold_ms> <count> <b<n>|k<usage>> [act]
- *                                                  click/key run on closer ch: closer on ->
- *                                                  SENSE edge -> first report with button n /
- *                                                  key usage down; closer off -> ... up
+ *                                                  one channel, gnd wiring (sets CLICKCH ch)
  *   DUTPOLL BINTERVAL | FRAME                      poll like a PC (default) or every (micro)frame
  *   RPTLOG ON | OFF                                print every DUT report (debug; CDC may drop lines)
  *   STOP                                           always handled, even if other lines are
@@ -35,7 +45,9 @@
  *   DUTRATE;if=<n>;n=<reports>;mean_us=;min_us=;max_us=   measured report interval, once a second
  *   RPT;if=<n>;len=<n>;t_us=<float>;data=<hex>     DUT report (RPTLOG ON)
  *   RES;<index>,<latency_us>,<flag>;motion_us=<f>;total_us=<f>;drive=<sense|cmd>;drive_us=<f>
- *   RES;<index>,<latency_us>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>
+ *   RES;<index>,<latency_us>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>;ch=<n>
+ *                                                  (index counts the cycles of that channel)
+ *   CLICKCH;ch=<n>;target=<b1|k4..|off>;wiring=<gnd|vcc|matrix>;onset=<sense|act>
  *                                                  flags: 0 ok, 1 no onset edge, 2 no report, 3 no DUT,
  *                                                  4 report lost, 5 target already in that state
  *   DONE;count=<n>;capture=board-host
@@ -64,7 +76,7 @@
 #include "usbd_hid.h"
 #include "usbh.h"
 
-#define FW_VERSION "0.9.0"
+#define FW_VERSION "0.10.0"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 USBD_HandleTypeDef usbd_hid; /* HS HID: OTG_HS + ULPI, mouse */
@@ -471,8 +483,22 @@ static void usb_init(void)
     USBD_Start(&usbd_hid);
 }
 
+/* Closers open from the first instruction of main: through reset and boot
+ * the CTRL pins are analog (high impedance) and the 100k pulldown on each
+ * CTRLn net (closers sheet) holds TMUX SEL / the photoMOS LED low; here they
+ * become driven-low outputs before anything else runs (clock setup takes
+ * milliseconds). gpio_init repeats it. Faults: guard_fault_off (guard.c). */
+static void closers_open_at_boot(void)
+{
+    __HAL_RCC_GPIOE_CLK_ENABLE();
+    uint32_t ctrl = 0;
+    for (int i = 0; i < NCLOSER; i++) ctrl |= CTRL_PIN[i];
+    gpio_out(CTRL_PORT, ctrl);
+}
+
 int main(void)
 {
+    closers_open_at_boot();
     SCB_EnableICache();
     HAL_Init();
     clock_config();

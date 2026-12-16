@@ -21,7 +21,7 @@
  * level in test_guard.c.)
  *
  *   ./test_ctl                 all cases
- *   ./test_ctl legacy|astra|sweep|guard|dut|drain   one group */
+ *   ./test_ctl legacy|astra|sweep|guard|dut|drain|click   one group */
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -171,7 +171,7 @@ void ev_push(const struct event *e)
 
 int port_write(const char *s, uint16_t n)
 {
-    char line[200];
+    char line[300];
     assert(n < sizeof line);
     memcpy(line, s, n);
     line[n] = 0;
@@ -255,6 +255,7 @@ static void reset(void)
     isr_bytes = NULL;
     isr_mode = ISR_NONE;
     ev_n = 0;
+    memset(closer_state, 0, sizeof closer_state);
 }
 
 static void drain(void)
@@ -758,7 +759,7 @@ static int dut_cases(void)
     dut_ready = 1;
     feed("CLICKRUN 1 100 40 2 b1\r\n");
     loop_pass();
-    EXPECT("RUN;mode=click;actuator=closer;ch=1;interval_ms=100;duration_ms=40;count=2;target=b1;onset=sense;capture=board-host|");
+    EXPECT("RUN;mode=click;actuator=closer;ch=1;order=seq;interval_ms=100;duration_ms=40;count=2;target=b1;wiring=gnd;onset=sense;capture=board-host|");
     advance_ms(10);
     loop_pass();
     if (closer_state[0] != 1) fail("dut click", "closer not on");
@@ -767,14 +768,14 @@ static int dut_cases(void)
     edge(EV_SENSE, 0, 1, t_on + 2 * US);   /* switch node closes */
     report(t_on + 100 * US, 0, -1, 1, 0);  /* motion only, button up */
     report(t_on + 702 * US, 1, -1, 0, 0);  /* button 1 down */
-    EXPECT("RES;1,700,0;edge=press;onset=sense;onset_us=2.000;total_us=702.000;target=b1|");
+    EXPECT("RES;1,700,0;edge=press;onset=sense;onset_us=2.000;total_us=702.000;target=b1;ch=1|");
     advance_ms(40);
     loop_pass();
     if (closer_state[0] != 0) fail("dut click", "closer not off");
     uint64_t t_off = now_t;
     edge(EV_SENSE, 0, 0, t_off + 3 * US);
     report(t_off + 253 * US, 0, -1, 0, 0);
-    EXPECT("RES;1,250,0;edge=release;onset=sense;onset_us=3.000;total_us=253.000;target=b1|");
+    EXPECT("RES;1,250,0;edge=release;onset=sense;onset_us=3.000;total_us=253.000;target=b1;ch=1|");
     /* cycle 2: no SENSE edge on press (flag 1); release window: the button
      * was never reported down, so it is already up at the onset (flag 5) */
     advance_ms(60);
@@ -782,7 +783,7 @@ static int dut_cases(void)
     report(now_t + 500 * US, 0, -1, 1, 0);
     advance_ms(40);
     loop_pass();
-    EXPECT("RES;2,0,1;edge=press;onset=sense;onset_us=-1.000;total_us=-1.000;target=b1|");
+    EXPECT("RES;2,0,1;edge=press;onset=sense;onset_us=-1.000;total_us=-1.000;target=b1;ch=1|");
     edge(EV_SENSE, 0, 0, now_t + 3 * US);
     advance_ms(60);
     loop_pass();
@@ -796,20 +797,20 @@ static int dut_cases(void)
     log_buf[0] = 0;
     feed("CLICKRUN 3 50 20 1 k0x04 act\r\n");
     loop_pass();
-    EXPECT("RUN;mode=key;actuator=closer;ch=3;interval_ms=50;duration_ms=20;count=1;target=k4;onset=act;");
+    EXPECT("RUN;mode=key;actuator=closer;ch=3;order=seq;interval_ms=50;duration_ms=20;count=1;target=k4;wiring=gnd;onset=act;");
     advance_ms(10);
     loop_pass();
     t_on = now_t;
     report(t_on + 400 * US, 0, 5, 0, 0);   /* another key */
     report(t_on + 1000 * US, 0, 4, 0, 0);
-    EXPECT("RES;1,1000,0;edge=press;onset=act;onset_us=0.000;total_us=1000.000;target=k4|");
+    EXPECT("RES;1,1000,0;edge=press;onset=act;onset_us=0.000;total_us=1000.000;target=k4;ch=3|");
     advance_ms(20);
     loop_pass();
     t_off = now_t;
     /* release: no report within the window -> flag 2 (timeout) */
     advance_ms(30);
     loop_pass();
-    EXPECT("RES;1,0,2;edge=release;onset=act;onset_us=0.000;total_us=-1.000;target=k4|");
+    EXPECT("RES;1,0,2;edge=release;onset=act;onset_us=0.000;total_us=-1.000;target=k4;ch=3|");
     n++;
 
     /* press report lost (gap) between onset and the match: flag 4 */
@@ -986,7 +987,7 @@ static int drain_cases(void)
         q_edge(EV_SENSE, 0, 0, t_on + 40000 * US + 3 * US); /* release edge: after the press window */
         advance_ms(40); /* main loop late: the press window's end is due */
         main_pass();
-        EXPECT("RES;1,29998,0;edge=press;onset=sense;onset_us=2.000;total_us=30000.000;target=b1|");
+        EXPECT("RES;1,29998,0;edge=press;onset=sense;onset_us=2.000;total_us=30000.000;target=b1;ch=1|");
         if (strstr(log_buf, "RES;1,0,2;edge=press")) fail("drain", "press reported as timeout (burst %d)", burst);
         if (qev_t != 1 || qrp_t != qrp_h) fail("drain", "queue not drained up to now (burst %d)", burst);
         /* release: the edge stamped after `now` of the previous pass is taken now */
@@ -996,6 +997,374 @@ static int drain_cases(void)
         EXPECT("RES;1,497,0;edge=release;onset=sense;onset_us=3.000;");
         n++;
     }
+    return n;
+}
+
+
+/* ------------------------------------------------------------ click/key matcher, multi-channel (ctl.c + match.c + hidparse.c)
+ * Reports go through the real descriptor decoder (hid_apply): a 5-button
+ * mouse (L/R/M/back/forward bit masks), a boot keyboard (6-key array,
+ * ErrorRollOver) and an NKRO bitmap keyboard, the last two merged as two
+ * interfaces of one device the way main.c merges them. SENSE edges carry the
+ * node level (1 = low) so wiring direction, chatter and matrix scan pulses
+ * are exercised. */
+static const uint8_t mouse5[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x05, 0x81, 0x02,
+    0x95, 0x03, 0x81, 0x03,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06,
+    0xC0, 0xC0};
+static const uint8_t nkro_desc[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x04, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x19, 0x00, 0x29, 0x77, 0x95, 0x78, 0x81, 0x02, 0xC0};
+static struct hid_layout lay[2];
+static struct hid_state ist[2], merged;
+static void dev_reset(void)
+{
+    memset(ist, 0, sizeof ist);
+    memset(&merged, 0, sizeof merged);
+}
+/* one report on interface i: decode, merge all interfaces, hand to ctl.c */
+static void rpt(int i, uint64_t t, int gap, const uint8_t *b, uint16_t len)
+{
+    struct hid_delta d;
+    hid_apply(&lay[i], b, len, &ist[i], &d);
+    memset(&merged, 0, sizeof merged);
+    hid_state_merge(&merged, &ist[0]);
+    hid_state_merge(&merged, &ist[1]);
+    struct dut_report r = {.t = t, .gap = (uint8_t)gap, .motion = d.motion, .dx = d.dx, .dy = d.dy, .state = &merged};
+    ctl_report(&r);
+}
+#define RPT(i, t, gap, ...)                                  \
+    do {                                                     \
+        const uint8_t b_[] = {__VA_ARGS__};                  \
+        rpt(i, t, gap, b_, (uint16_t)sizeof b_);             \
+    } while (0)
+static void cmd(const char *line)
+{
+    char b[80];
+    snprintf(b, sizeof b, "%s\r\n", line);
+    feed(b);
+    loop_pass();
+}
+/* advance to the next closer edge of the run (closer goes on or off) */
+static uint64_t next_edge(int *ch, int *on)
+{
+    int before[4];
+    memcpy(before, closer_state, sizeof before);
+    for (int i = 0; i < 200000; i++) {
+        set_time(now_t + 10 * US);
+        loop_pass();
+        for (int c = 0; c < 4; c++)
+            if (closer_state[c] != before[c]) {
+                *ch = c, *on = closer_state[c];
+                return now_t;
+            }
+        if (!ctl_run_active()) return 0;
+    }
+    fail("click", "no closer edge");
+}
+static void expect_not(const char *sub, int line)
+{
+    if (strstr(log_buf, sub)) {
+        fprintf(stderr, "FAIL click line %d: unexpected %s\n  log: %s\n", line, sub, log_buf);
+        exit(1);
+    }
+}
+#define EXPECT_NOT(sub) expect_not(sub, __LINE__)
+
+static int click_cases(void)
+{
+    int n = 0, ch, on;
+    uint64_t t;
+    if (hid_parse_report(mouse5, sizeof mouse5, &lay[0]) || !lay[0].has_buttons) fail("click", "mouse5 descriptor");
+
+    /* mouse L/R/M/forward on channels 1..4, alternating, 2 cycles each.
+     * Every press report also holds another button (L held during the R
+     * cycle...): only the target bit decides. */
+    reset();
+    dev_reset();
+    dut_ready = 1;
+    cmd("CLICKCH 1 b1");
+    cmd("CLICKCH 2 b2 gnd sense");
+    cmd("CLICKCH 3 b3 gnd");
+    cmd("CLICKCH 4 b5 gnd");
+    EXPECT("CLICKCH;ch=1;target=b1;wiring=gnd;onset=sense|CLICKCH;ch=2;target=b2;wiring=gnd;onset=sense|");
+    EXPECT("CLICKCH;ch=4;target=b5;wiring=gnd;onset=sense|");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1,2,3,4 20 8 2 alt");
+    EXPECT("RUN;mode=click;actuator=closer;ch=1,2,3,4;order=alt;interval_ms=20;duration_ms=8;count=2;target=b1,b2,b3,b5;"
+           "wiring=gnd,gnd,gnd,gnd;onset=sense,sense,sense,sense;capture=board-host|");
+    static const int alt_order[8] = {0, 1, 2, 3, 0, 1, 2, 3};
+    static const uint8_t bit[4] = {0x01, 0x02, 0x04, 0x10};
+    for (int k = 0; k < 8; k++) {
+        t = next_edge(&ch, &on);
+        if (!on || ch != alt_order[k]) fail("click alt", "cycle %d: closer %d on=%d", k, ch, on);
+        uint8_t other = bit[(ch + 1) & 3];
+        edge(EV_SENSE, (uint8_t)((ch + 1) & 3), 1, t + 1 * US); /* other channel: ignored */
+        edge(EV_SENSE, (uint8_t)ch, 1, t + 2 * US);
+        RPT(0, t + 50 * US, 0, other, 0, 0);            /* another button down: no match */
+        RPT(0, t + 402 * US + (uint64_t)k * US, 0, (uint8_t)(other | bit[ch]), 0, 0);
+        char want[128];
+        snprintf(want, sizeof want, "RES;%d,%d,0;edge=press;onset=sense;onset_us=2.000;total_us=%d.000;target=b%d;ch=%d|",
+                 k / 4 + 1, 400 + k, 402 + k, ch == 3 ? 5 : ch + 1, ch + 1);
+        EXPECT(want);
+        t = next_edge(&ch, &on);
+        if (on) fail("click alt", "cycle %d: expected release", k);
+        edge(EV_SENSE, (uint8_t)ch, 0, t + 3 * US);
+        RPT(0, t + 203 * US, 0, other, 0, 0);           /* target up, the other still down */
+        snprintf(want, sizeof want, "RES;%d,200,0;edge=release;onset=sense;onset_us=3.000;total_us=203.000;target=b%d;ch=%d|",
+                 k / 4 + 1, ch == 3 ? 5 : ch + 1, ch + 1);
+        EXPECT(want);
+        RPT(0, t + 300 * US, 0, 0, 0, 0);
+    }
+    next_edge(&ch, &on);
+    EXPECT("DONE;count=8;capture=board-host|");
+    n++;
+
+    /* seq order: all cycles of channel 2, then channel 1; per-channel index */
+    reset();
+    dev_reset();
+    cmd("CLICKCH 1 b1");
+    cmd("CLICKCH 2 b2");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 2,1 20 8 2 seq");
+    EXPECT(";order=seq;");
+    static const int seq_order[4] = {1, 1, 0, 0};
+    for (int k = 0; k < 4; k++) {
+        t = next_edge(&ch, &on);
+        if (!on || ch != seq_order[k]) fail("click seq", "cycle %d: closer %d", k, ch);
+        edge(EV_SENSE, (uint8_t)ch, 1, t + 2 * US);
+        RPT(0, t + 102 * US, 0, bit[ch], 0, 0);
+        char want[96];
+        snprintf(want, sizeof want, "RES;%d,100,0;edge=press;onset=sense;onset_us=2.000;total_us=102.000;target=b%d;ch=%d|",
+                 k % 2 + 1, ch + 1, ch + 1);
+        EXPECT(want);
+        t = next_edge(&ch, &on);
+        edge(EV_SENSE, (uint8_t)ch, 0, t + 2 * US);
+        RPT(0, t + 102 * US, 0, 0, 0, 0);
+    }
+    next_edge(&ch, &on);
+    EXPECT("DONE;count=4;");
+    n++;
+
+    /* chatter / bounce on the switch node (gnd wiring): a glitch towards
+     * the open level before the close does not count, the first edge to low
+     * is the onset, bounce after it is ignored; same on release */
+    reset();
+    dev_reset();
+    cmd("CLICKCH 1 b1");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1 20 8 1");
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 0, 0, t + 1 * US);   /* glitch: node high (open) */
+    edge(EV_SENSE, 0, 1, t + 5 * US);   /* real close */
+    edge(EV_SENSE, 0, 0, t + 6 * US);   /* bounce */
+    edge(EV_SENSE, 0, 1, t + 7 * US);
+    edge(EV_SENSE, 0, 0, t + 9 * US);
+    edge(EV_SENSE, 0, 1, t + 12 * US);
+    RPT(0, t + 505 * US, 0, 1, 0, 0);
+    EXPECT("RES;1,500,0;edge=press;onset=sense;onset_us=5.000;total_us=505.000;target=b1;ch=1|");
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 0, 1, t + 1 * US);   /* glitch towards closed */
+    edge(EV_SENSE, 0, 0, t + 4 * US);   /* real open */
+    edge(EV_SENSE, 0, 1, t + 5 * US);
+    edge(EV_SENSE, 0, 0, t + 8 * US);
+    RPT(0, t + 304 * US, 0, 0, 0, 0);
+    EXPECT("RES;1,300,0;edge=release;onset=sense;onset_us=4.000;total_us=304.000;target=b1;ch=1|");
+    n++;
+
+    /* only wrong-direction edges in the window: no onset (flag 1); a
+     * pressed report on the mouse does not change that */
+    reset();
+    dev_reset();
+    cmd("CLICKCH 1 b1");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1 20 8 1");
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 0, 0, t + 1 * US);
+    RPT(0, t + 300 * US, 0, 1, 0, 0);
+    t = next_edge(&ch, &on);
+    EXPECT("RES;1,0,1;edge=press;onset=sense;onset_us=-1.000;total_us=-1.000;target=b1;ch=1|");
+    n++;
+
+    /* vcc wiring: closed = node high (level 0), open = node low (level 1) */
+    reset();
+    dev_reset();
+    cmd("CLICKCH 2 b2 vcc");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 2 20 8 1");
+    EXPECT(";wiring=vcc;onset=sense;");
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 1, 1, t + 1 * US);   /* towards low: not a close here */
+    edge(EV_SENSE, 1, 0, t + 3 * US);
+    RPT(0, t + 203 * US, 0, 2, 0, 0);
+    EXPECT("RES;1,200,0;edge=press;onset=sense;onset_us=3.000;");
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 1, 1, t + 2 * US);
+    RPT(0, t + 102 * US, 0, 0, 0, 0);
+    EXPECT("RES;1,100,0;edge=release;onset=sense;onset_us=2.000;");
+    n++;
+
+    /* keyboard: boot interface (6-key array) + NKRO bitmap interface,
+     * merged. Key A (k4) on a matrix channel: the node goes low only on the
+     * first scan of the row after the close (onset = that scan, onset_us =
+     * the scan wait), scan pulses after it are ignored; the release onset is
+     * the open command. */
+    hid_layout_boot(1, &lay[0]);
+    if (hid_parse_report(nkro_desc, sizeof nkro_desc, &lay[1]) || !lay[1].has_keys) fail("click", "nkro descriptor");
+    reset();
+    dev_reset();
+    cmd("CLICKCH 3 k4 matrix");
+    EXPECT("CLICKCH;ch=3;target=k4;wiring=matrix;onset=sense|");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 3 20 8 2");
+    EXPECT("RUN;mode=key;actuator=closer;ch=3;order=seq;interval_ms=20;duration_ms=8;count=2;target=k4;wiring=matrix;");
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 2, 1, t + 730 * US);  /* first scan of the row */
+    edge(EV_SENSE, 2, 0, t + 735 * US);
+    edge(EV_SENSE, 2, 1, t + 1730 * US); /* next scan */
+    edge(EV_SENSE, 2, 0, t + 1735 * US);
+    RPT(0, t + 900 * US, 0, 0, 0, 0x05, 0x06, 0, 0, 0, 0);         /* B and C, not A */
+    RPT(0, t + 1230 * US, 0, 0x02, 0, 0x05, 0x06, 0x04, 0, 0, 0);  /* A in slot 3, shift held */
+    EXPECT("RES;1,500,0;edge=press;onset=sense;onset_us=730.000;total_us=1230.000;target=k4;ch=3|");
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 2, 0, t + 100 * US);  /* the node: irrelevant for a matrix release */
+    RPT(0, t + 400 * US, 0, 0, 0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01); /* ErrorRollOver: state held */
+    RPT(0, t + 1800 * US, 0, 0, 0, 0x05, 0x06, 0, 0, 0, 0);        /* A gone, B/C still down */
+    EXPECT("RES;1,1800,0;edge=release;onset=act;onset_us=0.000;total_us=1800.000;target=k4;ch=3|");
+    EXPECT_NOT("RES;1,400,0;edge=release");
+    RPT(0, t + 2000 * US, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    /* cycle 2: the key comes on the NKRO interface (report ID 4, bitmap
+     * byte 1 bit 4 after the modifiers) while the boot interface is idle */
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 2, 1, t + 200 * US);
+    RPT(1, t + 600 * US, 0, 0x04, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    EXPECT("RES;2,400,0;edge=press;onset=sense;onset_us=200.000;total_us=600.000;target=k4;ch=3|");
+    t = next_edge(&ch, &on);
+    RPT(1, t + 700 * US, 0, 0x04, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    EXPECT("RES;2,700,0;edge=release;onset=act;onset_us=0.000;total_us=700.000;target=k4;ch=3|");
+    n++;
+
+    /* NKRO Space (k0x2C) on a gnd-wired key, onset forced to act for both
+     * edges; a report lost after the press onset -> flag 4; a loss before
+     * the onset (previous window) does not flag; release timeout -> flag 2 */
+    reset();
+    dev_reset();
+    cmd("CLICKCH 4 k0x2C gnd act");
+    EXPECT("CLICKCH;ch=4;target=k44;wiring=gnd;onset=act|");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 4 20 8 2");
+    t = next_edge(&ch, &on);
+    ctl_dut_lost(t + 100 * US);
+    RPT(1, t + 900 * US, 0, 0x04, 0x00, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    EXPECT("RES;1,0,4;edge=press;onset=act;");
+    t = next_edge(&ch, &on);
+    RPT(1, t + 300 * US, 0, 0x04, 0x00, 0, 0, 0, 0, 0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    EXPECT("RES;1,300,0;edge=release;onset=act;onset_us=0.000;total_us=300.000;target=k44;ch=4|");
+    ctl_dut_lost(now_t);               /* loss while idle between windows */
+    t = next_edge(&ch, &on);
+    RPT(1, t + 800 * US, 1, 0x04, 0x00, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0); /* gap on the match itself */
+    EXPECT("RES;2,0,4;edge=press;");
+    t = next_edge(&ch, &on);           /* release window: no report until it ends */
+    next_edge(&ch, &on);
+    EXPECT("RES;2,0,2;edge=release;onset=act;onset_us=0.000;total_us=-1.000;target=k44;ch=4|");
+    EXPECT("DONE;count=2;");
+    n++;
+
+    /* press timeout with an onset (flag 2); key already held at the press
+     * onset (flag 5); a missed press report: the next state report still
+     * shows the key down after the onset -> matched by that report */
+    hid_layout_boot(1, &lay[0]);
+    reset();
+    dev_reset();
+    cmd("CLICKCH 1 k5");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1 20 8 3");
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 0, 1, t + 2 * US);
+    t = next_edge(&ch, &on);
+    EXPECT("RES;1,0,2;edge=press;onset=sense;onset_us=2.000;total_us=-1.000;target=k5;ch=1|");
+    RPT(0, t + 50 * US, 0, 0, 0, 0x05, 0, 0, 0, 0, 0);            /* key down only now (late) */
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 0, 1, t + 2 * US);
+    t = next_edge(&ch, &on);
+    EXPECT("RES;1,0,1;edge=release;");                            /* no open edge on the node: flag 1 */
+    EXPECT("RES;2,0,5;edge=press;");                              /* still held at the press onset */
+    RPT(0, t + 10 * US, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    t = next_edge(&ch, &on);
+    edge(EV_SENSE, 0, 1, t + 2 * US);
+    ctl_dut_lost(t + 300 * US);                                   /* the down report itself was lost */
+    RPT(0, t + 1500 * US, 0, 0, 0, 0x05, 0x07, 0, 0, 0, 0);
+    EXPECT("RES;3,0,4;edge=press;");
+    n++;
+
+    /* poll slip: the main loop stalls past the nominal open (8 ms) and opens
+     * at 15 ms. The release window and the next close are scheduled from
+     * the actual open: the window stays open for the whole enforced gap
+     * (interval - hold = 12 ms) and a release report 11 ms after the open
+     * still matches; the next close comes no earlier than open + gap. */
+    if (hid_parse_report(mouse5, sizeof mouse5, &lay[0])) fail("click", "mouse5 descriptor");
+    reset();
+    dev_reset();
+    cmd("CLICKCH 1 b1 gnd act");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1 20 8 2");
+    t = next_edge(&ch, &on);
+    RPT(0, t + 100 * US, 0, 1, 0, 0);
+    EXPECT("RES;1,100,0;edge=press;onset=act;");
+    set_time(t + 15000 * US);           /* stalled: no poll between 8 and 15 ms */
+    loop_pass();
+    if (closer_state[0]) fail("click slip", "closer not opened");
+    uint64_t t_open = now_t;
+    for (uint64_t s = 1; s <= 11; s++) {
+        set_time(t_open + s * 1000 * US);
+        loop_pass();
+    }
+    EXPECT_NOT("edge=release");         /* not timed out at the nominal 20 ms */
+    RPT(0, t_open + 11000 * US, 0, 0, 0, 0);
+    EXPECT("RES;1,11000,0;edge=release;onset=act;onset_us=0.000;total_us=11000.000;target=b1;ch=1|");
+    t = next_edge(&ch, &on);
+    if (!on || t < t_open + 12000 * US) fail("click slip", "next close %.3f ms after the open, gap 12 ms", tms(t - t_open));
+    if (t > t_open + 12100 * US) fail("click slip", "next close late: %.3f ms after the open", tms(t - t_open));
+    n++;
+
+    /* argument checks and configuration errors */
+    reset();
+    static const char *const bad_ch[] = {"CLICKCH 0 b1", "CLICKCH 5 b1", "CLICKCH 1", "CLICKCH 1 b0", "CLICKCH 1 b1 gnd foo",
+                                         "CLICKCH 1 k3", "CLICKCH 1 k256", "CLICKCH 1 b1 diode", "CLICKCH 1 b1x",
+                                         "CLICKCH 1 b1 gnd act x"};
+    for (unsigned i = 0; i < sizeof bad_ch / sizeof bad_ch[0]; i++) {
+        log_buf[0] = 0;
+        cmd(bad_ch[i]);
+        if (!strstr(log_buf, "ERR;cmd=CLICKCH;reason=args")) fail("click args", "%s accepted", bad_ch[i]);
+        n++;
+    }
+    cmd("CLICKCH 1 b1");
+    cmd("CLICKCH 2 b2");
+    static const char *const bad_run[] = {"CLICKRUN 1,1 20 8 1", "CLICKRUN 1, 20 8 1", "CLICKRUN 0 20 8 1",
+                                          "CLICKRUN 1,5 20 8 1", "CLICKRUN 12 20 8 1", "CLICKRUN 1,2 20 8 1 zig",
+                                          "CLICKRUN 1,2 20 8 1 b1", "CLICKRUN 1,2 20 8 1 alt x", "CLICKRUN 1 20 20 1"};
+    for (unsigned i = 0; i < sizeof bad_run / sizeof bad_run[0]; i++) {
+        log_buf[0] = 0;
+        cmd(bad_run[i]);
+        if (!strstr(log_buf, "ERR;cmd=CLICKRUN;reason=args") || ctl_run_active()) fail("click args", "%s accepted", bad_run[i]);
+        n++;
+    }
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1,3 20 8 1 alt");
+    EXPECT("ERR;cmd=CLICKRUN;reason=unconfigured;ch=3|");
+    cmd("CLICKCH 2 off");
+    EXPECT("CLICKCH;ch=2;target=off|");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 2 20 8 1");
+    EXPECT("ERR;cmd=CLICKRUN;reason=unconfigured;ch=2|");
+    cmd("CLICKRUN 1 20 8 1");
+    if (!ctl_run_active()) fail("click", "run not started");
+    log_buf[0] = 0;
+    cmd("CLICKCH 1 b3");
+    EXPECT("ERR;cmd=CLICKCH;reason=busy|");
+    n += 3;
     return n;
 }
 
@@ -1009,6 +1378,7 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "guard")) n += guard_cases();
     if (all || !strcmp(g, "dut")) n += dut_cases();
     if (all || !strcmp(g, "drain")) n += drain_cases();
+    if (all || !strcmp(g, "click")) n += click_cases();
     printf("test_ctl: %d cases passed (%s)\n", n, g);
     return 0;
 }

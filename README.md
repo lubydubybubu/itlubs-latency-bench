@@ -13,6 +13,7 @@ Both paths collect press/release latency samples in one web UI, compute statisti
 
 ```
 web/benchmark/index.html    measurement UI (Web Serial, XLAT + TAB Rabbit protocols, stats, chart, save)
+web/benchmark/test/         node --test: pure H743 page logic (pairing, onset basis, CLICKCH commit), DB Save guard
 web/database/index.html     results database page (admin edit + public list)
 bridge/                     RabbitBridge: .NET 9 WinForms tray app, local HTTP on 127.0.0.1:53941
 firmware/patches/           patches against teamfinalmouse/xlat v1.4.0 (GPL-3.0)
@@ -68,6 +69,29 @@ The bridge listens only on `127.0.0.1:53941` (`/health`, `/status`, `/start`, `/
 ## Web pages
 
 The pages are copies of what runs on itlubs.com. They call the site's own APIs (`/api/admin/benchmarks`, `/api/benchmarks`) and expect an authenticated admin session for saving; the server side lives in the site repository and is not included. Opened standalone they still work as a measurement UI over Web Serial (Chromium-based browsers).
+
+### H743 results and the site DB
+
+**DB 저장** is disabled for results from the itlubs-bench H743 board (H743 결과는 아직 사이트 DB 저장을 지원하지 않음, CSV로 저장). The site API (`POST /api/admin/benchmarks`, owned by the itlubs-web repository) has fields for XLAT / TAB Rabbit results only; posted as-is, H743 rows would lose their channel and target (duplicate indices become indistinguishable) and a timeout (flag) would land as an unmarked zero. The page disables the button and `saveBenchmark` refuses H743 samples as well. Use **CSV 저장** for H743 runs until the API supports them.
+
+Proposal for the site team — fields an H743 result would need (nothing here is implemented on the site side):
+
+| Level | Field | Example / meaning |
+|---|---|---|
+| run | `measurementDevice` | `"itlubs-bench H743"` |
+| run | `boardFirmware` | firmware version from `STATE;fw=itlubs-bench-<ver>` |
+| run | `capture` | `"board-host"` (the board is the DUT's USB host) |
+| run | `dut.vid`, `dut.pid` | DUT USB VID/PID as enumerated by the board |
+| run | `dut.speed` | `"low"` / `"full"` / `"high"` (as in `DUT;speed=`) |
+| run | `dut.bInterval`, `dut.periodUs` | endpoint bInterval and the resulting poll period |
+| run | `mode`, `intervalMs`, `durationMs`, `count` | run plan (click / key / sensor) |
+| run | `channels[]` | per channel: `ch`, `target` (`b<n>` / `k<usage>`), `wiring`, `onset` |
+| sample | `ch`, `target` | closer channel and button/key; `(ch, index, edge)` is the sample key |
+| sample | `edge` | `press` / `release` |
+| sample | `index` | per-channel cycle index |
+| sample | `latencyUs`, `onsetUs`, `totalUs` | as in the CSV |
+| sample | `onset`, `basis` | onset source and onset basis; stats must not mix bases |
+| sample | `flag` | non-zero = timeout / lost report etc.; flagged samples must be stored as such, never as 0 µs |
 
 ## Role
 

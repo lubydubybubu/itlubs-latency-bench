@@ -101,6 +101,9 @@ void __DSB(void);
 /* guard.c test seam between TIM1 arm-sequence register writes */
 void fake_test_point(void);
 #define GUARD_TEST_POINT() fake_test_point()
+/* guard.c test seam: a fault handler returns to the test instead of halting */
+void fake_fault_halt(void) __attribute__((noreturn));
+#define GUARD_FAULT_HALT() fake_fault_halt()
 void __ISB(void);
 
 /* ---------------------------------------------------------------- USB OTG HS host (usbh.c, test_usbh.c)

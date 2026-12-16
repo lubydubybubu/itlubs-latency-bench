@@ -35,6 +35,23 @@ int port_dut_ready(void);          /* DUT enumerated and its HID endpoints polle
  * with the pin write in one critical section, like the solenoid gate). */
 uint64_t port_closer(int ch, int on);
 
+/* ---- click/key channels (CLICKCH) ---- */
+#define CTL_NCLOSER 4
+/* How the closer's leads sit on the DUT switch (A = SENSE node = the
+ * switch's input/signal terminal, B = the other terminal):
+ *   gnd     B = DUT GND, input pulled up: node low while closed (mouse buttons)
+ *   vcc     B = DUT VCC, input pulled down: node high while closed
+ *   matrix  keyboard matrix, A = the read line (pull-up), B = the scan line
+ *           (driven low in turn): node low only while closed AND scanned; the
+ *           release cannot be seen on the node, so release onset = command */
+enum { CW_GND = 0, CW_VCC = 1, CW_MATRIX = 2 };
+struct click_cfg {
+    char kind;       /* 'b' button number, 'k' key usage, 0 = channel not set up */
+    uint16_t target;
+    uint8_t wiring;  /* CW_* */
+    uint8_t act;     /* onset = closer command for both edges */
+};
+
 /* ---- core ---- */
 int out(const char *fmt, ...);
 uint64_t ms_to_ticks(uint32_t ms);

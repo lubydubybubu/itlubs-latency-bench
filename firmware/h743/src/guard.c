@@ -50,6 +50,14 @@
 #define GUARD_TEST_POINT() ((void)0)
 #endif
 
+/* Host test seam: what a fault handler does after making the board safe
+ * (test_guard returns to the test); on target it halts. */
+#ifndef GUARD_FAULT_HALT
+#define GUARD_FAULT_HALT()                                                                                             \
+    for (;;) {                                                                                                         \
+    }
+#endif
+
 #ifndef IRQ_HOST_TEST
 _Static_assert(IRQ_PRIO_GUARD < IRQ_PRIO_CAPTURE, "guard IRQs must have exclusive top priority");
 #endif
@@ -128,6 +136,32 @@ void guard_all_off(void)
     SOL_PORT->BSRR = (uint32_t)(SOL_IN_PIN | EM_PINS) << 16; /* GPIO ODR as well (pins are AF) */
     __DSB();
 }
+
+/* Fault path: guard_all_off() and every closer open (TMUX SEL / photoMOS
+ * LED low), also plain stores. STOP opens the closers through main.c; a
+ * fault never gets there, so the fault handlers below do it here. */
+#define CLOSER_PINS (GPIO_PIN_8 | GPIO_PIN_10 | GPIO_PIN_12 | GPIO_PIN_15)
+_Static_assert(NCLOSER == 4, "CLOSER_PINS lists every CTRL_PIN");
+void guard_fault_off(void)
+{
+    guard_all_off();
+    CTRL_PORT->BSRR = (uint32_t)CLOSER_PINS << 16;
+    __DSB();
+}
+
+/* Every fault vector (the configurable ones escalate to HardFault unless
+ * enabled, NMI does not): the guard IRQs cannot preempt a fault, so the
+ * outputs are dropped here; the TIM1 outputs also drop by hardware. */
+static void fault(void)
+{
+    guard_fault_off();
+    GUARD_FAULT_HALT();
+}
+void NMI_Handler(void) { fault(); }
+void HardFault_Handler(void) { fault(); }
+void MemManage_Handler(void) { fault(); }
+void BusFault_Handler(void) { fault(); }
+void UsageFault_Handler(void) { fault(); }
 
 /* ------------------------------------------------------------ PRIMASK sections */
 static uint32_t crit_enter(uint32_t *t0)

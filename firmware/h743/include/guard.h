@@ -6,6 +6,14 @@
 void guard_init(void);  /* after gpio_init (pins low): hands PE9/11/13 to TIM1 */
 void guard_audit(void); /* after every IRQ is configured: no other IRQ at the guard level */
 void guard_all_off(void); /* plain stores only: safe from any context, HardFault included */
+/* guard_all_off() + every closer open; plain stores. The fault handlers (NMI,
+ * HardFault, MemManage, BusFault, UsageFault, in guard.c) call it and halt. */
+void guard_fault_off(void);
+void NMI_Handler(void);
+void HardFault_Handler(void);
+void MemManage_Handler(void);
+void BusFault_Handler(void);
+void UsageFault_Handler(void);
 /* main loop: ERR;cmd=GUARD;reason=pulse|max_on|prio for each trip, and clears
  * the trip latch once reported and every output pin reads low */
 void guard_report(void);

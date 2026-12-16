@@ -38,8 +38,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: STOP ordering, on-time bounds, guard on simulated H7 registers, HID descriptor parser, latency matcher, main-loop drain, USB host capture on a simulated OTG_HS core (host, ASan+UBSan)
+      - name: STOP ordering, on-time bounds, guard on simulated H7 registers, HID descriptor parser, latency matcher, click/key matcher (multi-channel, wiring, chatter, boot/NKRO keys), main-loop drain, USB host capture on a simulated OTG_HS core (host, ASan+UBSan)
         run: make -C firmware/h743/test
+  web-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: benchmark page logic (strict press/release pairing, onset basis in stats and CSV, CLICKCH commit-on-confirm, DB Save refuses H743 results)
+        run: node --test web/benchmark/test/
   bridge:
     runs-on: windows-latest
     steps:

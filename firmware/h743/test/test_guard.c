@@ -26,7 +26,8 @@
  * is stopped (only a running counter, which ends itself, may drive one).
  *
  *   ./test_guard                 all groups
- *   ./test_guard hw|masked|repeat|solrun|load|mask|latch|stall|fuzz   one group */
+ *   ./test_guard hw|masked|repeat|solrun|load|mask|latch|stall|fuzz|fault   one group */
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -436,9 +437,9 @@ static void board_reset(void)
     cdc_fail = 0;
     observe();
 
-    /* main.c gpio_init: actuator pins GPIO outputs, low */
-    const int epins[3] = {9, 11, 13};
-    for (int i = 0; i < 3; i++) fake_gpioe.MODER = (fake_gpioe.MODER & ~(3u << (2 * epins[i]))) | (1u << (2 * epins[i]));
+    /* main.c gpio_init: actuator pins and closers (PE8/10/12/15) GPIO outputs, low */
+    const int epins[7] = {9, 11, 13, 8, 10, 12, 15};
+    for (int i = 0; i < 7; i++) fake_gpioe.MODER = (fake_gpioe.MODER & ~(3u << (2 * epins[i]))) | (1u << (2 * epins[i]));
     fake_gpiod.MODER = (fake_gpiod.MODER & ~(3u << 16)) | (1u << 16);
     /* timebase.c / main.c priorities */
     nv_prio[TIM2_IRQn] = IRQ_PRIO_CAPTURE, nv_en[TIM2_IRQn] = 1;
@@ -846,6 +847,70 @@ static int g_fuzz(void)
     return 0;
 }
 
+/* NMI and every fault vector: each actuator output and each closer reads
+ * low at the pad right after the handler, from any state (closers closed,
+ * SOL pulse, EM forward, MARKER on), with interrupts masked or not. STOP
+ * opens the closers through main.c; a fault must do it itself. */
+#ifndef OLD_GUARD_API
+static jmp_buf fault_jb;
+void fake_fault_halt(void) { longjmp(fault_jb, 1); }
+
+static int closer_pads(void)
+{
+    int m = 0;
+    for (int i = 0; i < NCLOSER; i++) {
+        int pin = __builtin_ctz(CTRL_PIN[i]);
+        m |= pin_level(&fake_gpioe, pin, 0) << i;
+    }
+    return m;
+}
+
+static int g_fault(void)
+{
+    static void (*const vec[])(void) = {NMI_Handler, HardFault_Handler, MemManage_Handler, BusFault_Handler,
+                                        UsageFault_Handler};
+    static const char *const vname[] = {"NMI", "HardFault", "MemManage", "BusFault", "UsageFault"};
+    volatile int cases = 0;
+    for (volatile unsigned v = 0; v < sizeof vec / sizeof vec[0]; v++) {
+        for (volatile int st = 0; st < 3; st++) {
+            char what[64];
+            snprintf(what, sizeof what, "fault %s state %d", vname[v], st);
+            board_reset();
+            for (int i = 0; i < NCLOSER; i++) CTRL_PORT->ODR |= CTRL_PIN[i]; /* every closer closed */
+            if (st == 0) {
+                port_marker(1);
+            } else if (st == 1) {
+                port_guard_pulse(150000);
+                port_sol(1);
+                port_marker(1);
+            } else {
+                cmd("EMOUT FWD");
+            }
+            settle();
+            if (closer_pads() != 0xF) fail(what, "closers not closed before the fault (%x)", closer_pads());
+            if (!any_high()) fail(what, "no actuator output on before the fault");
+            isr_dead = 1; /* a fault: no ISR and no main loop from here */
+            if (st == 2) __disable_irq();
+            if (!setjmp(fault_jb)) {
+                vec[v]();
+                fail(what, "handler returned");
+            }
+            sync();
+            if (closer_pads()) fail(what, "closer(s) still closed after the fault handler: %x", closer_pads());
+            if (any_high())
+                fail(what, "output high after the fault handler (IN1=%d IN2=%d SOL=%d MARKER=%d)", lvl[P_EM1], lvl[P_EM2],
+                     lvl[P_SOL], lvl[P_MARKER]);
+            advance_to(now + MS(900));
+            if (closer_pads() || any_high()) fail(what, "an output came back after the fault");
+            primask = 0;
+            cases++;
+        }
+    }
+    printf("fault: %d fault entries, every closer open and every actuator pin low at the pad\n", cases);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     const char *g = argc > 1 ? argv[1] : "";
@@ -859,6 +924,9 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "latch")) n += g_latch() == 0;
     if (all || !strcmp(g, "stall")) n += g_stall() == 0;
     if (all || !strcmp(g, "fuzz")) n += g_fuzz() == 0;
+#ifndef OLD_GUARD_API
+    if (all || !strcmp(g, "fault")) n += g_fault() == 0;
+#endif
     if (!n) {
         fprintf(stderr, "unknown group %s\n", g);
         return 2;
