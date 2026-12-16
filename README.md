@@ -61,7 +61,7 @@ The vendor's own TAB Rabbit / KeyRabbit desktop app is closed-source and is **no
 ```sh
 cd bridge && dotnet publish -c Release   # Windows, .NET 9 SDK
 ```
-The bridge listens only on `127.0.0.1:53941` (`/health`, `/status`, `/start`, `/stop`). The prebuilt `RabbitBridge.exe` served to the site admin is not part of this repo.
+The bridge listens only on `127.0.0.1:53941` (`/health`, `/status`, `/start`, `/stop`). Requests from any page other than itlubs.com (or a local `http://localhost` / `http://127.0.0.1` copy of `web/`) are refused, and `/start` / `/stop` accept only POST with such an Origin. The prebuilt `RabbitBridge.exe` served to the site admin is not part of this repo.
 
 ## Web pages
 
