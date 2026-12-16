@@ -21,7 +21,7 @@
  * level in test_guard.c.)
  *
  *   ./test_ctl                 all cases
- *   ./test_ctl legacy|astra|sweep|guard   one group */
+ *   ./test_ctl legacy|astra|sweep|guard|dut|drain   one group */
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -30,6 +30,7 @@
 
 #include "cmdq.h"
 #include "ctl.h"
+#include "loop.h"
 #include "timebase.h"
 
 /* ------------------------------------------------------------ fake board */
@@ -150,6 +151,14 @@ void port_sol(int on) { pin_set(P_SOL, on, now_t); }
 void port_em(int in1, int in2) { pin_set(P_EM1, in1, now_t), pin_set(P_EM2, in2, now_t); }
 void port_marker(int on) { pin_set(P_MARKER, on, now_t); }
 void port_stop_board(void) { closers_open_calls++; }
+int dut_ready = 1;
+int port_dut_ready(void) { return dut_ready; }
+int closer_state[4];
+uint64_t port_closer(int ch, int on)
+{
+    closer_state[ch] = on;
+    return now_t;
+}
 uint64_t tb_now(void) { return now_t; }
 
 static struct event evq[64];
@@ -467,8 +476,9 @@ static int legacy(void)
     ctl_event(&e);
     e.kind = EV_MOTION, e.level = 1, e.t = t_cmd + 200 + 2000000; /* +10 ms */
     ctl_event(&e);
-    e.kind = EV_RPT, e.t = t_cmd + 200 + 2000000 + 300000; /* +1.5 ms */
-    ctl_event(&e);
+    struct hid_state st = {0};
+    struct dut_report rp = {.t = t_cmd + 200 + 2000000 + 300000, .motion = 1, .dx = 3, .state = &st}; /* +1.5 ms */
+    ctl_report(&rp);
     assert(strstr(log_buf, "RES;1,1500,0;motion_us=10000.000;total_us=11500.000;drive=sense;drive_us=1.000|"));
     n++;
 
@@ -709,6 +719,286 @@ static int guard_cases(void)
     return n;
 }
 
+/* ------------------------------------------------------------ DUT host capture results (ctl.c + match.c)
+ * The board's USB host hands decoded reports to ctl_report; closer and
+ * SENSE/MOTION edges come as events. Checks the RES lines of the click/key
+ * run (press and release), the sensor run with no DUT and with a lost
+ * report, argument checks and STOP. */
+#define US 200u /* ticks per microsecond */
+static void edge(uint8_t kind, uint8_t ch, uint8_t level, uint64_t t)
+{
+    struct event e = {0};
+    e.kind = kind, e.ch = ch, e.level = level, e.t = t;
+    ctl_event(&e);
+}
+static void report(uint64_t t, uint32_t buttons, int key, int motion, int gap)
+{
+    static struct hid_state st;
+    memset(&st, 0, sizeof st);
+    st.buttons = buttons;
+    if (key > 0) st.keys[key >> 3] |= (uint8_t)(1u << (key & 7));
+    struct dut_report r = {.t = t, .gap = (uint8_t)gap, .motion = (uint8_t)motion, .dx = motion, .state = &st};
+    ctl_report(&r);
+}
+#define EXPECT(sub)                                                                  \
+    do {                                                                             \
+        if (!strstr(log_buf, sub)) {                                                 \
+            fprintf(stderr, "FAIL dut line %d: missing %s\n  log: %s\n", __LINE__, sub, log_buf); \
+            exit(1);                                                                 \
+        }                                                                            \
+    } while (0)
+
+static int dut_cases(void)
+{
+    int n = 0;
+
+    /* click run: 2 cycles of 100 ms, closer held 40 ms, target button 1 */
+    reset();
+    log_buf[0] = 0;
+    dut_ready = 1;
+    feed("CLICKRUN 1 100 40 2 b1\r\n");
+    loop_pass();
+    EXPECT("RUN;mode=click;actuator=closer;ch=1;interval_ms=100;duration_ms=40;count=2;target=b1;onset=sense;capture=board-host|");
+    advance_ms(10);
+    loop_pass();
+    if (closer_state[0] != 1) fail("dut click", "closer not on");
+    uint64_t t_on = now_t;
+    edge(EV_SENSE, 1, 1, t_on + 1 * US);   /* another channel: ignored */
+    edge(EV_SENSE, 0, 1, t_on + 2 * US);   /* switch node closes */
+    report(t_on + 100 * US, 0, -1, 1, 0);  /* motion only, button up */
+    report(t_on + 702 * US, 1, -1, 0, 0);  /* button 1 down */
+    EXPECT("RES;1,700,0;edge=press;onset=sense;onset_us=2.000;total_us=702.000;target=b1|");
+    advance_ms(40);
+    loop_pass();
+    if (closer_state[0] != 0) fail("dut click", "closer not off");
+    uint64_t t_off = now_t;
+    edge(EV_SENSE, 0, 0, t_off + 3 * US);
+    report(t_off + 253 * US, 0, -1, 0, 0);
+    EXPECT("RES;1,250,0;edge=release;onset=sense;onset_us=3.000;total_us=253.000;target=b1|");
+    /* cycle 2: no SENSE edge on press (flag 1); release window: the button
+     * was never reported down, so it is already up at the onset (flag 5) */
+    advance_ms(60);
+    loop_pass();
+    report(now_t + 500 * US, 0, -1, 1, 0);
+    advance_ms(40);
+    loop_pass();
+    EXPECT("RES;2,0,1;edge=press;onset=sense;onset_us=-1.000;total_us=-1.000;target=b1|");
+    edge(EV_SENSE, 0, 0, now_t + 3 * US);
+    advance_ms(60);
+    loop_pass();
+    EXPECT("RES;2,0,5;edge=release;");
+    EXPECT("DONE;count=2;capture=board-host|");
+    if (ctl_run_active()) fail("dut click", "run still active");
+    n++;
+
+    /* key run on closer 3, onset = command (matrix keyboards), key usage 4 */
+    reset();
+    log_buf[0] = 0;
+    feed("CLICKRUN 3 50 20 1 k0x04 act\r\n");
+    loop_pass();
+    EXPECT("RUN;mode=key;actuator=closer;ch=3;interval_ms=50;duration_ms=20;count=1;target=k4;onset=act;");
+    advance_ms(10);
+    loop_pass();
+    t_on = now_t;
+    report(t_on + 400 * US, 0, 5, 0, 0);   /* another key */
+    report(t_on + 1000 * US, 0, 4, 0, 0);
+    EXPECT("RES;1,1000,0;edge=press;onset=act;onset_us=0.000;total_us=1000.000;target=k4|");
+    advance_ms(20);
+    loop_pass();
+    t_off = now_t;
+    /* release: no report within the window -> flag 2 (timeout) */
+    advance_ms(30);
+    loop_pass();
+    EXPECT("RES;1,0,2;edge=release;onset=act;onset_us=0.000;total_us=-1.000;target=k4|");
+    n++;
+
+    /* press report lost (gap) between onset and the match: flag 4 */
+    reset();
+    log_buf[0] = 0;
+    feed("CLICKRUN 2 100 40 1 b2\r\n");
+    loop_pass();
+    advance_ms(10);
+    loop_pass();
+    t_on = now_t;
+    edge(EV_SENSE, 1, 1, t_on + 2 * US);
+    report(t_on + 900 * US, 2, -1, 0, 1);
+    EXPECT("RES;1,0,4;edge=press;");
+    n++;
+
+    /* sensor run with no DUT configured: flag 3 even with a MOTION edge */
+    reset();
+    log_buf[0] = 0;
+    dut_ready = 0;
+    feed("SOLRUN 300 150 1\r\n");
+    loop_pass();
+    advance_ms(10);
+    loop_pass();
+    uint64_t t_cmd = now_t;
+    edge(EV_MOTION, 0, 1, t_cmd + 10000 * US);
+    advance_ms(300);
+    loop_pass();
+    EXPECT("RES;1,0,3;motion_us=10000.000;total_us=-1.000;drive=cmd;drive_us=-1.000|");
+    dut_ready = 1;
+    n++;
+
+    /* sensor run: a loss after the MOTION edge, then a motion report: flag 4 */
+    reset();
+    log_buf[0] = 0;
+    feed("SOLRUN 300 150 1\r\n");
+    loop_pass();
+    advance_ms(10);
+    loop_pass();
+    t_cmd = now_t;
+    edge(EV_MOTION, 0, 1, t_cmd + 10000 * US);
+    ctl_dut_lost(t_cmd + 10500 * US);
+    report(t_cmd + 11000 * US, 0, -1, 1, 0);
+    EXPECT("RES;1,0,4;motion_us=10000.000;total_us=-1.000;drive=cmd;");
+    n++;
+
+    /* sensor run: motion report handed in before its MOTION edge (separate
+     * queues) still pairs, and a report before the edge does not */
+    reset();
+    log_buf[0] = 0;
+    feed("SOLRUN 300 150 1\r\n");
+    loop_pass();
+    advance_ms(10);
+    loop_pass();
+    t_cmd = now_t;
+    report(t_cmd + 9000 * US, 0, -1, 1, 0);
+    report(t_cmd + 11000 * US, 0, -1, 1, 0);
+    edge(EV_MOTION, 0, 1, t_cmd + 10000 * US);
+    EXPECT("RES;1,1000,0;motion_us=10000.000;total_us=11000.000;drive=cmd;drive_us=-1.000|");
+    n++;
+
+    /* arguments */
+    const char *bad[] = {"CLICKRUN 5 100 40 1 b1", "CLICKRUN 1 100 100 1 b1", "CLICKRUN 1 100 40 0 b1",
+                         "CLICKRUN 1 100 40 1 b33", "CLICKRUN 1 100 40 1 k2", "CLICKRUN 1 100 40 1 x1",
+                         "CLICKRUN 1 100 40 1 b1 foo", "CLICKRUN 1 70000 40 1 b1", "CLICKRUN"};
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        reset();
+        log_buf[0] = 0;
+        char line[64];
+        snprintf(line, sizeof line, "%s\r\n", bad[i]);
+        feed(line);
+        loop_pass();
+        if (!strstr(log_buf, "ERR;cmd=CLICKRUN;reason=args") || ctl_run_active()) fail("dut args", "%s accepted", bad[i]);
+        n++;
+    }
+
+    /* STOP in the middle of a press window: run ends, closers opened, STOPPED */
+    reset();
+    log_buf[0] = 0;
+    feed("CLICKRUN 1 100 40 5 b1\r\n");
+    loop_pass();
+    advance_ms(10);
+    loop_pass();
+    if (closer_state[0] != 1) fail("dut stop", "closer not on");
+    feed("STOP\r\n");
+    loop_pass();
+    if (ctl_run_active() || closers_open_calls < 1 || !strstr(log_buf, "STOPPED|")) fail("dut stop", "not stopped");
+    advance_ms(200);
+    loop_pass();
+    if (strstr(log_buf, "RES;")) fail("dut stop", "result after STOP");
+    n++;
+    return n;
+}
+
+/* ------------------------------------------------------------ main-loop drain (loop.c)
+ * Edges and DUT reports wait in two queues (events.c, usbh.c) until the main
+ * loop hands them to ctl.c. A window's timeout must never be evaluated while
+ * an item stamped inside the window is still queued: the match is already
+ * captured and must be reported, not flag 2. */
+#define QN 256
+static struct event qev[QN];
+static int qev_h, qev_t;
+static struct {
+    uint64_t t;
+    uint32_t buttons;
+    int motion;
+} qrp[QN];
+static int qrp_h, qrp_t;
+static int q_ev_peek(struct event *e)
+{
+    if (qev_t == qev_h) return 0;
+    *e = qev[qev_t];
+    return 1;
+}
+static int q_ev_pop(struct event *e)
+{
+    if (!q_ev_peek(e)) return 0;
+    qev_t++;
+    return 1;
+}
+static int q_rpt_peek_t(uint64_t *t)
+{
+    if (qrp_t == qrp_h) return 0;
+    *t = qrp[qrp_t].t;
+    return 1;
+}
+static void q_rpt_take(void)
+{
+    if (qrp_t == qrp_h) return;
+    report(qrp[qrp_t].t, qrp[qrp_t].buttons, -1, qrp[qrp_t].motion, 0);
+    qrp_t++;
+}
+static const struct loop_src qsrc = {q_ev_peek, q_ev_pop, ctl_event, q_rpt_peek_t, q_rpt_take};
+static void q_edge(uint8_t kind, uint8_t ch, uint8_t level, uint64_t t)
+{
+    assert(qev_h < QN);
+    qev[qev_h++] = (struct event){.t = t, .kind = kind, .ch = ch, .level = level};
+}
+static void q_report(uint64_t t, uint32_t buttons, int motion)
+{
+    assert(qrp_h < QN);
+    qrp[qrp_h].t = t, qrp[qrp_h].buttons = buttons, qrp[qrp_h].motion = motion;
+    qrp_h++;
+}
+/* the target's main loop: commands, then the queued input and run timing */
+static void main_pass(void)
+{
+    save_calls = 0;
+    ctl_commands();
+    loop_inputs(&qsrc, now_t);
+    pump_events();
+    assert(!irq_off);
+}
+
+static int drain_cases(void)
+{
+    int n = 0;
+    for (int burst = 0; burst <= 150; burst += 150) {
+        /* press window of a click run: SENSE edge, `burst` reports without
+         * the button, then the button-down report, all inside the window but
+         * still queued when the main loop reaches the window's end */
+        reset();
+        log_buf[0] = 0;
+        qev_h = qev_t = qrp_h = qrp_t = 0;
+        dut_ready = 1;
+        feed("CLICKRUN 1 100 40 1 b1\r\n");
+        main_pass();
+        advance_ms(10);
+        main_pass();
+        if (closer_state[0] != 1) fail("drain", "closer not on");
+        uint64_t t_on = now_t;
+        q_edge(EV_SENSE, 0, 1, t_on + 2 * US);
+        for (int i = 0; i < burst; i++) q_report(t_on + (10 + (uint64_t)i) * US, 0, 1);
+        q_report(t_on + 30000 * US, 1, 0); /* button 1 down, 10 ms before the window ends */
+        q_edge(EV_SENSE, 0, 0, t_on + 40000 * US + 3 * US); /* release edge: after the press window */
+        advance_ms(40); /* main loop late: the press window's end is due */
+        main_pass();
+        EXPECT("RES;1,29998,0;edge=press;onset=sense;onset_us=2.000;total_us=30000.000;target=b1|");
+        if (strstr(log_buf, "RES;1,0,2;edge=press")) fail("drain", "press reported as timeout (burst %d)", burst);
+        if (qev_t != 1 || qrp_t != qrp_h) fail("drain", "queue not drained up to now (burst %d)", burst);
+        /* release: the edge stamped after `now` of the previous pass is taken now */
+        q_report(now_t + 500 * US, 0, 0);
+        advance_ms(1);
+        main_pass();
+        EXPECT("RES;1,497,0;edge=release;onset=sense;onset_us=3.000;");
+        n++;
+    }
+    return n;
+}
+
 int main(int argc, char **argv)
 {
     const char *g = argc > 1 ? argv[1] : "all";
@@ -717,6 +1007,8 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "astra")) n += astra();
     if (all || !strcmp(g, "sweep")) n += sweep();
     if (all || !strcmp(g, "guard")) n += guard_cases();
+    if (all || !strcmp(g, "dut")) n += dut_cases();
+    if (all || !strcmp(g, "drain")) n += drain_cases();
     printf("test_ctl: %d cases passed (%s)\n", n, g);
     return 0;
 }

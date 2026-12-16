@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: STOP ordering, on-time bounds, guard on simulated H7 registers (host, ASan+UBSan)
+      - name: STOP ordering, on-time bounds, guard on simulated H7 registers, HID descriptor parser, latency matcher, main-loop drain, USB host capture on a simulated OTG_HS core (host, ASan+UBSan)
         run: make -C firmware/h743/test
   bridge:
     runs-on: windows-latest

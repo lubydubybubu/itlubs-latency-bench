@@ -20,6 +20,28 @@ static void gpio_af(GPIO_TypeDef *port, uint32_t pins, uint32_t af)
     HAL_GPIO_Init(port, &g);
 }
 
+/* OTG_HS + ULPI pins, clocks and NVIC, shared by the HS HID device (PCD) and
+ * the DUT host (HCD, usbh.c): one OTG_HS core, one role at a time. */
+void ulpi_msp_init(uint32_t irq_prio)
+{
+    /* ULPI: CK PA5, D0 PA3, D1 PB0, D2 PB1, D3 PB10, D4 PB11, D5 PB12,
+     * D6 PB13, D7 PB5, STP PC0, DIR PC2_C, NXT PC3_C (AF10) */
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    /* PC2_C / PC3_C reach the digital pads only with the analog switches closed */
+    HAL_SYSCFG_AnalogSwitchConfig(SYSCFG_SWITCH_PC2 | SYSCFG_SWITCH_PC3,
+                                  SYSCFG_SWITCH_PC2_CLOSE | SYSCFG_SWITCH_PC3_CLOSE);
+    gpio_af(GPIOA, GPIO_PIN_3 | GPIO_PIN_5, GPIO_AF10_OTG2_HS);
+    gpio_af(GPIOB, GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_5 | GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13,
+            GPIO_AF10_OTG2_HS);
+    gpio_af(GPIOC, GPIO_PIN_0 | GPIO_PIN_2 | GPIO_PIN_3, GPIO_AF10_OTG2_HS);
+    __HAL_RCC_USB1_OTG_HS_CLK_ENABLE();
+    __HAL_RCC_USB1_OTG_HS_ULPI_CLK_ENABLE();
+    HAL_NVIC_SetPriority(OTG_HS_IRQn, irq_prio, 0);
+    HAL_NVIC_EnableIRQ(OTG_HS_IRQn);
+}
+
 void HAL_PCD_MspInit(PCD_HandleTypeDef *hpcd)
 {
     if (hpcd->Instance == USB2_OTG_FS) {
@@ -29,22 +51,7 @@ void HAL_PCD_MspInit(PCD_HandleTypeDef *hpcd)
         HAL_NVIC_SetPriority(OTG_FS_IRQn, 6, 0);
         HAL_NVIC_EnableIRQ(OTG_FS_IRQn);
     } else {
-        /* ULPI: CK PA5, D0 PA3, D1 PB0, D2 PB1, D3 PB10, D4 PB11, D5 PB12,
-         * D6 PB13, D7 PB5, STP PC0, DIR PC2_C, NXT PC3_C (AF10) */
-        __HAL_RCC_GPIOA_CLK_ENABLE();
-        __HAL_RCC_GPIOB_CLK_ENABLE();
-        __HAL_RCC_GPIOC_CLK_ENABLE();
-        /* PC2_C / PC3_C reach the digital pads only with the analog switches closed */
-        HAL_SYSCFG_AnalogSwitchConfig(SYSCFG_SWITCH_PC2 | SYSCFG_SWITCH_PC3,
-                                      SYSCFG_SWITCH_PC2_CLOSE | SYSCFG_SWITCH_PC3_CLOSE);
-        gpio_af(GPIOA, GPIO_PIN_3 | GPIO_PIN_5, GPIO_AF10_OTG2_HS);
-        gpio_af(GPIOB, GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_5 | GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13,
-                GPIO_AF10_OTG2_HS);
-        gpio_af(GPIOC, GPIO_PIN_0 | GPIO_PIN_2 | GPIO_PIN_3, GPIO_AF10_OTG2_HS);
-        __HAL_RCC_USB1_OTG_HS_CLK_ENABLE();
-        __HAL_RCC_USB1_OTG_HS_ULPI_CLK_ENABLE();
-        HAL_NVIC_SetPriority(OTG_HS_IRQn, 5, 0);
-        HAL_NVIC_EnableIRQ(OTG_HS_IRQn);
+        ulpi_msp_init(5); /* HS HID device; host mode uses IRQ_PRIO_USBH (usbh.c) */
     }
 }
 

@@ -1,2 +1,5 @@
 test_ctl
 test_guard
+test_hidparse
+test_match
+test_usbh

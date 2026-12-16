@@ -2,7 +2,7 @@
 
 오너가 지금 쓰고 있는 **STM32H743 측정 보드**(이하 '현행 보드')를 v0.7 기준선으로 삼아, 같은 구조와 측정 방식을 유지하면서 재작업(bodge) 흔적이 가리키는 문제를 고친 **v0.8** 설계 문서입니다. KiCad 9 회로도, STM32H743 펌웨어 골격, `web/benchmark`의 H743 프로토콜 어댑터를 함께 둡니다.
 
-> **실보드 검증 미완료.** 이 문서의 회로도, 펌웨어, 웹 어댑터는 ERC, 넷리스트 대조, 펌웨어 빌드, 페이지 스크립트 검사까지만 거쳤습니다. 실제 보드(현행 H743 보드 또는 v0.8 PCB)에서 USB 열거, 타이머 캡처, 클로저, 솔레노이드 구동, STOP 확인 응답, 측정값을 확인하는 물리 검증은 아직 하지 않았습니다.
+> **실보드 검증 미완료.** 이 문서의 회로도, 펌웨어, 웹 어댑터는 ERC, 넷리스트 대조, 펌웨어 빌드, 호스트 테스트, 페이지 스크립트 검사까지만 거쳤습니다. 실제 보드(현행 H743 보드 또는 v0.8 PCB)에서 USB 열거(장치 모드와 DUT 호스트 모드), 타이머 캡처, 클로저, 솔레노이드 구동, STOP 확인 응답, 측정값을 확인하는 물리 검증은 아직 하지 않았습니다(DUT 호스트 캡처의 확인 항목은 4.3.6).
 
 ```
 hardware/
@@ -26,6 +26,7 @@ web/benchmark/index.html     기존 측정 페이지 + H743 프로토콜 어댑�
 **오너 결정 사항** (이 문서의 전제)
 - 측정 UI는 **웹 페이지**(`web/benchmark`, Web Serial)뿐이고 결과는 itlubs API에 저장합니다. **PC용 네이티브 헬퍼 앱은 두지 않습니다.**
 - 모든 타임스탬프는 **보드의 타이머 하나**로 찍습니다. PC 시계와 PC 시간 동기는 측정 경로에 없습니다.
+- 측정은 **PC 한 대**로 하고, XLAT처럼 **장치 자체의 성능**만 봅니다. 측정 대상 마우스/키보드(DUT)는 보드의 HS 포트(DUT 쪽 USB-A, USB3300 ULPI, FSUSB42를 DUT 쪽으로)에 꽂고, **보드가 USB 호스트**가 되어 HID 리포트를 자기 µs 타이머로 찍습니다(4.3). PC Raw Input, PC 쪽 네이티브 헬퍼, 두 번째 PC는 쓰지 않습니다. 같은 PC는 CONTROL CDC 포트로 `web/benchmark`만 돌립니다.
 - 클릭과 키는 **직결**(스위치 접점 양단에 선을 연결하고 보드가 전기적으로 닫음)로 측정합니다. 솔레노이드로 버튼을 누르지 않습니다.
 - 센서 지그는 **솔레노이드가 판을 움직입니다**(오너 정정: 지그의 `TSN0101B 12VDC 1.2A`는 전자석이 아니라 12 V 푸시풀 솔레노이드). 그래서 원래 보드처럼 솔레노이드 구동 채널(`SOL12V`, `SOL GATE`)을 둡니다.
 - `EM OUT` H-브리지는 원래 보드와 같이 두지만, 지그에서 무엇을 구동했는지는 **불명**이라 선택 사항입니다.
@@ -215,12 +216,12 @@ HS 배선(ULPI 12가닥 60 MHz, D+/D− 90 Ω)과 연속된 GND면 때문에 PCB
 
 - 명령 `SOLRUN <interval_ms> <duration_ms> <count>`: interval마다 `duration` 동안 솔레노이드를 켜고(SOL_IN = 1), 끝나면 꺼서 스프링이 판을 되돌립니다. 예시 파일의 설정은 300 ms / 150 ms / 110회입니다. `EMRUN`은 예전 웹 페이지와의 호환용 별칭이며 똑같이 **솔레노이드**를 구동합니다(EM OUT이 아님).
 - **t_drive(구동 시작)**: SOL_SENSE에서 SW가 떨어지는 엣지(하드웨어로 본 FET 턴온)를 씁니다. 그 엣지를 못 보면 게이트 명령 시각(SOL_IN GPIO 쓰기와 같은 임계 구역에서 찍음)을 씁니다. `RES`의 `drive=sense|cmd`가 어느 쪽인지, `drive_us`가 명령부터 감지 엣지까지의 시간을 알려 줍니다. `MARKER` 출력이 게이트 명령을 따라갑니다(로직 분석기 확인용).
-- 결과 플래그: 0 = 정상, 1 = 다음 구동까지 MOTION 하강 없음, 2 = MOTION 뒤 리포트 없음. 플래그 1/2 행의 latency 칸은 측정값이 아니라 자리 채움 0입니다.
+- 결과 플래그(4.3.4, 모든 측정 모드 공통): 0 = 리포트를 잡음, 1 = 다음 구동까지 MOTION 하강 없음, 2 = MOTION 뒤 움직임 리포트 없음, 3 = DUT가 열거되어 있지 않음, 4 = MOTION과 리포트 사이에 리포트를 잃었을 수 있음. 0이 아닌 행의 latency 칸은 측정값이 아니라 자리 채움 0입니다.
 
 ### 3.5 Raw Input 캡처와 보드 호스트 캡처의 관계
 
 - 예시 파일은 **PC Raw Input**으로 리포트 시각을 찍었습니다(파일 이름의 `b` 필드 = `rawinput`). 이 값에는 마우스 MCU + USB 외에 **PC의 USB 호스트 컨트롤러, Windows HID 스택, Raw Input 전달, 프로세스 스케줄링**이 더해지고, PC 시계와 보드 시계를 맞추는 오차도 들어갑니다.
-- v0.8의 **보드 호스트 캡처**(`b` 필드 = `board-host`)는 DUT를 보드의 USB-A에 꽂고 리포트 전송이 끝나는 순간을 같은 타이머로 찍습니다. PC가 경로에 없으므로 **board-host ≤ rawinput**이고, 둘의 차이가 대략 PC 쪽 입력 스택 지연입니다.
+- v0.8의 **보드 호스트 캡처**(`b` 필드 = `board-host`, 4.3)는 DUT를 보드의 USB-A에 꽂고 리포트의 DATA 패킷이 보드에 들어온 순간을 같은 타이머로 찍습니다. PC가 경로에 없으므로 **board-host ≤ rawinput**이고, 둘의 차이가 대략 PC 쪽 입력 스택 지연입니다. 측정 기준은 이 방식 하나이며, rawinput은 과거 결과와 비교할 때만 의미가 있습니다.
 - 두 방식의 결과를 섞어 비교하지 않도록 파일 이름에 캡처 방식을 반드시 남깁니다. 같은 마우스를 두 방식으로 한 번씩 측정해 차이를 기록해 두면 과거 Raw Input 결과와 비교할 수 있습니다.
 
 ### 3.6 결과 파일 형식 (기존과 호환)
@@ -242,7 +243,7 @@ HS 배선(ULPI 12가닥 60 MHz, D+/D− 90 Ω)과 연속된 GND면 때문에 PCB
 
 ## 4. 펌웨어와 웹
 
-### 4.1 펌웨어 골격 (`firmware/h743`, 0.8.0)
+### 4.1 펌웨어 골격 (`firmware/h743`, 0.9.0)
 
 STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = stm32cube`)로 작성했습니다. CI의 `h743` 잡이 `pio run`으로 빌드합니다.
 
@@ -257,10 +258,11 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 | `SOLRUN`(별칭 `EMRUN`) 솔레노이드 센서 실행, 구동 시작/MOTION/리포트 짝짓기, `RES` 결과 | 구현 |
 | `EMOUT` H-브리지 수동 구동 | 구현(용도 불명) |
 | 구동 출력 가드(SOL_IN, EM IN1/IN2 = TIM1 하드웨어 차단, TIM6 펄스 차단, TIM7 최대 ON 500 ms, 차단 래치) | 구현(실보드 검증 전, 아래 4.1.1 벤치 확인 항목) |
-| DUT 호스트 모드(ULPI 호스트, 리포트 = `RPT` 이벤트) | **TODO** (`HSMODE HOST`는 현재 오류 응답). 이것이 없으면 `SOLRUN` 결과는 플래그 2가 됩니다. |
+| DUT 호스트 캡처(ULPI 호스트, HID 열거와 디스크립터 해석, bInterval 폴링, OTG_HS 인터럽트 타임스탬프, 4.3) | 구현(실보드 검증 전, 4.3.6) |
+| `CLICKRUN` 클릭/키 실행(클로저 → SENSE 캡처 → 해당 버튼/키 리포트, 누름과 뗌) | 구현(실보드 검증 전) |
 
-명령: `STATUS`, `CLOSE/OPEN <ch>`, `PULSE <ch> <ms>`, `SOLRUN <interval> <duration> <count>`(별칭 `EMRUN`), `EMOUT FWD|REV|OFF`, `HIDMOVE <dx> <dy>`, `HIDCLICK <ms>`, `HSMODE HID|HOST`, `STOP`.
-출력: `EV;src=<sense1..4|motion|contact|pcin|sol>;node=<low|high>;t_us=`(`sol` = 솔레노이드 SW 노드, low = 구동 중), `ACT;…`, `SOL;n=;on=;t_us=`(게이트 명령), `EMOUT;…`, `HID;t_us=`, `RPT;…`, `RES;…`, `DONE;…`, `STOPPED`, `STATE;…`, `ERR;…`(가드 동작 시 `ERR;cmd=GUARD;reason=pulse|max_on;trips=<n>`, 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio;irq=<n>`). `STATE;…`에는 `guard_latched`(0이 아니면 구동 거부 중)와 `guard_crit_cyc`(가드가 PRIMASK로 인터럽트를 막은 가장 긴 구간, 400 MHz CPU 사이클)가 붙습니다.
+명령: `STATUS`, `CLOSE/OPEN <ch>`, `PULSE <ch> <ms>`, `SOLRUN <interval> <duration> <count>`(별칭 `EMRUN`), `CLICKRUN <ch> <interval> <hold> <count> <b<n>|k<usage>> [act]`, `EMOUT FWD|REV|OFF`, `HIDMOVE <dx> <dy>`, `HIDCLICK <ms>`, `HSMODE HID|HOST`, `DUTPOLL BINTERVAL|FRAME`, `RPTLOG ON|OFF`, `STOP`. (펌웨어 0.9.0)
+출력: `EV;src=<sense1..4|motion|contact|pcin|sol>;node=<low|high>;t_us=`(`sol` = 솔레노이드 SW 노드, low = 구동 중), `ACT;…`, `SOL;n=;on=;t_us=`(게이트 명령), `EMOUT;…`, `HID;t_us=`, `DUT;…`, `DUTIF;…`, `DUTRATE;…`, `RPT;…`(`RPTLOG ON`일 때만), `RES;…`, `DONE;…`, `STOPPED`, `STATE;…`(`dut=`, `dut_vid`, `dut_pid`, `dut_speed`, `dut_binterval`, `dut_period_us`, `dut_lost`, `dut_resync` 포함), `ERR;…`(가드 동작 시 `ERR;cmd=GUARD;reason=pulse|max_on;trips=<n>`, 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio;irq=<n>`). `STATE;…`에는 `guard_latched`(0이 아니면 구동 거부 중)와 `guard_crit_cyc`(가드가 PRIMASK로 인터럽트를 막은 가장 긴 구간, 400 MHz CPU 사이클)가 붙습니다.
 
 명령 수신: USB 인터럽트가 줄을 4칸 큐에 넣고 메인 루프가 하나씩 처리합니다. `STOP`은 큐를 거치지 않고 인터럽트에서 바로 우선 플래그를 세우므로, 큐가 차 있거나 `STATUS` 등이 처리 대기 중이어도 버려지지 않습니다. 메인 루프는 STOP 확인과 줄 꺼내기를 **한 임계 구역**(`cmdq_next`)에서 하므로, 그 사이에 다른 줄과 STOP이 끼어들 수 없습니다. STOP을 받으면 STOP보다 먼저 받은 줄을 모두 버리고, 상태 플래그와 상관없이 **모든 구동 출력(솔레노이드 게이트, EM OUT IN1/IN2, MARKER)을 무조건 끄고**, 클로저를 모두 열고 HID 클릭을 놓은 뒤 `STOPPED`를 보냅니다. 호스트가 읽지 않아 전송이 실패하면 성공할 때까지 다시 보내며, 그동안 STOP 뒤에 온 줄은 실행하지 않습니다. 실행 중에 `SOLRUN`을 다시 받아도 먼저 솔레노이드를 끄고 시작합니다. 큐가 넘쳐 다른 줄을 버리면 `ERR;cmd=RX;reason=overflow;dropped=<n>`을 보냅니다.
 
@@ -284,7 +286,7 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 - **인터럽트 우선순위 (`include/irq.h`).** 0 = 가드(TIM1 갱신, TIM6, TIM7)만, 1 = TIM2 캡처, 2 = EXTI, 5/6 = USB, 15 = SysTick. 다른 코드의 임계 구역(`port_irq_save`, `events.c`, `timebase.c`, 클로저)은 PRIMASK가 아니라 BASEPRI(우선순위 1 이상 차단)를 쓰므로 가드 인터럽트를 막지 않습니다. PRIMASK는 `guard.c` 안의 고정된 레지스터 접근 몇 개(30개 미만, 반복·외부 호출 없음)에만 쓰고, 그 최장 길이를 DWT 사이클 카운터로 재서 `STATUS`의 `guard_crit_cyc`로 보여 줍니다. 부팅 때 `guard_audit`가 NVIC를 훑어 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio`를 보냅니다. 5526714에서는 TIM2(IRQ 28)가 가드(54/55)와 같은 우선순위 0이라, 캡처가 계속 몰리면 테일 체이닝에서 번호가 낮은 TIM2가 매번 이겨 차단이 무한정 밀릴 수 있었습니다.
 - `SOLRUN`의 `duration`은 최대 498 ms(500 − 2)입니다. 가드가 출력을 끄면 웹 페이지가 `ERR;cmd=GUARD`를 토스트로 표시합니다.
 
-호스트 테스트는 두 개입니다(CI `h743-host-test`, ASan/UBSan, `make -C firmware/h743/test`).
+호스트 테스트는 다섯 개입니다(CI `h743-host-test`, ASan/UBSan, `make -C firmware/h743/test`). DUT 호스트 캡처용 `test_usbh`, `test_hidparse`, `test_match`와 `test_ctl`의 `dut`, `drain` 그룹은 4.3.5에 정리했습니다.
 
 `test/test_ctl.c`는 `ctl.c` + `cmdq.c`를 가드 모델과 함께 링크합니다(`port_guard_pulse`가 차단 시점을, 출력이 모두 꺼진 상태에서 켜지면 최대 ON 시점을 잡고, 그 시각에 모든 출력을 끔).
 
@@ -321,12 +323,86 @@ USB VID/PID는 pid.codes VID(0x1209)에 임시 PID 0x0001/0x0002를 썼습니다
 ### 4.2 웹 (`web/benchmark`)
 
 기존 페이지에 H743 어댑터만 추가했습니다.
-- VID 0x1209 / PID 0x0001 포트를 고르면 `h743` 프로토콜로 연결합니다.
-- '웹에서 측정 시작' 버튼이 `SOLRUN 300 150 110`(기본값, `h743Run` 객체)을 보내고 다시 누르면 `STOP`을 보냅니다. 페이지는 펌웨어의 `STOPPED`를 받은 뒤에만 대기 상태로 돌아갑니다. 2초 안에 응답이 없으면 오류 상태("STOP 확인 없음")를 띄우고 중지 버튼을 그대로 두어 다시 보낼 수 있게 합니다.
-- `RES` 줄을 샘플로 넣으므로 기존 통계, 차트, 표가 그대로 동작합니다. 단, 플래그가 0이 아닌 행(MOTION 없음, DUT 리포트 없음)은 지연값이 없으므로 평균, 표준편차, 중앙값, MAD, 유효 폴링레이트와 차트에서 빼고, 표에는 `FLAG n`으로 표시하며, CSV에는 플래그와 함께 남깁니다.
-- CSV 내보내기는 위 3.6의 형식과 파일 이름으로 씁니다.
+- VID 0x1209 / PID 0x0001 포트를 고르면 `h743` 프로토콜로 연결하고, 곧바로 `HSMODE HOST`를 보내 HS 포트를 DUT 호스트로 돌립니다.
+- 'BOARD-HOST CAPTURE · DUT' 패널이 DUT의 VID/PID, 속도(High/Full/Low), bInterval과 그에 따른 폴링 주기, 보드가 잰 리포트 간격(`DUTRATE`의 평균, 최소–최대), 인터페이스 목록, 리포트 손실 수를 보여 줍니다. 결과 제목 아래 연결 기기 줄에도 `DUT VID:PID · 속도 · bInterval`이 나옵니다. 기존 'USB POLLING' 패널은 bInterval로 정한 값과 `DUTRATE`로 잰 값을 씁니다.
+- 측정 종류: 센서(`SOLRUN`), 클릭(`CLICKRUN … b<n>`), 키(`CLICKRUN … k<usage>`). 채널, 타깃(버튼 번호 또는 키 usage, `0x2C`처럼 16진도 가능), 온셋(SENSE 엣지 / 명령 시각), interval, duration(hold), count, DUT 폴링 방식(`DUTPOLL`)을 고릅니다.
+- '웹에서 측정 시작' 버튼이 고른 명령(센서 기본값 `SOLRUN 300 150 110`)을 보내고 다시 누르면 `STOP`을 보냅니다. 페이지는 펌웨어의 `STOPPED`를 받은 뒤에만 대기 상태로 돌아갑니다. 2초 안에 응답이 없으면 오류 상태("STOP 확인 없음")를 띄우고 중지 버튼을 그대로 두어 다시 보낼 수 있게 합니다.
+- `RES` 줄을 샘플로 넣으므로 기존 통계, 차트, 표가 그대로 동작합니다. 클릭/키 실행의 `edge=press|release`는 기존 PRESS/RELEASE 패널로 나뉩니다. 플래그가 0이 아닌 행(4.3.4)은 지연값이 없으므로 평균, 표준편차, 중앙값, MAD, 유효 폴링레이트와 차트에서 빼고, 표에는 `FLAG n`으로 표시하며, CSV에는 플래그와 함께 남깁니다.
+- CSV 내보내기는 위 3.6의 형식과 파일 이름으로 씁니다(`b` = `board-host`). 센서 실행은 `m` = `mouse-move-latch` 파일 하나, 클릭/키 실행은 edge마다 파일 하나씩(`m` = `mouse-click-latch-press` / `-release`, `key-latch-press` / `-release`)이며 `duration`은 클로저를 잡고 있는 시간입니다. 유효 폴링레이트 식은 바꾸지 않았습니다(3.7의 주의 그대로).
 
 PC 쪽 네이티브 코드는 없습니다. 선택적으로 웹 페이지가 `event.timeStamp`로 브라우저 이벤트 시각을 함께 기록해 참고값을 보여 줄 수는 있지만, 결과값은 항상 보드 타임스탬프입니다.
+
+### 4.3 DUT 호스트 캡처 (`board-host`)
+
+`src/usbh.c`(USB 호스트), `src/hidparse.c`(디스크립터), `src/match.c`(온셋-리포트 짝짓기), `src/ctl.c`(측정 실행). `HSMODE HOST`가 OTG_HS의 장치 스택을 내리고 FSUSB42 SEL을 DUT 쪽(HSD2)으로 돌린 뒤 USB3300을 리셋하고 HAL HCD로 호스트를 시작합니다(VBUS = PHY CPEN → TPS2051C). `HSMODE HID`는 반대로 HS HID 장치로 돌아갑니다. H743의 HS 코어는 하나라 두 역할을 동시에 하지 않습니다.
+
+#### 4.3.1 열거 범위
+
+- 보드 USB-A에 **직접** 꽂힌 장치 하나. **허브는 범위 밖**입니다(장치 디스크립터의 클래스가 허브면 `DUT;state=error;reason=hub`). 허브 안의 장치, 허브를 내장한 키보드도 마찬가지입니다.
+- 속도: High speed(480M, 8 kHz 마우스), Full speed(12M, 1 kHz 장치), Low speed(1.5M). 속도는 포트 리셋 뒤 코어가 판정합니다(USB3300이 HS chirp 처리).
+- 절차: 연결 디바운스 200 ms → 포트 리셋 50 ms(메인 루프를 막지 않는 상태 기계) → 장치 디스크립터 8바이트(EP0 MPS) → `SET_ADDRESS 1` → 장치 디스크립터(VID/PID) → 구성 디스크립터 → `SET_CONFIGURATION` → HID 인터페이스마다 `SET_IDLE 0`(STALL 허용), 부트 인터페이스면 `SET_PROTOCOL report`, 리포트 디스크립터 읽기와 해석. 각 단계 실패는 포트 리셋부터 3번까지 다시 하고, 그래도 안 되면 `DUT;state=error;step=…;reason=…`.
+- **리포트 프로토콜**을 씁니다(PC와 같음. 8 kHz 등 고속 모드는 대부분 리포트 프로토콜에서만 동작). 리포트 디스크립터에서 버튼, X/Y, 키를 찾지 못한 부트 인터페이스만 부트 프로토콜과 고정 레이아웃으로 바꿉니다. 장치가 `SET_PROTOCOL boot`를 거부(STALL, 오류, 시간 초과)하면 부트 레이아웃을 쓰지 않습니다. 해석한 리포트 디스크립터에 쓸 것이 있으면 리포트 프로토콜 그대로 그것을 쓰고, 없으면 그 인터페이스를 쓰지 않습니다(`DUTIF;…;proto=none;polled=0;…;err=set_protocol`, 웹 페이지 "사용 불가"). 쓸 수 있는 인터페이스가 하나도 없으면 `DUT;state=error;step=start;reason=no_usable_iface`입니다.
+- 알트 세팅 0의 HID 인터페이스 중 인터럽트 IN 엔드포인트가 있는 것을 최대 4개까지, 그중 버튼/X/Y/키가 있는 것을 모두 동시에 폴링합니다(게이밍 마우스와 키보드는 인터페이스가 여러 개이고 키가 NKRO 인터페이스로 나오는 경우가 많음). 버튼과 키 상태는 인터페이스를 합쳐(OR) 판정합니다.
+- 리포트 디스크립터 해석(`hidparse.c`): Input 항목만, 리포트 ID별 비트 위치. Button 페이지(버튼 1–32), Generic Desktop X/Y/휠(크기 1–32비트, 12비트 묶음 포함, 논리 최소값이 음수면 부호 있음. X/Y는 Relative 항목만 움직임으로 봅니다. 조이스틱, 태블릿, 디지타이저의 Absolute X/Y는 위치라서 움직임 판정에 쓰지 않습니다), Keyboard 페이지의 비트맵(수식키, NKRO)과 배열(6KRO, ErrorRollOver면 이전 상태 유지). 확장(4바이트) usage, Push/Pop, long item. Consumer와 벤더 페이지는 건너뜁니다. 리포트는 앞 64바이트까지 해석합니다.
+- 범위 밖: 허브, HS high-bandwidth 엔드포인트(mult > 0, 마이크로프레임당 한 트랜잭션만 씀), 등시 전송, 서스펜드/원격 깨우기, Output 리포트(LED).
+
+#### 4.3.2 폴링
+
+- **PC와 같은 주기**(기본, `DUTPOLL BINTERVAL`): HS는 2^(bInterval−1) × 125 µs(bInterval 1 = 8 kHz), FS/LS는 bInterval ms를 2의 거듭제곱으로 내린 값(최대 32 ms, EHCI/xHCI와 같음). `DUTPOLL FRAME`은 매 (마이크로)프레임 폴링합니다(PC보다 빠름, 비교용).
+- 다음 IN 요청은 완료나 NAK 직후 **인터럽트 안에서** 냅니다(다음 프레임이 차례면 바로, 아니면 그 한 프레임 전 SOF 인터럽트에서). 메인 루프가 바빠도 폴링이 밀리지 않습니다. HAL은 URB_DONE 콜백 뒤에 데이터 토글을 바꾸므로 재요청은 HAL 처리기가 끝난 뒤에 합니다.
+- 장치는 보드의 프레임 시계와 상관없이 움직임/클릭을 만들므로, PC에서처럼 폴링 대기(0 ~ 주기)가 결과에 균일하게 섞입니다. 3.7의 유효 폴링레이트 식이 기대는 성질 그대로입니다.
+- **설정 주기**는 `DUTIF`의 `binterval`, `period_us`로, **잰 리포트 간격**은 `DUTRATE`(1초마다 인터페이스별 리포트 수, 평균, 최소, 최대 µs)로 보냅니다. 마우스는 움직일 때만 리포트를 보내므로(멈춰 있으면 NAK) 잰 간격은 계속 움직이는 동안의 값입니다.
+
+#### 4.3.3 타임스탬프 위치와 남는 오차
+
+리포트 시각 = **DATA 패킷의 RX FIFO 항목을 꺼낸(GRXSTSP pop) 직후의 TIM2**(64비트, 5 ns). `usbh_irq`는 HAL보다 먼저 RX FIFO를 직접 비웁니다(`rx_drain`: RXFLVL이 서 있는 동안 항목을 하나씩 꺼내고, 꺼낸 직후 `tb_now()`). pop이 성공했다는 것은 그 패킷이 읽기 전에 이미 FIFO에 있었다는 뜻이므로, 처리기가 어디서 선점되든 **찍힌 시각은 패킷보다 이르지 않습니다**(불변식, `test_usbh stamp`). 예전처럼 진입 시각을 먼저 읽고 상태를 나중에 읽으면, 그 사이 선점 중에 들어온 패킷에 더 이른 시각이 붙을 수 있었습니다. 더 늦은 전송 완료(XFRC) 인터럽트 시각은 쓰지 않습니다.
+
+RX FIFO를 먼저 비우는 이유: HAL은 채널 인터럽트(HCINT)를 RXFLVL보다 먼저 처리하므로, XFRC와 RXFLVL이 함께 서 있으면 받은 바이트 수 0으로 전송 완료를 처리해 리포트가 조용히 사라질 수 있습니다. HAL이 도는 동안 RXFLVL은 마스크해 HAL은 FIFO를 읽지 않고, 그 사이 들어온 패킷은 인터럽트를 다시 걸어 `rx_drain`이 처리합니다.
+
+진입 시 비운 뒤 HAL이 HCINT를 보기 전에 DATA 패킷과 XFRC가 들어오는 경우도 있습니다. 예전에는 HAL이 0바이트로 완료하고 파이프를 다시 걸어, FIFO에 남은 패킷이 다음 요청에 들어가 다음 패킷과 한 리포트로 합쳐졌습니다(bInterval 1, MPS 8에서 3바이트 두 개 → 6바이트 하나, gap 0, 손실 0). 지금은: 인터럽트 IN 요청 하나 = 패킷 하나(길이 MPS)이므로 **리포트 = DATA 패킷 하나**이고, `rx_drain`이 pop할 때 바로 링에 넣습니다. 채널 완료(XFRC/NAK/halt 콜백)는 장부만 정리하며, 그 직전과 파이프를 다시 걸기 직전(`pipe_submit`)에 RXFLVL이 꺼질 때까지 FIFO를 다시 비웁니다. 그래서 완료보다 먼저 온 패킷은 항상 자기 요청에 붙고, 두 패킷이 한 리포트로 합쳐지는 일은 구조적으로 없습니다. 어긋남(손실 아님)은 `dut_resync`로 셉니다: 기다리는 요청이 없는 DATA 패킷(그래도 따로 리포트), DATA 없는 완료. 담을 수 없는 패킷(파이프가 멈춘 채널, 링 넘침)은 버리되 손실로 셉니다(다음 리포트의 gap → 플래그 4).
+
+| 구간 | 크기 | 이유 |
+|---|---|---|
+| IN 토큰 시작 → DATA 패킷 끝 (버스 위 트랜잭션 자체) | HS 8바이트 약 0.5 µs, 64바이트 약 1.5 µs. FS 8바이트 약 12 µs, 64바이트 약 50 µs. LS 8바이트 약 100 µs | 패킷이 다 들어와 CRC가 확인돼야 코어가 FIFO에 넣습니다. 보드는 패킷의 **끝**을 찍습니다. PC 호스트 컨트롤러도 패킷이 다 와야 쓸 수 있으므로 같은 기준점입니다. |
+| DATA 패킷 끝 → RXFLVL | 약 0.1 µs | USB3300 수신 경로와 ULPI(60 MHz) 몇 클록, 코어의 FIFO 기록 |
+| RXFLVL → 처리기 진입 | 보통 0.1 µs 미만, 최악 수 µs(실측 필요) | 진입 12사이클(400 MHz). 더 높은 우선순위(가드 0, TIM2 캡처 1, EXTI 2)의 짧은 처리기와 `irq_mask_save`(BASEPRI) 구간이 앞서면 그만큼 늦어집니다. OTG_HS 처리기가 HAL 부분(SOF, 채널 인터럽트, 재요청)을 실행하는 중에 들어온 패킷은 그 처리기가 끝나고 다시 진입할 때까지(한 번 실행 시간, 약 1–3 µs 추정) 늦어집니다. |
+| 진입 → pop 뒤 TIM2 읽기 | 약 0.05–0.1 µs, 같은 인터럽트에서 앞선 항목이 있으면 그 FIFO 읽기만큼 더(64바이트 약 0.1 µs) | GINTSTS 읽기, GRXSTSP pop, `tb_now`. 늦어지는 쪽으로만 작용합니다. |
+| 장치가 리포트를 준비한 시각 → 토큰 | 0 ~ 폴링 주기 | 오차가 아니라 측정하려는 값(장치 + 폴링 대기)의 일부입니다. PC도 같은 대기를 겪습니다. |
+
+`OTG_HS`는 호스트 모드에서 우선순위 3(`IRQ_PRIO_USBH`, `irq.h`)입니다. EXTI(2)보다 낮게 두어 긴 USB 처리기가 SENSE3/4·CONTACT·SOL_SENSE의 엣지 시각을 밀지 않게 했고, CDC(OTG_FS, 6)보다 높습니다. MOTION과 SENSE1/2는 TIM2 하드웨어 캡처라 인터럽트 지연과 상관없습니다.
+
+#### 4.3.4 측정 모드와 결과
+
+| 모드 | 명령 | 온셋(보드 타이머) | 리포트 조건 | 창(타임아웃) |
+|---|---|---|---|---|
+| 센서 | `SOLRUN <interval> <duration> <count>` | 구동 시작(3.4) 뒤 첫 MOTION 하강(TIM2_CH3 캡처) | X 또는 Y가 0이 아닌 첫 리포트 | 다음 구동까지 |
+| 클릭 | `CLICKRUN <ch> <interval> <hold> <count> b<n>` | 클로저를 닫은(연) 명령 뒤 그 채널 SENSE의 첫 엣지(SENSE1/2 = TIM2 캡처, 3/4 = EXTI). 방향은 보지 않음(공통 GND, 공통 VCC, 매트릭스 모두) | 누름: 그 리포트 뒤 상태에서 버튼 n이 눌림. 뗌: 놓임 | 누름: 클로저를 여는 시점까지(hold). 뗌: 다음 닫음까지 |
+| 키 | `CLICKRUN … k<usage>` (`k4` = A, `k0x2C` = Space) | 같음. `act`를 붙이면 클로저 명령 시각(매트릭스 키보드, 2.3) | 키 usage가 눌림 / 놓임 | 같음 |
+
+- 결과 줄. 센서: `RES;<i>,<latency_us>,<flag>;motion_us=;total_us=;drive=;drive_us=`(3.6과 같음). 클릭/키: `RES;<i>,<latency_us>,<flag>;edge=press|release;onset=sense|act;onset_us=<온셋 − 명령>;total_us=<리포트 − 명령>;target=b1|k4`. latency = 리포트 − 온셋.
+- **플래그**: 0 = 리포트를 잡음, 1 = 창 안에 온셋 엣지 없음, 2 = 온셋 뒤 조건에 맞는 리포트 없이 창이 끝남(타임아웃), 3 = 창을 열 때 DUT가 열거되어 있지 않음(0이 아닌 다른 플래그를 덮음), 4 = 온셋과 짝 리포트 사이(짝이 없으면 창 끝까지)에 리포트를 잃었을 수 있음(링 넘침, 3회 전송 오류, babble, STALL, 응답 없는 요청, 담을 수 없어 버린 DATA 패킷), 5 = 온셋 직전에 이미 그 상태(누름 측정인데 이미 눌려 있음, 뗌 측정인데 이미 놓여 있음).
+- 짝짓기는 시각으로만 합니다. 엣지 큐와 리포트 큐를 메인 루프가 시각 순서로 합쳐 꺼내고, 온셋보다 늦은 리포트가 온셋보다 먼저 처리되어도 `match.c`가 보관했다가 온셋이 오면 다시 봅니다.
+- 타임아웃은 큐를 비운 뒤에만 판정합니다(`loop.c`). 메인 루프는 매 회 그 회의 시각(now)까지 찍힌 엣지와 리포트를 개수 제한 없이 모두 넘긴 다음 `ctl_poll(now)`로 창의 끝을 봅니다. 그래서 창 안에서 이미 잡힌 리포트가 큐에 남아 타임아웃(플래그 1, 2)으로 보고되는 일이 없습니다.
+
+#### 4.3.5 호스트 테스트 (CI, 하드웨어 없이)
+
+- `test_usbh`(`usbh.c` + `hidparse.c` 그대로, `fake/stm32h7xx_hal.h` 위의 OTG_HS 코어/HAL HCD/장치 시뮬레이터. HAL 처리 순서는 실제와 같게 SOF → 채널 인터럽트 → RXFLVL): `stamp` = 처리기의 k번째 타이머 읽기 직후에 패킷이 들어와도 리포트 시각 ≥ 패킷 시각, `order` = XFRC와 RXFLVL이 함께 서 있어도 리포트가 남음, `drop` = 한 요청에 온 두 번째 패킷은 따로 리포트(합쳐지지 않음, `resync`로 셈), 담을 수 없는 패킷은 손실로 세어지고 다음 리포트에 gap, `interleave` = 진입 시 비운 뒤 HAL 진입에서 DATA+XFRC가 들어와도 3바이트 리포트 두 개(합쳐지지 않음), `sweep` = 패킷 B를 처리기의 모든 시험 지점(진입 비움 후, HAL 진입, SOF 후, HCINT 읽은 뒤 콜백 전, 콜백 안 비움 후, HCINT 후, HAL 복귀 후, 파이프 재요청 직전, 다음 SOF 인터럽트들)에 넣어도 패킷마다 리포트 하나, 크기 정확, gap·손실 0(물리 모드: 장치는 걸린 요청에만 응답, resync 0 / 원시 모드: 상태와 상관없이 그 지점에 넣음; XFRC 동시/마커 pop 시; 앞선 패킷 A 있음/없음), `boot` = `SET_PROTOCOL boot` 수락(부트 레이아웃), 거부(인터페이스 사용 불가, `no_usable_iface`), 한 인터페이스만 거부(나머지는 리포트 프로토콜로 폴링). `stamp`/`order`/`drop`/`boot`는 해당 수정 전 `usbh.c`에서, `interleave`/`sweep`은 ea5da6c의 `usbh.c`에서 실패하는 것을 확인했습니다(6바이트로 합쳐진 리포트).
+- `test_hidparse`(`hidparse.c` 그대로): HID 1.11 부록의 부트 마우스와 부트 키보드, 조이스틱과 상대/절대 포인터 혼합 장치(절대 X/Y는 움직임 아님), 리포트 ID와 16비트 X/Y·16버튼·휠·Consumer가 섞인 게이밍 마우스, 12비트 묶음 X/Y, NKRO 비트맵 키보드(실행 병합), 확장 usage·Push/Pop·long item, 잘린 항목·ID 0·짝 없는 Pop·거꾸로 된 범위·벤더 전용 디스크립터, 짧은 리포트, ErrorRollOver, 복합 장치 구성 디스크립터(OUT 엔드포인트, 알트 세팅, 벤더 인터페이스, wTotalLength, mult), bInterval → 주기(HS/FS/LS).
+- `test_match`(`match.c` 그대로): 온셋-리포트 짝짓기, 온셋보다 이른 리포트, 큐 순서가 뒤바뀐 경우, 첫 온셋만 인정, 누름/뗌(상태형), 이미 그 상태(플래그 5)와 그 판정을 뒤집는 리포트, 리포트 손실(짝 전/후, 온셋 전/후, 손실 목록 넘침), 타임아웃(플래그 1, 2).
+- `test_ctl`의 `dut` 그룹(`ctl.c` + `match.c`): `CLICKRUN` 2주기의 누름/뗌 `RES` 줄과 값, 다른 채널 엣지 무시, 온셋 없음, 이미 놓임, `act` 온셋의 키 실행과 뗌 타임아웃, 손실(플래그 4), DUT 없음(플래그 3), 큐 순서가 뒤바뀐 센서 짝짓기, 인자 검사, 누름 창 중 `STOP`. `drain` 그룹(`loop.c`): 창 끝 시점에 SENSE 엣지와 짝 리포트(앞에 리포트 0개 또는 150개)가 아직 큐에 있어도 타임아웃이 아니라 결과가 나옴(예전 순서에서는 플래그 1, 순서만 고치고 64개 제한을 두면 플래그 2).
+- 짝짓기 검사를 빼거나(대기 리포트 재검사, 손실 시각 비교, 이미-그-상태 판정) 키 배열과 비트맵의 처리 순서를 바꾸면 해당 테스트가 실패하는 것을 로컬에서 확인했습니다.
+- `pio run`(CI `h743`)이 `usbh.c`를 포함한 펌웨어 전체를 경고 없이 빌드합니다. `test_usbh`의 HAL은 실제 HAL의 처리 순서를 흉내 낸 것이고, 실제 코어의 타이밍, 8 kHz 지속 폴링, 타임스탬프 오차의 크기는 실보드에서만 확인됩니다(4.3.6의 3, 4).
+
+#### 4.3.6 실보드에서 확인할 것 (DUT 호스트)
+
+1. **호스트 기동**: `HSMODE HOST`에서 FSUSB42 SEL = HSD2, USB3300 CPEN → TPS2051C로 DUT VBUS가 켜지는지, 과전류 FLT(PE3). HS 장치의 chirp와 HS 판정, FS/LS 장치 판정, 뽑고 다시 꽂기, `HSMODE HID` ↔ `HOST` 반복 뒤 PC가 HS HID 장치를 다시 인식하는지.
+2. **열거**: 8 kHz HS 마우스, 1 kHz FS 마우스, 무선 동글(복합), NKRO 키보드, 부트 전용 키보드, LS 장치에서 `DUT`/`DUTIF` 줄(VID/PID, 속도, bInterval, 프로토콜, xy/buttons/keys)이 맞는지. 허브를 꽂으면 `reason=hub`.
+3. **폴링 주기**: 마우스를 계속 움직일 때 `DUTRATE` 평균이 HS bInterval 1에서 125 µs, FS 1 kHz에서 1000 µs 근처인지, `dut_lost`가 0으로 남는지(CDC가 바쁠 때 포함). USB 프로토콜 분석기(예: Total Phase Beagle USB 480)로 보드가 실제로 그 주기로 IN 토큰을 내는지.
+4. **타임스탬프 오차**: 분석기의 DATA 패킷 시각과 보드 `RPT` 시각(`RPTLOG ON`)을 공통 기준(MARKER 펄스를 분석기 디지털 입력에)으로 맞춰 비교. 목표는 보통 1 µs 미만, 최악 수 µs, 항상 보드 시각 ≥ 패킷 끝(코드의 불변식은 `test_usbh stamp`가 보지만, 크기는 실측으로만 확정). DWT로 OTG_HS 처리기 실행 시간을 재서 4.3.3의 최악값을 확정.
+5. **우선순위 영향**: 8 kHz 마우스를 움직이는 동안 SENSE3/4에 신호 발생기 엣지를 넣어 EXTI 시각의 흔들림이 USB 부하 없을 때와 같은지.
+6. **종단 비교**: 같은 유선 마우스의 클릭을 `CLICKRUN 1 … b1`과 XLAT로 각각 재서 분포가 맞는지(폴링 대기만큼의 폭, 평균 차이). 센서 지그(PAW3950)로 `SOLRUN`을 돌려 과거 `rawinput` 결과보다 작거나 같은지(3.5).
+7. **클로저와 SENSE 극성**: 공통 GND형 버튼, 공통 VCC형, 매트릭스 키보드(`act` 온셋)에서 온셋 엣지가 기대대로 잡히는지(`onset_us`가 수십 ns–µs 수준인지).
+8. **DUT 전원**: 고전력 키보드에서 VBUS 500 mA 제한(8장 6번)과 열거 안정성.
 
 ---
 

@@ -10,7 +10,6 @@ enum ev_kind {
     EV_SOL,     /* solenoid gate command edge (sensor jig) */
     EV_SOLSENSE, /* solenoid drain (SW) edge: level 0 = SW low = drive started */
     EV_HID,     /* board-generated HID report left the HS port (IN complete) */
-    EV_RPT,     /* DUT HID report captured in host mode (TODO) */
 };
 
 struct event {
@@ -24,4 +23,5 @@ struct event {
 
 void ev_push(const struct event *e); /* ISR-safe */
 int ev_pop(struct event *e);
+int ev_peek(struct event *e); /* oldest event without removing it */
 uint32_t ev_drops(void);

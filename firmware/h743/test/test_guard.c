@@ -391,6 +391,8 @@ int port_write(const char *s, uint16_t n)
     return 0;
 }
 void port_stop_board(void) {}
+int port_dut_ready(void) { return 1; }
+uint64_t port_closer(int ch, int on) { (void)ch, (void)on; return tb_now(); }
 void port_command(char *cmd, char *a1, char *a2, char *a3)
 {
     (void)a1, (void)a2, (void)a3;

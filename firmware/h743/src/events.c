@@ -27,4 +27,11 @@ int ev_pop(struct event *e)
     return 1;
 }
 
+int ev_peek(struct event *e)
+{
+    if (tail == head) return 0;
+    *e = ring[tail];
+    return 1;
+}
+
 uint32_t ev_drops(void) { return drops; }

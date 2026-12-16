@@ -9,7 +9,13 @@ extern PCD_HandleTypeDef hpcd_hs;
 
 void SysTick_Handler(void) { HAL_IncTick(); }
 void OTG_FS_IRQHandler(void) { HAL_PCD_IRQHandler(&hpcd_fs); }
-void OTG_HS_IRQHandler(void) { HAL_PCD_IRQHandler(&hpcd_hs); }
+extern volatile int hs_host; /* main.c */
+void usbh_irq(void);
+void OTG_HS_IRQHandler(void)
+{
+    if (hs_host) usbh_irq(); /* DUT host: report timestamps (usbh.c) */
+    else HAL_PCD_IRQHandler(&hpcd_hs);
+}
 
 void HardFault_Handler(void)
 {

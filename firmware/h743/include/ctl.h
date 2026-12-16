@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "events.h"
+#include "hidparse.h"
 
 /* ---- port, supplied by main.c (target) or the host test ---- */
 uint32_t port_irq_save(void);      /* mask every IRQ except the guard, return previous state */
@@ -29,6 +30,10 @@ void port_guard_pulse(uint32_t us);
 #define CTL_MAX_ON_MS 500u     /* absolute limit for any continuous on period */
 uint64_t tb_now(void);
 void ev_push(const struct event *e);
+int port_dut_ready(void);          /* DUT enumerated and its HID endpoints polled */
+/* Closer channel ch (0-based) on/off; returns the command timestamp (taken
+ * with the pin write in one critical section, like the solenoid gate). */
+uint64_t port_closer(int ch, int on);
 
 /* ---- core ---- */
 int out(const char *fmt, ...);
@@ -38,6 +43,20 @@ uint64_t ms_to_ticks(uint32_t ms);
  * acknowledging STOPPED, then runs the line. */
 void ctl_commands(void);
 void ctl_poll(uint64_t now);           /* run timing: solenoid on/off, results */
-void ctl_event(const struct event *e); /* pairing: drive start, MOTION, report */
+void ctl_event(const struct event *e); /* pairing: drive start, MOTION, SENSE edges */
+
+/* One DUT input report captured by the board's USB host (usbh.c), decoded
+ * (hidparse.c). t = board timestamp of the IN transfer; state = buttons and
+ * keys of the device after this report (all polled interfaces merged). */
+struct dut_report {
+    uint64_t t;
+    uint8_t gap;    /* reports may have been lost right before this one */
+    uint8_t motion; /* X or Y non-zero in this report */
+    int32_t dx, dy;
+    const struct hid_state *state;
+};
+void ctl_report(const struct dut_report *r);
+void ctl_dut_lost(uint64_t t); /* a report was lost (ring overflow, transfer error) */
+void ctl_dut_reset(void);      /* device attached/detached: forget its last state */
 int ctl_run_active(void);
 void ctl_reset(void);                  /* host test only */

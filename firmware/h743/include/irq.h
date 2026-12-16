@@ -4,7 +4,10 @@
  *   0  IRQ_PRIO_GUARD    TIM1 update, TIM6, TIM7 (guard.c). Nothing else.
  *   1  IRQ_PRIO_CAPTURE  TIM2 (timestamp capture, epoch)
  *   2  IRQ_PRIO_EXTI     EXTI0, EXTI15_10 (edge timestamps)
- *   5  OTG_HS, 6 OTG_FS (usbd_conf.c), 15 SysTick (TICK_INT_PRIORITY)
+ *   3  IRQ_PRIO_USBH     OTG_HS in DUT host mode (report timestamps, usbh.c):
+ *                        below EXTI so a long USB handler never delays an
+ *                        edge stamp; EXTI handlers are a few hundred ns
+ *   5  OTG_HS in HS HID device mode, 6 OTG_FS (usbd_conf.c), 15 SysTick
  *
  * NVIC_PRIORITYGROUP_4 (HAL_Init): all four bits are preemption priority, so
  * a guard IRQ preempts any handler and any code under irq_mask_save().
@@ -22,6 +25,7 @@
 #define IRQ_PRIO_CAPTURE 1u
 #endif
 #define IRQ_PRIO_EXTI 2u
+#define IRQ_PRIO_USBH 3u
 
 #ifndef IRQ_NVIC_PRIO_BITS
 #define IRQ_NVIC_PRIO_BITS 4u /* __NVIC_PRIO_BITS on the STM32H7 */

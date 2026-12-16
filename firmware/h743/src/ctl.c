@@ -1,4 +1,4 @@
-/* Command dispatch, STOP and the sensor-jig solenoid run. No HAL here: see
+/* Command dispatch, STOP, the sensor-jig solenoid run and the click/key run. No HAL here: see
  * ctl.h. The host test (test/test_ctl.c) links this file unchanged. */
 #include "ctl.h"
 
@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "cmdq.h"
+#include "match.h"
 #include "timebase.h"
 
 /* Host test: lets the test deliver USB bytes ("the ISR") at every point
@@ -45,16 +46,30 @@ static uint32_t guard_us(uint64_t width_ticks)
     return us > (uint64_t)CTL_MAX_ON_MS * 1000u ? CTL_MAX_ON_MS * 1000u : (uint32_t)us;
 }
 
+enum { RUN_SENSOR = 1, RUN_CLICK = 2 };
+enum { PH_PRESS = 1, PH_RELEASE = 2 };
+
 static struct {
-    int active;
+    int active, kind;
     uint32_t count, index;
     uint64_t interval, duration; /* timer ticks */
     uint64_t next_on, off_at;
     uint64_t gap, off_done; /* minimum off time between pulses; when the last pulse went off */
     int sol_on;
-    int waiting, have_sense, have_motion;
-    uint64_t t_cmd, t_sense, t_motion;
+    int waiting, no_dut;
+    struct lm m; /* onset -> report window (match.c) */
+    /* sensor jig: drive start */
+    int have_sense;
+    uint64_t t_cmd, t_sense;
+    /* click/key: closer channel, target, phase */
+    int ch, closer_on, phase, onset_act;
+    char target_kind; /* 'b' = button number, 'k' = key usage */
+    uint16_t target;
+    uint64_t t_act;
 } run;
+
+/* last DUT state seen (all reports, run or not): the condition at window open */
+static struct hid_state dut_last;
 
 static void sol_drive(int on)
 {
@@ -100,25 +115,62 @@ static void actuators_off(void)
 
 static uint64_t t_drive(void) { return run.have_sense ? run.t_sense : run.t_cmd; }
 
-/* flag: 0 = ok, 1 = no motion edge, 2 = no report after the motion edge.
- * Drive start is the sensed SW falling edge when seen (drive=sense), else the
- * gate command (drive=cmd). drive_us = sensed edge - command, -1 if none. */
-static void emit_result(int flag, uint64_t t_rpt)
+/* Result flags (match.h): 0 = report captured, 1 = no onset edge (MOTION /
+ * SENSE), 2 = onset but no matching report, 3 = no DUT configured, 4 = a
+ * report may have been lost, 5 = target already in that state at the onset.
+ * Sensor: drive start is the sensed SW falling edge when seen (drive=sense),
+ * else the gate command (drive=cmd). drive_us = sensed edge - command, -1 if
+ * none. The latency column is 0 (placeholder) when the flag is not 0. */
+static int close_window(struct lm_result *r)
 {
+    lm_close(&run.m, r);
+    run.waiting = 0;
+    return (r->flag != LM_OK && run.no_dut) ? LM_NO_DUT : r->flag;
+}
+
+static void sensor_result(void)
+{
+    struct lm_result r;
+    int flag = close_window(&r);
     uint64_t t0 = t_drive();
-    double motion = run.have_motion ? tb_us(run.t_motion - t0) : -1.0;
-    double latency = (flag == 0) ? tb_us(t_rpt - run.t_motion) : 0.0;
-    double total = (flag == 0) ? tb_us(t_rpt - t0) : -1.0;
+    double motion = r.have_onset ? tb_us(r.t_onset - t0) : -1.0;
+    double latency = flag == 0 ? tb_us(r.t_report - r.t_onset) : 0.0;
+    double total = flag == 0 ? tb_us(r.t_report - t0) : -1.0;
     double drive = run.have_sense ? tb_us(run.t_sense - run.t_cmd) : -1.0;
     out("RES;%lu,%ld,%d;motion_us=%.3f;total_us=%.3f;drive=%s;drive_us=%.3f", (unsigned long)run.index,
         (long)(latency + 0.5), flag, motion, total, run.have_sense ? "sense" : "cmd", drive);
-    run.waiting = 0;
+}
+
+static int target_down(const struct hid_state *s)
+{
+    return run.target_kind == 'k' ? hid_key_down(s, (uint8_t)run.target) : hid_button_down(s, (uint8_t)run.target);
+}
+
+static void click_result(void)
+{
+    struct lm_result r;
+    int flag = close_window(&r);
+    double latency = flag == 0 ? tb_us(r.t_report - r.t_onset) : 0.0;
+    double onset = r.have_onset ? tb_us(r.t_onset - run.t_act) : -1.0;
+    double total = flag == 0 ? tb_us(r.t_report - run.t_act) : -1.0;
+    out("RES;%lu,%ld,%d;edge=%s;onset=%s;onset_us=%.3f;total_us=%.3f;target=%c%u", (unsigned long)run.index,
+        (long)(latency + 0.5), flag, run.phase == PH_PRESS ? "press" : "release", run.onset_act ? "act" : "sense",
+        onset, total, run.target_kind, run.target);
+}
+
+static void window_open(uint64_t t, int stateful, int cond_now)
+{
+    run.waiting = 1;
+    run.no_dut = !port_dut_ready();
+    lm_open(&run.m, t, stateful, cond_now);
 }
 
 static void run_start(uint32_t interval_ms, uint32_t duration_ms, uint32_t count)
 {
     actuators_off(); /* a run restarted mid-pulse must not leave the solenoid on */
+    if (run.closer_on) port_closer(run.ch, 0);
     memset(&run, 0, sizeof(run));
+    run.kind = RUN_SENSOR;
     run.interval = ms_to_ticks(interval_ms);
     run.duration = ms_to_ticks(duration_ms);
     run.gap = run.interval - run.duration;
@@ -127,6 +179,64 @@ static void run_start(uint32_t interval_ms, uint32_t duration_ms, uint32_t count
     run.active = 1;
     out("RUN;mode=mouse-move-latch;actuator=solenoid;interval_ms=%lu;duration_ms=%lu;count=%lu;capture=board-host",
         (unsigned long)interval_ms, (unsigned long)duration_ms, (unsigned long)count);
+}
+
+static void click_start(int ch, uint32_t interval_ms, uint32_t hold_ms, uint32_t count, char kind, uint16_t target,
+                        int onset_act)
+{
+    actuators_off();
+    if (run.closer_on) port_closer(run.ch, 0);
+    memset(&run, 0, sizeof(run));
+    run.kind = RUN_CLICK;
+    run.ch = ch;
+    run.interval = ms_to_ticks(interval_ms);
+    run.duration = ms_to_ticks(hold_ms);
+    run.gap = run.interval - run.duration;
+    run.count = count;
+    run.target_kind = kind;
+    run.target = target;
+    run.onset_act = onset_act;
+    run.next_on = tb_now() + ms_to_ticks(10);
+    run.active = 1;
+    out("RUN;mode=%s;actuator=closer;ch=%d;interval_ms=%lu;duration_ms=%lu;count=%lu;target=%c%u;onset=%s;capture=board-host",
+        kind == 'k' ? "key" : "click", ch + 1, (unsigned long)interval_ms, (unsigned long)hold_ms,
+        (unsigned long)count, kind, target, onset_act ? "act" : "sense");
+}
+
+/* Click/key run: each cycle closes the closer (press window) for `duration`,
+ * opens it (release window) until the next cycle. The press window ends at
+ * the open command, the release window at the next close: those are the
+ * timeouts. A matched window reports at once (ctl_report). */
+static void click_poll(uint64_t now)
+{
+    if (!run.active) return;
+    if (run.closer_on) {
+        if (now < run.off_at) return;
+        if (run.waiting) click_result(); /* press window timed out */
+        run.t_act = port_closer(run.ch, 0);
+        run.closer_on = 0;
+        run.off_done = run.t_act;
+        run.phase = PH_RELEASE;
+        window_open(run.t_act, 1, !target_down(&dut_last));
+        if (run.onset_act) lm_onset(&run.m, run.t_act);
+        return;
+    }
+    if (now < run.next_on) return;
+    if (run.waiting) click_result(); /* release window timed out */
+    if (run.index >= run.count) {
+        run.active = 0;
+        out("DONE;count=%lu;capture=board-host", (unsigned long)run.count);
+        return;
+    }
+    if (run.index > 0 && now < run.off_done + run.gap) return;
+    run.index++;
+    run.t_act = port_closer(run.ch, 1);
+    run.closer_on = 1;
+    run.off_at = run.t_act + run.duration;
+    run.next_on += run.interval;
+    run.phase = PH_PRESS;
+    window_open(run.t_act, 1, target_down(&dut_last));
+    if (run.onset_act) lm_onset(&run.m, run.t_act);
 }
 
 /* Invariants (host test: test_ctl.c groups astra, sweep, guard):
@@ -140,9 +250,13 @@ static void run_start(uint32_t interval_ms, uint32_t duration_ms, uint32_t count
 void ctl_poll(uint64_t now)
 {
     if (run.sol_on && now >= run.off_at) sol_drive(0);
+    if (run.kind == RUN_CLICK) {
+        click_poll(now);
+        return;
+    }
     if (!run.active || run.sol_on) return;
     if (now < run.next_on) return;
-    if (run.waiting) emit_result(run.have_motion ? 2 : 1, 0);
+    if (run.waiting) sensor_result(); /* window timed out: flag 1, 2, 3 or 4 */
     if (run.index >= run.count) {
         run.active = 0;
         out("DONE;count=%lu;capture=board-host", (unsigned long)run.count);
@@ -150,25 +264,52 @@ void ctl_poll(uint64_t now)
     }
     if (run.index > 0 && now < run.off_done + run.gap) return;
     run.index++;
-    run.have_sense = run.have_motion = 0;
-    run.waiting = 1;
+    run.have_sense = 0;
     sol_drive(1);
+    window_open(run.t_cmd, 0, 0);
     run.next_on += run.interval;
+}
+
+static void matched(void)
+{
+    if (!lm_done(&run.m)) return;
+    if (run.kind == RUN_CLICK) click_result();
+    else sensor_result();
 }
 
 void ctl_event(const struct event *e)
 {
     if (!run.active || !run.waiting) return;
-    if (e->kind == EV_SOLSENSE && e->level == 0 && !run.have_sense && !run.have_motion && e->t >= run.t_cmd) {
+    if (run.kind == RUN_CLICK) {
+        /* first edge of the closer's SENSE node after the command, either
+         * direction (common-GND, common-VCC and matrix nodes alike) */
+        if (e->kind == EV_SENSE && e->ch == run.ch && !run.onset_act && e->t >= run.t_act) lm_onset(&run.m, e->t);
+    } else if (e->kind == EV_SOLSENSE && e->level == 0 && !run.have_sense && !run.m.have_onset && e->t >= run.t_cmd) {
         run.t_sense = e->t;
         run.have_sense = 1;
-    } else if (e->kind == EV_MOTION && e->level == 1 && !run.have_motion && e->t > t_drive()) {
-        run.t_motion = e->t;
-        run.have_motion = 1;
-    } else if (e->kind == EV_RPT && run.have_motion && e->t > run.t_motion) {
-        emit_result(0, e->t);
+    } else if (e->kind == EV_MOTION && e->level == 1 && !run.m.have_onset && e->t > t_drive()) {
+        lm_onset(&run.m, e->t);
     }
+    matched();
 }
+
+void ctl_report(const struct dut_report *r)
+{
+    dut_last = *r->state;
+    if (!run.active || !run.waiting) return;
+    int cond;
+    if (run.kind == RUN_CLICK) cond = run.phase == PH_PRESS ? target_down(r->state) : !target_down(r->state);
+    else cond = r->motion;
+    lm_report(&run.m, r->t, cond, r->gap);
+    matched();
+}
+
+void ctl_dut_lost(uint64_t t)
+{
+    if (run.active && run.waiting) lm_lost(&run.m, t);
+}
+
+void ctl_dut_reset(void) { memset(&dut_last, 0, sizeof(dut_last)); }
 
 int ctl_run_active(void) { return run.active; }
 
@@ -180,6 +321,7 @@ static void ctl_stop(void)
 {
     run.active = 0;
     run.waiting = 0;
+    run.closer_on = 0; /* port_stop_board opens every closer */
     actuators_off();
     port_stop_board();
     stop_ack_pending = 1;
@@ -191,6 +333,9 @@ static void command(char *s)
     char *a1 = strtok(NULL, " ");
     char *a2 = strtok(NULL, " ");
     char *a3 = strtok(NULL, " ");
+    char *a4 = strtok(NULL, " ");
+    char *a5 = strtok(NULL, " ");
+    char *a6 = strtok(NULL, " ");
     if (!cmd) return;
     /* EMRUN: alias kept for older web pages; the jig is driven by the solenoid */
     if (!strcmp(cmd, "SOLRUN") || !strcmp(cmd, "EMRUN")) {
@@ -199,6 +344,18 @@ static void command(char *s)
             out("ERR;cmd=%s;reason=args", cmd);
         else
             run_start((uint32_t)iv, (uint32_t)du, (uint32_t)n);
+    } else if (!strcmp(cmd, "CLICKRUN")) {
+        /* CLICKRUN <ch> <interval_ms> <hold_ms> <count> <b<n>|k<usage>> [act] */
+        long ch = a1 ? atol(a1) : 0, iv = a2 ? atol(a2) : 0, du = a3 ? atol(a3) : 0, n = a4 ? atol(a4) : 0;
+        char kind = a5 ? a5[0] : 'b';
+        long tg = a5 ? strtol(a5 + 1, NULL, 0) : 1;
+        int act = a6 && !strcmp(a6, "act");
+        if (ch < 1 || ch > 4 || iv <= 0 || iv > 60000 || du <= 0 || du >= iv || n <= 0 || n > 100000 ||
+            (kind != 'b' && kind != 'k') || (kind == 'b' && (tg < 1 || tg > 32)) || (kind == 'k' && (tg < 4 || tg > 255)) ||
+            (a6 && !act))
+            out("ERR;cmd=CLICKRUN;reason=args");
+        else
+            click_start((int)ch - 1, (uint32_t)iv, (uint32_t)du, (uint32_t)n, kind, (uint16_t)tg, act);
     } else if (!strcmp(cmd, "EMOUT")) { /* EM OUT H-bridge, manual (use on the jig unknown) */
         int in1 = a1 && !strcmp(a1, "FWD"), in2 = a1 && !strcmp(a1, "REV");
         if (!in1 && !in2 && !(a1 && !strcmp(a1, "OFF"))) {
@@ -251,6 +408,7 @@ void ctl_commands(void)
 void ctl_reset(void)
 {
     memset(&run, 0, sizeof(run));
+    memset(&dut_last, 0, sizeof(dut_last));
     stop_ack_pending = 0;
     rx_dropped_reported = 0;
 }

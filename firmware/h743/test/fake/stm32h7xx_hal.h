@@ -1,4 +1,5 @@
-/* Host stand-in for the STM32H7 HAL/CMSIS, just enough for src/guard.c.
+/* Host stand-in for the STM32H7 HAL/CMSIS, just enough for src/guard.c and
+ * src/usbh.c (USB OTG HS host section at the end, simulated by test_usbh.c).
  * Registers are plain memory; test_guard.c interprets them (counters,
  * one-pulse mode, TIM1 outputs, BSRR, pin levels) at every synchronisation
  * point: __DSB/__ISB, PRIMASK/BASEPRI changes and each simulated time step. */
@@ -101,3 +102,99 @@ void __DSB(void);
 void fake_test_point(void);
 #define GUARD_TEST_POINT() fake_test_point()
 void __ISB(void);
+
+/* ---------------------------------------------------------------- USB OTG HS host (usbh.c, test_usbh.c)
+ * Register blocks are plain memory at their real offsets inside
+ * fake_otg_mem; the HCD functions, USB_ReadPacket and the GRXSTSP pop are
+ * implemented by test_usbh.c (the simulated core and device). */
+#define __IO volatile
+#define __DMB() ((void)0)
+typedef enum { HAL_OK = 0, HAL_ERROR = 1 } HAL_StatusTypeDef;
+#define DISABLE 0u
+#define ENABLE 1u
+
+typedef struct {
+    __IO uint32_t GOTGCTL, GOTGINT, GAHBCFG, GUSBCFG, GRSTCTL, GINTSTS, GINTMSK, GRXSTSR, GRXSTSP;
+} USB_OTG_GlobalTypeDef;
+typedef struct {
+    __IO uint32_t HCCHAR, HCSPLT, HCINT, HCINTMSK, HCTSIZ, HCDMA, Reserved[2];
+} USB_OTG_HostChannelTypeDef;
+extern uint32_t fake_otg_mem[0x800 / 4];
+#define USB1_OTG_HS_PERIPH_BASE ((uintptr_t)fake_otg_mem)
+#define USB1_OTG_HS ((USB_OTG_GlobalTypeDef *)fake_otg_mem)
+#define USB_OTG_HOST_PORT_BASE 0x440u
+#define USB_OTG_HOST_CHANNEL_BASE 0x500u
+#define USB_OTG_HOST_CHANNEL_SIZE 0x20u
+
+#define USB_OTG_GINTSTS_SOF (1u << 3)
+#define USB_OTG_GINTSTS_RXFLVL (1u << 4)
+#define USB_OTG_GINTSTS_HPRTINT (1u << 24)
+#define USB_OTG_GINTSTS_HCINT (1u << 25)
+#define USB_OTG_GRXSTSP_EPNUM 0xFu
+#define USB_OTG_GRXSTSP_BCNT (0x7FFu << 4)
+#define USB_OTG_GRXSTSP_PKTSTS (0xFu << 17)
+#define GRXSTS_PKTSTS_IN 2u
+#define GRXSTS_PKTSTS_IN_XFER_COMP 3u
+#define GRXSTS_PKTSTS_DATA_TOGGLE_ERR 5u
+#define GRXSTS_PKTSTS_CH_HALTED 7u
+#define USB_OTG_HCTSIZ_PKTCNT (0x3FFu << 19)
+#define USB_OTG_HCCHAR_CHDIS (1u << 30)
+#define USB_OTG_HCCHAR_CHENA (1u << 31)
+#define USB_OTG_HPRT_PCDET (1u << 1)
+#define USB_OTG_HPRT_PENA (1u << 2)
+#define USB_OTG_HPRT_PENCHNG (1u << 3)
+#define USB_OTG_HPRT_POCCHNG (1u << 5)
+#define USB_OTG_HPRT_PRST (1u << 8)
+#define USB_OTG_ULPI_PHY 1u
+#define HCD_SPEED_HIGH 0u
+#define EP_TYPE_CTRL 0u
+#define EP_TYPE_INTR 3u
+
+typedef enum { URB_IDLE = 0, URB_DONE, URB_NOTREADY, URB_NYET, URB_ERROR, URB_STALL } HCD_URBStateTypeDef;
+typedef struct {
+    uint8_t dev_addr, ch_num, ep_num, ep_is_in, speed, ep_type;
+    uint16_t max_packet;
+    uint8_t *xfer_buff;
+    uint32_t xfer_len, xfer_count;
+    uint8_t toggle_in, toggle_out;
+    HCD_URBStateTypeDef urb_state;
+} HCD_HCTypeDef;
+typedef struct {
+    uint32_t Host_channels, speed, dma_enable, phy_itface, Sof_enable, low_power_enable, vbus_sensing_enable,
+        use_external_vbus;
+} HCD_InitTypeDef;
+typedef enum { HAL_HCD_STATE_RESET = 0, HAL_HCD_STATE_READY = 1 } HCD_StateTypeDef;
+typedef struct {
+    USB_OTG_GlobalTypeDef *Instance;
+    HCD_InitTypeDef Init;
+    HCD_HCTypeDef hc[16];
+    volatile HCD_StateTypeDef State;
+} HCD_HandleTypeDef;
+
+HAL_StatusTypeDef HAL_HCD_Init(HCD_HandleTypeDef *h);
+HAL_StatusTypeDef HAL_HCD_DeInit(HCD_HandleTypeDef *h);
+HAL_StatusTypeDef HAL_HCD_Start(HCD_HandleTypeDef *h);
+HAL_StatusTypeDef HAL_HCD_Stop(HCD_HandleTypeDef *h);
+void HAL_HCD_IRQHandler(HCD_HandleTypeDef *h);
+HAL_StatusTypeDef HAL_HCD_HC_Init(HCD_HandleTypeDef *h, uint8_t ch, uint8_t epnum, uint8_t dev_address, uint8_t speed,
+                                  uint8_t ep_type, uint16_t mps);
+HAL_StatusTypeDef HAL_HCD_HC_Halt(HCD_HandleTypeDef *h, uint8_t ch);
+HAL_StatusTypeDef HAL_HCD_HC_SubmitRequest(HCD_HandleTypeDef *h, uint8_t ch, uint8_t direction, uint8_t ep_type,
+                                           uint8_t token, uint8_t *pbuff, uint16_t length, uint8_t do_ping);
+HCD_URBStateTypeDef HAL_HCD_HC_GetURBState(HCD_HandleTypeDef *h, uint8_t ch);
+uint32_t HAL_HCD_HC_GetXferCount(HCD_HandleTypeDef *h, uint8_t ch);
+uint32_t HAL_HCD_GetCurrentSpeed(HCD_HandleTypeDef *h);
+void HAL_HCD_SOF_Callback(HCD_HandleTypeDef *h);
+void HAL_HCD_Connect_Callback(HCD_HandleTypeDef *h);
+void HAL_HCD_Disconnect_Callback(HCD_HandleTypeDef *h);
+void HAL_HCD_PortEnabled_Callback(HCD_HandleTypeDef *h);
+void HAL_HCD_PortDisabled_Callback(HCD_HandleTypeDef *h);
+void HAL_HCD_HC_NotifyURBChange_Callback(HCD_HandleTypeDef *h, uint8_t ch, HCD_URBStateTypeDef u);
+void HAL_HCD_MspInit(HCD_HandleTypeDef *h);
+void *USB_ReadPacket(const USB_OTG_GlobalTypeDef *USBx, uint8_t *dest, uint16_t len);
+/* usbh.c test seam: reading GRXSTSP pops the RX FIFO entry */
+uint32_t fake_otg_grxstsp_pop(void);
+#define USBH_GRXSTSP_POP() fake_otg_grxstsp_pop()
+/* usbh.c test seam: points where test_usbh can make a packet land */
+void fake_usbh_point(const char *name);
+#define USBH_TEST_POINT(name) fake_usbh_point(name)
