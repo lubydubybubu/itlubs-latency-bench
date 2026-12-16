@@ -17,6 +17,8 @@ web/database/index.html     results database page (admin edit + public list)
 bridge/                     RabbitBridge: .NET 9 WinForms tray app, local HTTP on 127.0.0.1:53941
 firmware/patches/           patches against teamfinalmouse/xlat v1.4.0 (GPL-3.0)
 firmware/jlink/             J-Link Commander scripts (backup / flash / verify)
+firmware/h743/              itlubs-bench v0.8 board firmware skeleton (STM32H743, PlatformIO)
+hardware/                   itlubs-bench v0.8 board: design notes (Korean) and KiCad 9 schematic
 ```
 
 ```mermaid

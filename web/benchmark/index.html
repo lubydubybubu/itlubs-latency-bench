@@ -82,6 +82,7 @@
     .status-box span { color: var(--muted); margin-top: 5px; font: 10px/1.4 var(--mono); }
     .status-pip { width: 8px; height: 8px; flex: none; margin-top: 3px; border-radius: 50%; background: #66716a; }
     .status-pip.active { background: var(--orange); box-shadow: 0 0 0 5px rgba(255, 112, 72, .12); }
+    .status-pip.error { background: #e5484d; box-shadow: 0 0 0 5px rgba(229, 72, 77, .14); }
     .button-line { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
     .button-line button { min-height: 38px; font-size: 12px; }
     .button-line .trigger { background: var(--lime); border-color: var(--lime); color: var(--bg); }
@@ -348,6 +349,25 @@
     const xlatSerialOptions = { baudRate: 1000000, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none" };
     const rabbitSerialOptions = { ...xlatSerialOptions, baudRate: 921600 };
     const rabbitBridgeUrl = "http://127.0.0.1:53941";
+    // itlubs-bench v0.8 board (STM32H743, CONTROL port). Placeholder pid.codes VID/PID, see firmware/h743/src/usbd_desc.c.
+    const h743Ids = { vid: 0x1209, pid: 0x0001 };
+    // Sensor-jig run parameters (mouse-move-latch). Defaults match the owner's v0.2.43b result file.
+    const h743Run = { mode: "mouse-move-latch", intervalMs: 300, durationMs: 150, count: 110, capture: "board-host", fw: "", pcStatus: "NA", env: "NA", startedAt: null };
+    // "RES;<index>,<latency_us>,<flag>;motion_us=<f>;total_us=<f>;drive=..;drive_us=<f>" -> one sample (CSV-compatible index,latency,flag)
+    function parseH743Line(line) {
+      if (!line.startsWith("RES;")) return null;
+      const [, csv, ...extra] = line.trim().split(";");
+      const [index, latency, flag] = csv.split(",").map(Number);
+      if (![index, latency, flag].every(Number.isFinite)) return null;
+      const fields = Object.fromEntries(extra.map((field) => field.split("=")));
+      return { edge: "press", report: index, index, latencyUs: latency, flag, motionUs: Number(fields.motion_us), totalUs: Number(fields.total_us), deviceAverageUs: 0, deviceStdDevUs: 0 };
+    }
+    function h743Filename() {
+      const d = h743Run.startedAt || new Date(); const pad = (n) => String(n).padStart(2, "0");
+      const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+      // same fields as the existing files: ..._v<version>b<capture>m<mode>env<env>.csv; capture is "board-host" for board-side timestamps
+      return `${stamp}_timing_interval${h743Run.intervalMs}ms_duration${h743Run.durationMs}ms_count${h743Run.count}_pcStatus${h743Run.pcStatus}_v${h743Run.fw || "0.8"}b${h743Run.capture}m${h743Run.mode}env${h743Run.env}.csv`;
+    }
     const demoValues = [1.84, 2.11, 1.97, 2.24, 1.89, 2.05, 2.17, 1.91, 2.32, 2.02, 1.95, 2.08, 1.86, 2.19, 2.01, 1.94, 2.26, 1.99, 2.13, 1.88];
 
     function showToast(message) { $("toast").textContent = message; $("toast").classList.add("show"); clearTimeout(showToast.timer); showToast.timer = setTimeout(() => $("toast").classList.remove("show"), 3200); }
@@ -374,7 +394,13 @@
     function sendRabbitEdge(down) {
       return state.neon.mode === "he" ? sendRabbitPacket(0xB7, down ? 0x1F : 0x00) : sendRabbitPacket(down ? 0xB2 : 0xB3);
     }
-    async function toggleTrigger() { const command = state.triggerRunning ? "STOP" : "START"; try { await sendCommand(command); setTriggerButton(command === "START"); setStatus(command === "START" ? "웹 트리거 실행 중" : "연결됨 · 수신 중", command === "START" ? "XLAT에 START 명령을 보냈습니다." : "웹 트리거를 중지했습니다.", "active"); showToast(`${command} 명령을 전송했습니다.`); } catch (error) { showToast(error?.message || "VCOM 명령 전송에 실패했습니다."); } }
+    // H743: the run is shown as stopped only after the firmware answers STOPPED; no answer within h743StopTimeoutMs is an error state.
+    const h743StopTimeoutMs = 2000;
+    function h743ClearStopWait() { clearTimeout(state.h743StopTimer); state.h743StopTimer = null; }
+    function h743StopAcked() { const waiting = Boolean(state.h743StopTimer); h743ClearStopWait(); setTriggerButton(false); setStatus("연결됨 · 수신 중", waiting ? "보드가 STOP을 확인했습니다 (STOPPED)." : "보드가 정지 상태를 보고했습니다 (STOPPED).", "active"); }
+    function h743StopTimedOut() { state.h743StopTimer = null; setTriggerButton(true); setStatus("STOP 확인 없음", `보드가 ${h743StopTimeoutMs / 1000}초 안에 STOPPED로 응답하지 않았습니다. 측정이 계속되고 있을 수 있습니다. 다시 중지하거나 연결을 확인하세요.`, "error"); showToast("STOP 확인 응답이 없습니다. 다시 시도하세요."); }
+    async function h743Stop() { if (state.h743StopTimer) return; const button = $("triggerBtn"); button.disabled = true; button.textContent = "중지 확인 중…"; state.h743StopTimer = setTimeout(h743StopTimedOut, h743StopTimeoutMs); try { await sendCommand("STOP"); } catch (error) { h743ClearStopWait(); setTriggerButton(true); setStatus("STOP 전송 실패", error?.message || "명령 전송에 실패했습니다.", "error"); showToast(error?.message || "명령 전송에 실패했습니다."); } }
+    async function toggleTrigger() { if (state.protocol === "h743") { if (state.triggerRunning) { await h743Stop(); return; } const command = `SOLRUN ${h743Run.intervalMs} ${h743Run.durationMs} ${h743Run.count}`; try { h743Run.startedAt = new Date(); state.samples = []; render(); await sendCommand(command); setTriggerButton(true); showToast(`${command} 명령을 전송했습니다.`); } catch (error) { showToast(error?.message || "명령 전송에 실패했습니다."); } return; } const command = state.triggerRunning ? "STOP" : "START"; try { await sendCommand(command); setTriggerButton(command === "START"); setStatus(command === "START" ? "웹 트리거 실행 중" : "연결됨 · 수신 중", command === "START" ? "XLAT에 START 명령을 보냈습니다." : "웹 트리거를 중지했습니다.", "active"); showToast(`${command} 명령을 전송했습니다.`); } catch (error) { showToast(error?.message || "VCOM 명령 전송에 실패했습니다."); } }
     async function applySetting(command, value) { try { await sendCommand(`${command} ${value}`); await sendCommand("STATUS"); showToast(`${command} 설정을 적용했습니다.`); } catch (error) { showToast(error?.message || "설정 전송에 실패했습니다."); } }
     function applyStateLine(line) { const data = Object.fromEntries(line.trim().split(";").slice(1).map((field) => { const split = field.indexOf("="); return split < 0 ? [field, ""] : [field.slice(0, split), field.slice(split + 1)]; })); if (data.trigger) setTriggerButton(data.trigger === "running"); if (data.edge) $("edgeSelect").value = data.edge === "both" ? "2" : (data.edge === "rising" ? "1" : "0"); if (data.debounce_ms) $("debounceSelect").value = data.debounce_ms; if (data.level) $("levelSelect").value = data.level === "high" ? "1" : "0"; if (data.mode) $("modeSelect").value = data.mode.toUpperCase(); state.device = { manufacturer: data.manufacturer || "", product: data.product || "", vidpid: data.vidpid || "" }; if (data.product) { $("deviceName").textContent = data.product; $("connectedDevice").textContent = `${data.manufacturer ? `${data.manufacturer} · ` : ""}${data.product}${data.vidpid ? ` · ${data.vidpid}` : ""}`; $("deviceId").textContent = [data.manufacturer, data.vidpid].filter(Boolean).join(" · "); } else { $("deviceName").textContent = "XLAT에 연결된 기기 없음"; $("deviceId").textContent = "USB Host 대기 중"; $("connectedDevice").textContent = "XLAT에 연결된 기기 없음"; } $("deviceState").textContent = `TRIGGER ${data.trigger || "?"} · EDGE ${data.edge || "?"} · DEBOUNCE ${data.debounce_ms || "?"} ms\nLEVEL ${data.level || "?"} · MODE ${data.mode || "?"}\nOFFSET click ${data.click_offset ?? "?"} · x ${data.x_offset ?? "?"} · y ${data.y_offset ?? "?"}`; }
     async function rebootDevice() { try { await sendCommand("REBOOT"); setTriggerButton(false); showToast("XLAT 재부팅 명령을 보냈습니다."); setTimeout(() => disconnect(), 350); } catch (error) { showToast(error?.message || "재부팅 명령 전송에 실패했습니다."); } }
@@ -540,8 +566,11 @@
       const deviations = values.map((value) => Math.abs(value - median)).sort((a, b) => a - b);
       return { count: values.length, average, median, stdev: Math.sqrt(values.reduce((sum, value) => sum + (value - average) ** 2, 0) / values.length), mad: percentile(deviations, .5), min: sorted[0], max: sorted[sorted.length - 1], p95: percentile(sorted, .95) };
     }
-    function stats() { return computeStats(state.samples.map((sample) => sample.latencyUs)); }
-    function edgeStats(edge) { return computeStats(state.samples.filter((sample) => sample.edge === edge).map((sample) => sample.latencyUs)); }
+    // Rows with a non-zero flag (H743: 1 = no motion edge, 2 = no DUT report) carry no latency. They stay in
+    // state.samples and in the CSV with their flag, but never enter mean/stdev/median/MAD/effective rates or the chart.
+    function validSamples() { return state.samples.filter((sample) => !sample.flag); }
+    function stats() { return computeStats(validSamples().map((sample) => sample.latencyUs)); }
+    function edgeStats(edge) { return computeStats(validSamples().filter((sample) => sample.edge === edge).map((sample) => sample.latencyUs)); }
     function effectiveRate(center, deviation) { return center + deviation > 0 ? Math.round(1000000 / (center + deviation)) : 0; }
     function renderEdgeStats(prefix, result) {
       ["Average", "Median", "Stdev", "Mad"].forEach((suffix) => $(prefix + suffix).textContent = result ? formatMs(result[suffix.toLowerCase()]) : "—");
@@ -587,12 +616,13 @@
       renderEdgeStats("overall", overall);
       renderPolling();
       neonRender();
-      $("sampleLabel").textContent = `${press?.count ?? 0} / ${release?.count ?? 0}`;
-      $("chartEmpty").style.display = state.samples.length ? "none" : "grid";
+      const valid = validSamples(); const flagged = state.samples.length - valid.length;
+      $("sampleLabel").textContent = `${press?.count ?? 0} / ${release?.count ?? 0}${flagged ? ` · 제외 ${flagged}` : ""}`;
+      $("chartEmpty").style.display = valid.length ? "none" : "grid";
       $("chartTop").textContent = `${Math.max(3, Math.ceil((result?.max ?? 3000) / 1000))}.0 ms`;
       const chart = $("chart");
       chart.querySelectorAll(".point").forEach((point) => point.remove());
-      const visible = state.samples.slice(-100); const max = Math.max(result?.max ?? 3000, 3000);
+      const visible = valid.slice(-100); const max = Math.max(result?.max ?? 3000, 3000);
       visible.forEach((sample, index) => { const point = document.createElement("i"); point.className = `point ${sample.edge === "release" ? "release" : ""}`; point.style.left = `${visible.length === 1 ? 50 : 2 + index / (visible.length - 1) * 96}%`; point.style.bottom = `${Math.min(94, 4 + sample.latencyUs / max * 88)}%`; point.title = `${sample.edge.toUpperCase()} · ${formatMs(sample.latencyUs)} ms`; chart.appendChild(point); });
       const rows = $("sampleRows"); rows.innerHTML = "";
       if (!state.samples.length) { rows.innerHTML = '<tr><td class="empty-row" colspan="3">아직 측정 데이터가 없습니다.</td></tr>'; return; }
@@ -601,13 +631,14 @@
         if (sample.edge === "press" || !pairs.length || pairs[pairs.length - 1].release) pairs.push({ press: sample.edge === "press" ? sample : null, release: null });
         else pairs[pairs.length - 1].release = sample;
       });
-      pairs.slice(-10).reverse().forEach((pair, index) => { const tr = document.createElement("tr"); tr.innerHTML = `<td>#${pairs.length - index}</td><td class="up">${pair.press ? `<span class="edge-badge">PRESS</span><strong>${formatMs(pair.press.latencyUs)} ms</strong>` : "—"}</td><td class="down">${pair.release ? `<span class="edge-badge">RELEASE</span><strong>${formatMs(pair.release.latencyUs)} ms</strong>` : "—"}</td>`; rows.appendChild(tr); });
+      const cell = (sample) => sample.flag ? `<strong>FLAG ${sample.flag}</strong> (${sample.flag === 1 ? "no motion" : "no report"}, 통계 제외)` : `<strong>${formatMs(sample.latencyUs)} ms</strong>`;
+      pairs.slice(-10).reverse().forEach((pair, index) => { const tr = document.createElement("tr"); tr.innerHTML = `<td>#${pairs.length - index}</td><td class="up">${pair.press ? `<span class="edge-badge">PRESS</span>${cell(pair.press)}` : "—"}</td><td class="down">${pair.release ? `<span class="edge-badge">RELEASE</span>${cell(pair.release)}` : "—"}</td>`; rows.appendChild(tr); });
     }
     function addSample(sample) { if (!state.collecting) return; state.samples.push(sample); if (sample.pollingConfiguredHz || sample.pollingSamples) state.polling = { measuredHz: sample.pollingHz, intervalUs: sample.pollingIntervalUs, configuredHz: sample.pollingConfiguredHz, samples: sample.pollingSamples }; render(); }
     function consumeText(text) {
       state.buffer += text;
       const lines = state.buffer.split(/\r\n|\n|\r/); state.buffer = lines.pop() || "";
-      lines.forEach((line) => { if (!line.trim()) return; state.lines += 1; $("rawLine").textContent = line; if (line.trim().startsWith("STATE;")) applyStateLine(line); else { const parsed = parseXlatLine(line); if (parsed) addSample(parsed); } });
+      lines.forEach((line) => { if (!line.trim()) return; state.lines += 1; $("rawLine").textContent = line; if (state.protocol === "h743") { if (line.startsWith("STATE;")) { $("deviceState").textContent = line.trim(); const fw = /fw=itlubs-bench-([^;]+)/.exec(line); if (fw) h743Run.fw = fw[1]; } else if (line.startsWith("DONE;")) { if (!state.h743StopTimer) setTriggerButton(false); } else if (line.trim() === "STOPPED") h743StopAcked(); else if (line.startsWith("ERR;")) showToast(line.trim()); else { const parsed = parseH743Line(line); if (parsed) addSample(parsed); } return; } if (line.trim().startsWith("STATE;")) applyStateLine(line); else { const parsed = parseXlatLine(line); if (parsed) addSample(parsed); } });
       $("receiveCounters").textContent = `${state.bytes} bytes / ${state.lines} lines`;
     }
     function consumeRabbitBytes(value) {
@@ -654,21 +685,21 @@
       if (!("serial" in navigator)) { setStatus("Web Serial 미지원", "Chrome 또는 Edge 데스크톱에서 열어주세요."); showToast("이 브라우저는 Web Serial을 지원하지 않습니다."); return; }
       try {
         const port = await navigator.serial.requestPort(); const info = port.getInfo?.() || {};
-        state.protocol = info.usbVendorId === 0x54AB && info.usbProductId === 0x52AB ? "rabbit" : "xlat";
+        state.protocol = info.usbVendorId === 0x54AB && info.usbProductId === 0x52AB ? "rabbit" : (info.usbVendorId === h743Ids.vid && info.usbProductId === h743Ids.pid ? "h743" : "xlat");
         await port.open(state.protocol === "rabbit" ? rabbitSerialOptions : xlatSerialOptions); state.port = port; state.collecting = true; state.binaryBuffer = new Uint8Array(); state.rabbitAckWaiters = []; state.rabbitCdcDelayUs = 0;
-        const deviceLabel = state.protocol === "rabbit" ? "TAB Rabbit" : "XLAT J-Link VCOM";
+        const deviceLabel = state.protocol === "rabbit" ? "TAB Rabbit" : (state.protocol === "h743" ? "itlubs-bench H743" : "XLAT J-Link VCOM");
         $("deviceName").textContent = deviceLabel; $("deviceId").textContent = info.usbVendorId ? `VID ${info.usbVendorId.toString(16).padStart(4, "0").toUpperCase()} / PID ${(info.usbProductId ?? 0).toString(16).padStart(4, "0").toUpperCase()}` : "포트가 열렸습니다";
         $("connectedDevice").textContent = deviceLabel;
-        $("connectBtn").disabled = true; $("disconnectBtn").disabled = false; setTriggerButton(false); $("triggerBtn").disabled = state.protocol === "rabbit"; setRemoteControlsEnabled(state.protocol === "xlat"); setNeonEnabled(true);
+        $("connectBtn").disabled = true; $("disconnectBtn").disabled = false; setTriggerButton(false); $("triggerBtn").disabled = state.protocol === "rabbit"; setRemoteControlsEnabled(state.protocol === "xlat"); setNeonEnabled(state.protocol !== "h743");
         setStatus("연결됨 · 수신 중", `${deviceLabel} 데이터를 기다리는 중입니다.`, "active"); showToast(`${deviceLabel} 포트가 연결되었습니다.`);
         if (state.protocol === "rabbit") readRabbitLoop(port);
         else { readLoop(port); sendCommand("STATUS").catch(() => {}); state.statusTimer = setInterval(() => { if (!state.port?.writable?.locked) sendCommand("STATUS").catch(() => {}); }, 1000); }
       } catch (error) { setStatus("연결 실패", error?.message || "포트가 열리지 않았습니다."); showToast("포트 선택 또는 연결에 실패했습니다."); }
     }
-    async function disconnect() { const port = state.port; clearInterval(state.statusTimer); state.statusTimer = null; if (state.neon.running && state.protocol === "rabbit-native") await fetch(`${rabbitBridgeUrl}/stop`, { method: "POST" }).catch(() => {}); else if (state.neon.running && state.protocol === "rabbit") await sendRabbitEdge(false).catch(() => {}); else if (state.triggerRunning || state.neon.running) await sendCommand("STOP").catch(() => {}); state.neon.running = false; state.port = null; await state.reader?.cancel().catch(() => {}); await port?.close?.().catch(() => {}); state.reader = null; $("connectBtn").disabled = false; $("disconnectBtn").disabled = true; $("deviceName").textContent = "장치를 선택하세요"; $("deviceId").textContent = "Web Serial 대기 중"; $("connectedDevice").textContent = "연결 기기 대기 중"; setTriggerButton(false); setRemoteControlsEnabled(false); setNeonEnabled(false); setStatus("연결 해제", "장치 포트를 다시 선택할 수 있습니다."); }
+    async function disconnect() { const port = state.port; clearInterval(state.statusTimer); state.statusTimer = null; h743ClearStopWait(); if (state.neon.running && state.protocol === "rabbit-native") await fetch(`${rabbitBridgeUrl}/stop`, { method: "POST" }).catch(() => {}); else if (state.neon.running && state.protocol === "rabbit") await sendRabbitEdge(false).catch(() => {}); else if (state.triggerRunning || state.neon.running) await sendCommand("STOP").catch(() => {}); state.neon.running = false; state.port = null; await state.reader?.cancel().catch(() => {}); await port?.close?.().catch(() => {}); state.reader = null; $("connectBtn").disabled = false; $("disconnectBtn").disabled = true; $("deviceName").textContent = "장치를 선택하세요"; $("deviceId").textContent = "Web Serial 대기 중"; $("connectedDevice").textContent = "연결 기기 대기 중"; setTriggerButton(false); setRemoteControlsEnabled(false); setNeonEnabled(false); setStatus("연결 해제", "장치 포트를 다시 선택할 수 있습니다."); }
     async function clearData() { if (state.port && state.protocol === "xlat") await sendCommand("CLEAR").catch(() => {}); state.samples = []; state.quality = null; state.measurement = null; state.buffer = ""; state.binaryBuffer = new Uint8Array(); state.polling = { measuredHz: 0, intervalUs: 0, configuredHz: 0, samples: 0 }; render(); setStatus(state.port ? "연결됨 · 수신 중" : "연결 전", state.port ? "새 샘플을 기다리는 중입니다." : "Chrome 또는 Edge에서 포트를 선택하세요.", state.port ? "active" : ""); }
     function loadDemo() { state.samples = demoValues.map((ms, index) => ({ edge: index % 2 ? "release" : "press", report: index + 1, latencyUs: Math.round(ms * 1000), deviceAverageUs: 0, deviceStdDevUs: 0 })); state.polling = { measuredHz: 7998, intervalUs: 125, configuredHz: 8000, samples: 128 }; render(); setStatus("데모 데이터", "실제 포트가 아닌 예시값입니다."); showToast("Press/Release 데모 데이터 20개를 표시했습니다."); }
-    function exportCsv() { if (!state.samples.length) { showToast("내보낼 측정값이 없습니다."); return; } const rows = [["edge", "report", "round", "index", "latency_us", "raw_latency_us", "correction_us", "latency_ms", "polling_hz"], ...state.samples.map((sample) => [sample.edge, sample.report, sample.round || "", sample.index || "", sample.latencyUs, sample.rawLatencyUs ?? "", sample.correctionUs ?? "", formatMs(sample.latencyUs), sample.pollingHz || ""])]; const blob = new Blob([rows.map((row) => row.join(",")).join("\n")], { type: "text/csv;charset=utf-8" }); const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = `itlubs-benchmark-${new Date().toISOString().slice(0, 10)}.csv`; link.click(); URL.revokeObjectURL(link.href); }
+    function exportCsv() { if (!state.samples.length) { showToast("내보낼 측정값이 없습니다."); return; } if (state.protocol === "h743") { const blob = new Blob([state.samples.map((sample) => [sample.index, Math.round(sample.latencyUs), sample.flag ?? 0].join(",")).join("\n")], { type: "text/csv;charset=utf-8" }); const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = h743Filename(); link.click(); URL.revokeObjectURL(link.href); return; } const rows = [["edge", "report", "round", "index", "latency_us", "raw_latency_us", "correction_us", "latency_ms", "polling_hz"], ...state.samples.map((sample) => [sample.edge, sample.report, sample.round || "", sample.index || "", sample.latencyUs, sample.rawLatencyUs ?? "", sample.correctionUs ?? "", formatMs(sample.latencyUs), sample.pollingHz || ""])]; const blob = new Blob([rows.map((row) => row.join(",")).join("\n")], { type: "text/csv;charset=utf-8" }); const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = `itlubs-benchmark-${new Date().toISOString().slice(0, 10)}.csv`; link.click(); URL.revokeObjectURL(link.href); }
     function openSaveDialog() {
       if (!state.samples.some((sample) => sample.edge === "press") || !state.samples.some((sample) => sample.edge === "release")) { showToast("PRESS와 RELEASE 측정값이 모두 필요합니다."); return; }
       if (state.protocol === "rabbit-native" && !state.quality?.passed) { showToast(`QC 실패: ${state.quality?.reasons?.join(" · ") || "검증되지 않은 측정"}`); return; }

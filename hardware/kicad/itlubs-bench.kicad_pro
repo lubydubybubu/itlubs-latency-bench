@@ -1,0 +1,22 @@
+{
+  "erc": {
+    "erc_exclusions": [
+      [
+        "pin_to_pin|3505200|2095500|bac15f1c-33d4-5aaf-be99-32b099afa46e|e40b44e7-8fa2-5bff-936c-6ffc9734d86f|/70276c73-8dbd-5eea-a4e1-3fe448748707/d5a59830-b166-5cd1-bff2-6c804f276d2f|/70276c73-8dbd-5eea-a4e1-3fe448748707/d5a59830-b166-5cd1-bff2-6c804f276d2f|/70276c73-8dbd-5eea-a4e1-3fe448748707/d5a59830-b166-5cd1-bff2-6c804f276d2f",
+        "USB3300 pins 15+26 (VDD1.8) joined on one digital 1.8 V rail per DS00001783C; the KiCad symbol types both as power output."
+      ]
+    ],
+    "meta": {
+      "version": 0
+    },
+    "rule_severities": {
+      "different_unit_net": "ignore"
+    }
+  },
+  "meta": {
+    "filename": "itlubs-bench.kicad_pro",
+    "version": 3
+  },
+  "sheets": [],
+  "text_variables": {}
+}

@@ -19,6 +19,27 @@ jobs:
           cmake .. -DCMAKE_TOOLCHAIN_FILE=arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Release
           make -j"$(nproc)"
           arm-none-eabi-size xlat.elf
+  h743:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('firmware/h743/platformio.ini') }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install platformio
+      - name: pio run (STM32H743 firmware)
+        working-directory: firmware/h743
+        run: pio run
+  h743-host-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: STOP ordering, on-time bounds, guard on simulated H7 registers (host, ASan+UBSan)
+        run: make -C firmware/h743/test
   bridge:
     runs-on: windows-latest
     steps:
@@ -28,6 +49,27 @@ jobs:
           dotnet-version: 9.0.x
       - run: dotnet build bridge/RabbitBridge.csproj -c Release
       - run: dotnet test bridge-tests/RabbitBridge.Tests.csproj -c Release
+  kicad-erc:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: install KiCad 9
+        run: |
+          sudo add-apt-repository -y ppa:kicad/kicad-9.0-releases
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends kicad kicad-symbols kicad-footprints
+          kicad-cli version
+      - name: ERC (fails on errors)
+        working-directory: hardware/kicad
+        run: |
+          kicad-cli sch erc --severity-all -o erc-all.rpt itlubs-bench.kicad_sch
+          cat erc-all.rpt
+          kicad-cli sch erc --severity-error --exit-code-violations -o erc-errors.rpt itlubs-bench.kicad_sch
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kicad-erc-report
+          path: hardware/kicad/erc-*.rpt
   secrets:
     runs-on: ubuntu-latest
     steps:
