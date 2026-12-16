@@ -17,7 +17,8 @@ internal static class Program
     private const int SysKeyUp = 0x0105;
     private static readonly ConcurrentQueue<KeySignal> KeySignals = new();
     private static readonly AutoResetEvent KeySignalReady = new(false);
-    private static readonly object TestLock = new();
+    // Held across await in Handle, so not a Monitor (thread-affine): a SemaphoreSlim may be released from any thread.
+    private static readonly SemaphoreSlim TestGate = new(1, 1);
     private static readonly object ProgressLock = new();
     private static readonly object ServerLock = new();
     private static readonly List<Sample> ProgressSamples = [];
@@ -99,10 +100,18 @@ internal static class Program
 
     private static async Task Handle(HttpListenerContext context)
     {
-        AddCors(context.Response);
+        var origin = context.Request.Headers["Origin"];
+        AddCors(context.Response, origin);
         try
         {
-            if (context.Request.HttpMethod == "OPTIONS")
+            var refusal = BridgeRequestPolicy.Refusal(context.Request.HttpMethod, context.Request.Url?.AbsolutePath, origin);
+            if (refusal is int refused)
+            {
+                context.Response.StatusCode = refused;
+                if (refused == 405) context.Response.Headers["Allow"] = "POST, OPTIONS";
+                await WriteJson(context.Response, new { ok = false, error = refused == 405 ? "POST로만 요청할 수 있습니다." : "허용되지 않은 출처입니다." });
+            }
+            else if (context.Request.HttpMethod == "OPTIONS")
             {
                 context.Response.StatusCode = 204;
             }
@@ -124,7 +133,7 @@ internal static class Program
             }
             else if (context.Request.Url?.AbsolutePath == "/start")
             {
-                if (!Monitor.TryEnter(TestLock)) throw new InvalidOperationException("이미 측정 중입니다.");
+                if (!TestGate.Wait(0)) throw new InvalidOperationException("이미 측정 중입니다.");
                 try
                 {
                     var query = context.Request.QueryString;
@@ -144,7 +153,7 @@ internal static class Program
                     lock (ProgressLock) progressRunning = false;
                     currentTest?.Dispose();
                     currentTest = null;
-                    Monitor.Exit(TestLock);
+                    TestGate.Release();
                 }
             }
             else
@@ -307,9 +316,11 @@ internal static class Program
     private static long ElapsedMicroseconds(long started) => ToMicroseconds(Stopwatch.GetTimestamp() - started);
     private static long ToMicroseconds(long ticks) => ticks * 1_000_000 / Stopwatch.Frequency;
 
-    private static void AddCors(HttpListenerResponse response)
+    private static void AddCors(HttpListenerResponse response, string? origin)
     {
-        response.Headers["Access-Control-Allow-Origin"] = "*";
+        response.Headers["Vary"] = "Origin";
+        if (!BridgeRequestPolicy.IsAllowedOrigin(origin)) return;
+        response.Headers["Access-Control-Allow-Origin"] = origin;
         response.Headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
         response.Headers["Access-Control-Allow-Headers"] = "Content-Type";
         response.Headers["Access-Control-Allow-Private-Network"] = "true";
