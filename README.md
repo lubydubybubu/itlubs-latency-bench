@@ -1,4 +1,4 @@
-# itlubs-xlat-benchmark
+# itlubs-latency-bench
 
 Input-latency measurement tool used for the gear reviews on [itlubs.com](https://itlubs.com), for **mice and keyboards**. The planned main path is the **itlubs-bench v0.9 measurement board** (STM32H743, designed, not yet built or validated) driven from a web page; the older XLAT / TAB Rabbit path is kept below as [legacy](#legacy-xlat-tester--tab-rabbit).
 
