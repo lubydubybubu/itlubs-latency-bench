@@ -1,4 +1,4 @@
-* Scope buffer U26 OPA354 (+5 V single supply, unity gain), R75 100R -> J8 (D21 ESD9B5.0) -> load.
+* Scope buffer U26 OPA365 (+5 V single supply, unity gain), R75 100R -> J8 (D21 ESD9B5.0) -> load.
 * Board v0.9 closers.kicad_sch.  load=0: lumped (ccab coax + cprobe scope/probe input, 1 MOhm);
 * load=1: 1 m 50-ohm coax as a transmission line (5 ns, 100 pF) into cprobe || 1 MOhm.
 * Step source = a selected J17 node through its 220R (R70..R73) with a 1 V -> 2.5 V step, 2 ns edge.
@@ -14,7 +14,7 @@ RSEL SRC SCOPE_A 220
 RJ17 SCOPE_A SCOPE_IN 0.01
 C_J17C SCOPE_IN 0 4p
 R74 SCOPE_IN 0 1Meg
-XU26 SCOPE_IN FB +5V 0 SCOPE_BUF OPA354
+XU26 SCOPE_IN FB +5V 0 SCOPE_BUF OPA365
 VINJ SCOPE_BUF FB DC 0 AC 1
 R75 SCOPE_BUF SCOPE_OUT 100
 XD21 SCOPE_OUT 0 ESD9B5

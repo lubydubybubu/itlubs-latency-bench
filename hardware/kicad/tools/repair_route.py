@@ -28,7 +28,7 @@ from kicad_io import H, OX, OY, W, remove_uuids, save_board  # noqa: E402
 PCB = os.path.join(KDIR, "itlubs-bench.kicad_pcb")
 G = 0.05                     # grid (mm)
 MARGIN = 6.0                 # window around the pair (mm)
-VIA = (0.45, 0.2)            # JLC 4-layer minimum, as the USB pair vias
+VIA = (0.45, 0.3)            # JLC standard via class (0.3 mm drill / 0.45 mm pad), as the USB pair vias
 PLANE = ("GND", "+3V3")      # In1 / In2 planes: a via anywhere reaches the rest of the net
 VIA_COST = 40                # cells
 EDGE = 0.3

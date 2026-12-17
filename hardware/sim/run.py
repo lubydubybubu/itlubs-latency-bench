@@ -53,7 +53,7 @@ LIMITS = {
     "sol_vds_max_frac": 0.80,            # peak drain voltage <= 80 % of the 60 V rating
     "rail_min_v": 6.4,                   # DRV8871 VM UVLO (max of the falling threshold)
     "scope_pm_min_deg": 45.0,
-    "scope_vin_max": 5.1,                # OPA354 VCM max at 5 V ((V+) + 0.1 V)
+    "scope_vin_max": 5.1,                # OPA365 VCM max at 5 V ((V+) + 0.1 V)
 }
 
 VTH = 3.3 * 12 / 94                   # 0.421 V
@@ -68,9 +68,9 @@ def fmt_ns(x):
     return "—" if x is None else f"{x * 1e9:.1f}"
 
 
-# With J17 open the buffer input is only R74 to GND and cannot load the measured node; TI's
-# OPA354 model chatters numerically with its input at 0 V, so those runs leave U26 out.
-NO_BUF = {"XU26 SCOPE_IN SCOPE_BUF +5V 0 SCOPE_BUF OPA354":
+# With J17 open the buffer input is only R74 to GND and cannot load the measured node, so those
+# runs leave U26 out (TI's op-amp macromodels can chatter numerically with the input held at 0 V).
+NO_BUF = {"XU26 SCOPE_IN SCOPE_BUF +5V 0 SCOPE_BUF OPA365":
           "RU26 SCOPE_BUF 0 1Meg   ; U26 left out: J17 open, it cannot load the node"}
 
 # ---------------------------------------------------------------------------------------------
@@ -155,7 +155,7 @@ def study_closer(pool, board, use_vendor):
     res = list(pool.map(closer_case, cases, chunksize=4))
     xcheck = []
     if use_vendor and simlib.vendor_available("TLV3501"):
-        # vendor TLV3501 + OPA354 at the typ corner, every DUT condition, both edges, J17 off
+        # vendor TLV3501 + OPA365 at the typ corner, every DUT condition, both edges, J17 off
         vc = [(e, v, r, c, "typ", 0, board, True) for e, v, r, c in
               itertools.product((0, 1), VDUTS, RPUS, CDUTS)]
         xcheck = list(pool.map(closer_case, vc, chunksize=2))
@@ -388,7 +388,7 @@ def scope_case(args):
 
 def study_scope(pool, use_vendor):
     cases = []
-    for v in ([True, False] if use_vendor and simlib.vendor_available("OPA354") else [False]):
+    for v in ([True, False] if use_vendor and simlib.vendor_available("OPA365") else [False]):
         cases += [(0, cc, cp, v) for cc, cp in ((0, 0), (0, 15e-12), (100e-12, 15e-12), (300e-12, 15e-12),
                                                 (1e-9, 15e-12))]
         cases += [(1, 0, cp, v) for cp in (15e-12, 100e-12)]
@@ -449,7 +449,7 @@ def write_summary(R, board, models_note):
     w("")
     if cl.get("xcheck"):
         x = cl["xcheck"]
-        w(f"Vendor cross-check (TI TLV3501 + OPA354, typ corner, {x['n']} cases): max |vendor − generic| = "
+        w(f"Vendor cross-check (TI TLV3501 + OPA365, typ corner, {x['n']} cases): max |vendor − generic| = "
           f"{x['max_diff_ns']:.1f} ns on press; release within {x['max_rel_release_pct']:.1f} % (TI's model "
           "has a 1 mV input offset, which moves the crossing of a slow RC edge).")
     if cl.get("tmux_check"):
@@ -498,7 +498,7 @@ def write_summary(R, board, models_note):
       f"average at SOLRUN 300/150 ms incl. switching: {s['p_avg_mw']:.0f} mW. "
       f"TVS (fast decay, 50 mH, worst): {s['e_tvs_max_mj']:.1f} mJ per pulse, {s['p_tvs_avg_mw']:.0f} mW average "
       f"at 300 ms; peak {s['p_tvs_pk_max']:.0f} W vs 400 W (10/1000 µs). Scope divider max "
-      f"{s['vsc_max']:.2f} V (OPA354 input limit {LIMITS['scope_vin_max']} V).\n\n")
+      f"{s['vsc_max']:.2f} V (OPA365 input limit {LIMITS['scope_vin_max']} V).\n\n")
 
     # ---- rail
     w("### 4. 12 V rail\n")
@@ -524,14 +524,14 @@ def write_summary(R, board, models_note):
     w("\n")
 
     # ---- scope
-    w("### 5. Scope buffer (OPA354, +5 V, R75 100 Ω)\n")
+    w("### 5. Scope buffer (OPA365, +5 V, R75 100 Ω)\n")
     w("| model | load | crossover MHz | phase margin ° | overshoot at OPA out % | overshoot at probe % | "
       "rise at probe ns | delay src→probe ns |")
     w("|---|---|---|---|---|---|---|---|")
     for r in R["scope"]:
         load = (f"lumped {r['ccab']*1e12:.0f} pF + {r['cprobe']*1e12:.0f} pF" if r["load"] == 0
                 else f"1 m 50 Ω coax + {r['cprobe']*1e12:.0f} pF")
-        w(f"| {r['models']['OPA354']} | {load} | {r['fc']/1e6:.0f} | {r['pm']:.1f} | {r['v(scope_buf)_ovs']:.1f} | "
+        w(f"| {r['models']['OPA365']} | {load} | {r['fc']/1e6:.0f} | {r['pm']:.1f} | {r['v(scope_buf)_ovs']:.1f} | "
           f"{r['v(prb)_ovs']:.1f} | {fmt_ns(r['v(prb)_tr'])} | {fmt_ns(r['delay_src_prb'])} |")
     w("")
     w("\n")
@@ -805,14 +805,14 @@ def plots(R, board):
     for load, cc, cp, lab in ((0, 100e-12, 15e-12, "lumped 100 pF + 15 pF"), (1, 0, 15e-12, "1 m coax + 15 pF"),
                               (0, 1e-9, 15e-12, "lumped 1 nF + 15 pF")):
         vec, used = simlib.run("scope_buf.cir", dict(load=load, ccab=f"{cc:g}", cprobe=f"{cp:g}"),
-                               use_vendor=simlib.vendor_available("OPA354"))
+                               use_vendor=simlib.vendor_available("OPA365"))
         tt = vec["time"] * 1e9
         ax.plot(tt, vec["v(prb)"], label=f"probe: {lab}")
         ax.plot(tt, vec["v(scope_buf)"], ":", label=f"OPA out: {lab}")
     ax.set_xlim(10, 120)
     ax.set_xlabel("ns")
     ax.set_ylabel("V")
-    ax.set_title(f"1 → 2.5 V step through 220 Ω, OPA354 ({used['OPA354']} model)")
+    ax.set_title(f"1 → 2.5 V step through 220 Ω, OPA365 ({used['OPA365']} model)")
     ax.legend(fontsize=7)
     fig.tight_layout()
     fig.savefig(os.path.join(RES, "scope_step.png"))
@@ -841,7 +841,7 @@ def main():
         R["scope"] = study_scope(pool, use_vendor)
     derive(R, a.board)
     used = sorted({f"{k}={v}" for r in R["closer"]["raw"] + R["closer"]["xcheck_raw"] for k, v in r["models"].items()}
-                  | {f"OPA354={r['models']['OPA354']}" for r in R["scope"]})
+                  | {f"OPA365={r['models']['OPA365']}" for r in R["scope"]})
     note = ("generic models only" if not use_vendor or not simlib.vendor_available("TLV3501")
             else "corner sweeps on the generic models, cross-checked against TI vendor models (" + ", ".join(used) + ")")
     summary = write_summary(R, a.board, note)

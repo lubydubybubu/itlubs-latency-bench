@@ -1568,7 +1568,7 @@
 						(font
 							(size 1.27 1.27))))))
 		(embedded_fonts no))
-		(symbol "Amplifier_Operational:OPA356xxDBV"
+		(symbol "Amplifier_Operational:OPA365xxDBV"
 		(pin_names
 			(offset 0.127))
 		(exclude_from_sim no)
@@ -1580,7 +1580,7 @@
 				(font
 					(size 1.27 1.27))
 				(justify left)))
-		(property "Value" "OPA356xxDBV"
+		(property "Value" "OPA365xxDBV"
 			(at -1.27 3.81 0)
 			(effects
 				(font
@@ -1593,13 +1593,13 @@
 					(size 1.27 1.27))
 				(justify left)
 				(hide yes)))
-		(property "Datasheet" "http://www.ti.com/lit/ds/symlink/opa356.pdf"
+		(property "Datasheet" "https://www.ti.com/lit/ds/symlink/opa365.pdf"
 			(at 0 5.08 0)
 			(effects
 				(font
 					(size 1.27 1.27))
 				(hide yes)))
-		(property "Description" "Single High Speed CMOS Operational Amplifier, SOT-23-5"
+		(property "Description" "50-MHz, Zero-Crossover, Low-Distortion, High CMRR, RRI/O, Single-Supply, SOT-23-5"
 			(at 0 0 0)
 			(effects
 				(font
@@ -1617,7 +1617,7 @@
 				(font
 					(size 1.27 1.27))
 				(hide yes)))
-		(symbol "OPA356xxDBV_0_1"
+		(symbol "OPA365xxDBV_0_1"
 			(polyline
 				(pts
 					(xy -5.08 5.08)
@@ -1651,7 +1651,7 @@
 					(effects
 						(font
 							(size 1.27 1.27))))))
-		(symbol "OPA356xxDBV_1_1"
+		(symbol "OPA365xxDBV_1_1"
 			(pin input line
 				(at -7.62 2.54 0)
 				(length 2.54)
@@ -2694,14 +2694,14 @@
 		(pin "1" (uuid "ba7aac44-1945-5c3a-b255-b0495983d870"))
 		(instances (project "itlubs-bench" (path "/70276c73-8dbd-5eea-a4e1-3fe448748707/e4699e91-3c06-53fa-8ec4-723a48d535a9" (reference "#PWR120") (unit 1))))
 	)
-	(symbol (lib_id "Amplifier_Operational:OPA356xxDBV") (at 394.97 209.55 0) (unit 1)
+	(symbol (lib_id "Amplifier_Operational:OPA365xxDBV") (at 394.97 209.55 0) (unit 1)
 		(exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no)
 		(uuid "2b3cbcb2-345b-5545-8a73-f97bc0dd04ab")
 		(property "Reference" "U26" (at 405.13 208.28 0) (effects (font (size 1.27 1.27)) (justify left)))
-		(property "Value" "OPA354" (at 405.13 210.82 0) (effects (font (size 1.27 1.27)) (justify left)))
+		(property "Value" "OPA365" (at 405.13 210.82 0) (effects (font (size 1.27 1.27)) (justify left)))
 		(property "Footprint" "Package_TO_SOT_SMD:SOT-23-5" (at 394.97 209.55 0) (effects (font (size 1.27 1.27)) (hide yes)))
-		(property "Datasheet" "http://www.ti.com/lit/ds/symlink/opa356.pdf" (at 394.97 209.55 0) (effects (font (size 1.27 1.27)) (hide yes)))
-		(property "Description" "Single High Speed CMOS Operational Amplifier, SOT-23-5" (at 394.97 209.55 0) (effects (font (size 1.27 1.27)) (hide yes)))
+		(property "Datasheet" "https://www.ti.com/lit/ds/symlink/opa365.pdf" (at 394.97 209.55 0) (effects (font (size 1.27 1.27)) (hide yes)))
+		(property "Description" "50-MHz, Zero-Crossover, Low-Distortion, High CMRR, RRI/O, Single-Supply, SOT-23-5" (at 394.97 209.55 0) (effects (font (size 1.27 1.27)) (hide yes)))
 		(pin "5" (uuid "99103cc2-6dcd-5b0c-93cf-75969ff87e9c"))
 		(pin "2" (uuid "9f60a90d-c6a4-5c8a-80e4-d12f53f0d3aa"))
 		(pin "3" (uuid "a75331f2-7dd0-5fc6-b217-34f07efd00e8"))
@@ -2884,7 +2884,7 @@
 	(label "CH1_A" (at 130.81 39.37 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "8d4e5afe-3701-5366-9ca0-1d4173dcef64"))
 	(text "Closer (CLICK/KEY): the one direct-wiring channel (mouse left click, or one key at a time). Two leads:\nA = DUT switch input (sensed node), B = switch GND / other side.\nFit TMUX1101 (default, ns, bidirectional) OR CPC1017N + 220R (isolated option, DNP).\nJP6 (B=GND, open): bridge only for a DUT with no GND path to the board (battery wireless)\nand B on the switch GND terminal ('gnd' wiring); never for 'vcc' / 'matrix'." (exclude_from_sim no) (at 30 24 0) (effects (font (size 1.27 1.27)) (justify left top)) (uuid "01abae4b-985f-5340-8741-2ef8230fe057"))
 	(text "MOTION: mouse sensor MOTION output (PAW3395-pinout sensors: pin 9 MOTION, pin 3 GND),\nactive low, 1.8/3.3 V. High impedance (1k series, no divider, no pull-up), threshold 0.89 V,\nTIM2_CH3 hardware capture. Keep the SIG/GND pair short and twisted (5.08 mm screw terminal,\nsame KF128-5.08-2P as the click terminal: sensor pin 9 -> MOTION, pin 3 -> GND)." (exclude_from_sim no) (at 290 35 0) (effects (font (size 1.27 1.27)) (justify left top)) (uuid "566b4af7-9232-5730-afbd-3af76a16e072"))
-	(text "Oscilloscope port (J8, SIG GND): fit ONE jumper on J17 to pick the source:\n  1-2 closer node A (CH1_A), 3-4 sensor MOTION (MOTION_EXT), 5-6 solenoid drain (SW / 11), 7-8 MARKER.\nEach source -> 220R -> J17; the common pin -> OPA354 unity buffer (+5V) -> 100R -> J8.\nThe buffer keeps the probe and any short on J8 off the measurement nodes (CH1_A is a weak pull-up).\nTP3 = GND hook for the probe ground clip. J3 MARKER stays the scope trigger." (exclude_from_sim no) (at 300 160 0) (effects (font (size 1.27 1.27)) (justify left top)) (uuid "bbfce486-1416-57a7-be79-73268b5d485d"))
+	(text "Oscilloscope port (J8, SIG GND): fit ONE jumper on J17 to pick the source:\n  1-2 closer node A (CH1_A), 3-4 sensor MOTION (MOTION_EXT), 5-6 solenoid drain (SW / 11), 7-8 MARKER.\nEach source -> 220R -> J17; the common pin -> OPA365 unity buffer (+5V) -> 100R -> J8.\nThe buffer keeps the probe and any short on J8 off the measurement nodes (CH1_A is a weak pull-up).\nTP3 = GND hook for the probe ground clip. J3 MARKER stays the scope trigger." (exclude_from_sim no) (at 300 160 0) (effects (font (size 1.27 1.27)) (justify left top)) (uuid "40a2b6b9-adb5-5aad-ba23-67d639cd8a37"))
 	(text "R76 18R limits the closer current when it shorts a DUT debounce cap (100 nF at 5 V:\n272 mA peak vs TMUX1101 Ipeak 300 mA). SENSE1 / scope / ESD stay on the CH1_A (DUT) side." (exclude_from_sim no) (at 115 32 0) (effects (font (size 1.27 1.27)) (justify left top)) (uuid "d0391674-fd39-5b8f-8763-5405cf0ec038"))
 	(embedded_fonts no)
 )

@@ -634,22 +634,22 @@ def scope_port(ch, so):
     """Oscilloscope debug port: a jumper on J17 picks one source, U26 buffers it to the J8 terminal.
 
     Every source reaches J17 through its own 220R, so the header, the jumper and a stray short
-    there never touch a measurement node directly.  The selected pin drives only the OPA354
+    there never touch a measurement node directly.  The selected pin drives only the OPA365
     input (CMOS, pA bias, a few pF), never the probe: the scope cable, a 10x probe or a short
     on the J8 terminal load U26's output through R75 (100R), not the node.  That matters for
     CH1_A: the DUT switch input is a weak pull-up (MCU internal, ~10-100k) also sensed by the
     comparator, and a probe or a short there (even through 220R) would slow or fake its edges.
     MOTION_EXT may be open-drain for the same reason.  R74 (10M) keeps the buffer input defined
     with no jumper fitted.  It was 1M: with CH1_A selected that added a 1M load to a 100k DUT
-    pull-up already loaded by the divider (hardware/sim); 10M is ~1 % and the OPA354 bias (pA)
+    pull-up already loaded by the divider (hardware/sim); 10M is ~1 % and the OPA365 bias (pA)
     still leaves the open input within a mV of GND."""
     so.text("Scope tap of the solenoid drain SW: 10k / 1k (1/11). 12 V -> 1.09 V; fast-decay clamp ~42 V -> 3.8 V,\n"
-            "so the tap stays inside the OPA354 input range (+5 V rail); Thevenin 0.9k, ~15 ns with the header.", (180, 250))
+            "so the tap stays inside the OPA365 input range (+5 V rail); Thevenin 0.9k, ~15 ns with the header.", (180, 250))
     R(so, "10k", (200, 280), "SOL_SW", "SC_SOL_DIV", rot=90)
     R(so, "1k", (215, 295), "SC_SOL_DIV", "GND")
     ch.text("Oscilloscope port (J8, SIG GND): fit ONE jumper on J17 to pick the source:\n"
             "  1-2 closer node A (CH1_A), 3-4 sensor MOTION (MOTION_EXT), 5-6 solenoid drain (SW / 11), 7-8 MARKER.\n"
-            "Each source -> 220R -> J17; the common pin -> OPA354 unity buffer (+5V) -> 100R -> J8.\n"
+            "Each source -> 220R -> J17; the common pin -> OPA365 unity buffer (+5V) -> 100R -> J8.\n"
             "The buffer keeps the probe and any short on J8 off the measurement nodes (CH1_A is a weak pull-up).\n"
             "TP3 = GND hook for the probe ground clip. J3 MARKER stays the scope trigger.", (300, 160))
     R(ch, "220", (310, 200), "CH1_A", "SCOPE_A", rot=90)
@@ -661,7 +661,7 @@ def scope_port(ch, so):
             {"1": "SCOPE_A", "3": "SCOPE_MOT", "5": "SCOPE_SOL", "7": "SCOPE_MRK",
              "2": "SCOPE_IN", "4": "SCOPE_IN", "6": "SCOPE_IN", "8": "SCOPE_IN"})
     R(ch, "10M", (370, 225), "SCOPE_IN", "GND")
-    ch.part("Amplifier_Operational:OPA356xxDBV", ref("U"), "OPA354", (395, 210), 0, None,
+    ch.part("Amplifier_Operational:OPA365xxDBV", ref("U"), "OPA365", (395, 210), 0, None,
             {"+": "SCOPE_IN", "-": "SCOPE_BUF", "~": "SCOPE_BUF", "V+": "+5V", "V-": "GND"})
     C(ch, "100nF", (395, 235), "+5V", "GND")
     R(ch, "100", (420, 205), "SCOPE_BUF", "SCOPE_OUT", rot=90)

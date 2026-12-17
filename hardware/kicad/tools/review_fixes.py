@@ -195,7 +195,7 @@ def dogbone(B, via, pad):
             return True
     sizes = [(T(via.GetWidth(pcbnew.F_Cu)), T(via.GetDrill()))]
     if sizes[0][0] > 0.45:
-        sizes.append((0.45, 0.2))
+        sizes.append((0.45, 0.3))
     for size, i in ((sz, i) for sz in sizes for i in range(4, 50)):   # 0.2 .. 2.45 mm from the old centre
         r = i * 0.05
         for k in range(24):
@@ -385,7 +385,7 @@ def return_via(B, at, have=1.6, rmax=2.5, size=VIA_F, label=""):
         for k in range(36):
             a = math.radians(10 * k)
             q = (at[0] + r * math.cos(a), at[1] + r * math.sin(a))
-            for s in (size, (0.45, 0.2)):
+            for s in (size, (0.45, 0.3)):
                 v = B.new_via(q, "GND", s)
                 if B.clear(v):
                     B.add(v)

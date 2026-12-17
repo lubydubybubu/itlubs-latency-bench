@@ -1,4 +1,4 @@
-Board values: **current** (R25=330k, R26=330k, R74=10Meg, RSER=18). Models: corner sweeps on the generic models, cross-checked against TI vendor models (OPA354=generic, OPA354=vendor, TLV3501=generic, TLV3501=vendor, TMUX1101=generic).
+Board values: **current** (R25=330k, R26=330k, R74=10Meg, RSER=18). Models: corner sweeps on the generic models, cross-checked against TI vendor models (OPA365=generic, OPA365=vendor, TLV3501=generic, TLV3501=vendor, TMUX1101=generic).
 
 ### 1. Closer → SENSE1 latency
 
@@ -7,9 +7,9 @@ CTRL1 50 % → SENSE1 50 % (TIM2_CH1 capture edge). Grid: DUT 1.8/3.3/5 V × pul
 | edge | J17 | min µs | median µs | max µs | spread µs | typ-corner range µs |
 |---|---|---|---|---|---|---|
 | press | off | 0.222 | 0.915 | 5.481 | 5.259 | 0.332–4.145 |
-| press | on (A) | 0.220 | 0.915 | 5.479 | 5.259 | 0.328–4.143 |
+| press | on (A) | 0.219 | 0.915 | 5.479 | 5.259 | 0.328–4.143 |
 | release | off | 0.270 | 37.903 | 8200.857 | 8200.587 | 0.335–8199.871 |
-| release | on (A) | 0.293 | 38.167 | 8248.797 | 8248.504 | 0.363–8248.475 |
+| release | on (A) | 0.312 | 38.385 | 8248.500 | 8248.188 | 0.384–8247.128 |
 
 Press latency split (J17 off):
 
@@ -21,9 +21,9 @@ Press latency split (J17 off):
 | fixed offset (typ corner, C = 0, median DUT voltage) | **0.669 µs** | subtract |
 | variable error after subtracting the offset | **-0.447 / +4.812 µs** | limit ±5 µs |
 
-J17 on CH1_A shifts the press latency by at most 27.4 ns and the release by 48.60 µs (worst DUT corner). Peak TMUX1101 current: 259 mA (5 V DUT, 100 nF, fast corner, R76 at −5 %), 272 mA scaled to a 5.25 V DUT rail; Ipeak rating 300 mA. Pulse I²t 0.07 A²·µs.
+J17 on CH1_A shifts the press latency by at most 27.4 ns and the release by 48.11 µs (worst DUT corner). Peak TMUX1101 current: 259 mA (5 V DUT, 100 nF, fast corner, R76 at −5 %), 272 mA scaled to a 5.25 V DUT rail; Ipeak rating 300 mA. Pulse I²t 0.07 A²·µs.
 
-Release: the long release latencies are the DUT's own RC (pull-up × node capacitance), not the board. SENSE1 falls when the node rises through ~0.9 V, before the DUT's 0.7·VDD input threshold: SENSE1 − DUT crossing = -12284.1 to +0.74 µs (negative = SENSE1 first; the small positive lag is a 1.8 V DUT with no capacitor, where 0.7·VDD is only 1.26 V); in 0 of 216 release cases the node never reaches 0.7·VDD (see the idle-level table). Release onsets therefore sit at the start of the DUT's RC edge, as for a mechanical switch opening.
+Release: the long release latencies are the DUT's own RC (pull-up × node capacitance), not the board. SENSE1 falls when the node rises through ~0.9 V, before the DUT's 0.7·VDD input threshold: SENSE1 − DUT crossing = -12282.6 to +0.74 µs (negative = SENSE1 first; the small positive lag is a 1.8 V DUT with no capacitor, where 0.7·VDD is only 1.26 V); in 0 of 216 release cases the node never reaches 0.7·VDD (see the idle-level table). Release onsets therefore sit at the start of the DUT's RC edge, as for a mechanical switch opening.
 
 DUT node idle level (closer open) vs 0.7·VDD (CMOS VIH), worst corner per pull-up:
 
@@ -39,8 +39,8 @@ DUT node idle level (closer open) vs 0.7·VDD (CMOS VIH), worst corner per pull-
 | 5.0 V | 47k | 4.67 V (93 %) | 4.65 V (93 %) | 3.50 V | yes |
 | 5.0 V | 100k | 4.34 V (87 %) | 4.30 V (86 %) | 3.50 V | yes |
 
-Vendor cross-check (TI TLV3501 + OPA354, typ corner, 72 cases): max |vendor − generic| = 14.2 ns on press; release within 1.9 % (TI's model has a 1 mV input offset, which moves the crossing of a slow RC edge).
- TI TMUX1101 model (5 V only) vs generic, 47k, 0–100 nF: max |Δ| = 35.0 ns.
+Vendor cross-check (TI TLV3501 + OPA365, typ corner, 72 cases): max |vendor − generic| = 14.2 ns on press; release within 1.9 % (TI's model has a 1 mV input offset, which moves the crossing of a slow RC edge).
+ TI TMUX1101 model (5 V only) vs generic, 47k, 0–100 nF: max |Δ| = 35.2 ns.
 
 
 ### 2. MOTION → TIM2_CH3
@@ -77,7 +77,7 @@ TSN0101B as 10 Ω + L (assumed 5–50 mH; not on the label), 12 V, BUK9M15-60E d
 | 50 mH | open (fast) | typ | 33.8 | 56 % | 23.91 | 24.8 | 303.9 | 1.85 | 3.62 | 7.55 | 0.125 | 1.8 |
 | 50 mH | open (fast) | worst | 35.0 | 58 % | 24.81 | 26.4 | 374.7 | 1.80 | 3.56 | 7.35 | 0.172 | 2.3 |
 
-FET conduction loss at 1.18 A: 13 mW while on (typ) / 20 mW (worst); average at SOLRUN 300/150 ms incl. switching: 10 mW. TVS (fast decay, 50 mH, worst): 24.8 mJ per pulse, 83 mW average at 300 ms; peak 26 W vs 400 W (10/1000 µs). Scope divider max 3.18 V (OPA354 input limit 5.1 V).
+FET conduction loss at 1.18 A: 13 mW while on (typ) / 20 mW (worst); average at SOLRUN 300/150 ms incl. switching: 10 mW. TVS (fast decay, 50 mH, worst): 24.8 mJ per pulse, 83 mW average at 300 ms; peak 26 W vs 400 W (10/1000 µs). Scope divider max 3.18 V (OPA365 input limit 5.1 V).
 
 
 ### 4. 12 V rail
@@ -112,24 +112,24 @@ Polyfuse steady-state check (RMS, the PTCs respond in seconds):
 | solenoid held 500 ms of every 501 ms (guard limit), EM off | 1.18 | 3.00 / 2.45 | 1.18 | 1.50 / 1.23 |
 
 
-### 5. Scope buffer (OPA354, +5 V, R75 100 Ω)
+### 5. Scope buffer (OPA365, +5 V, R75 100 Ω)
 
 | model | load | crossover MHz | phase margin ° | overshoot at OPA out % | overshoot at probe % | rise at probe ns | delay src→probe ns |
 |---|---|---|---|---|---|---|---|
-| vendor | lumped 0 pF + 0 pF | 89 | 52.5 | 6.0 | 3.7 | 8.6 | 7.4 |
-| vendor | lumped 0 pF + 15 pF | 83 | 55.8 | 5.8 | 0.4 | 10.2 | 9.1 |
-| vendor | lumped 100 pF + 15 pF | 78 | 63.0 | 3.5 | 0.0 | 29.1 | 16.2 |
-| vendor | lumped 300 pF + 15 pF | 78 | 64.6 | 2.4 | 0.0 | 70.7 | 29.8 |
-| vendor | lumped 1000 pF + 15 pF | 78 | 65.4 | 1.7 | 0.9 | 135.0 | 63.0 |
-| vendor | 1 m 50 Ω coax + 15 pF | 87 | 52.9 | 2.9 | 0.0 | 24.8 | 16.1 |
-| vendor | 1 m 50 Ω coax + 100 pF | 80 | 57.9 | 2.2 | 0.0 | 41.7 | 20.6 |
-| generic | lumped 0 pF + 0 pF | 105 | 53.7 | 4.4 | 1.6 | 8.8 | 7.2 |
-| generic | lumped 0 pF + 15 pF | 100 | 56.7 | 4.6 | 0.0 | 10.3 | 8.8 |
-| generic | lumped 100 pF + 15 pF | 96 | 61.6 | 3.5 | 0.0 | 29.6 | 15.8 |
-| generic | lumped 300 pF + 15 pF | 96 | 62.7 | 2.6 | 0.0 | 71.2 | 29.4 |
-| generic | lumped 1000 pF + 15 pF | 96 | 63.1 | 2.0 | 0.9 | 135.2 | 62.6 |
-| generic | 1 m 50 Ω coax + 15 pF | 100 | 56.8 | 3.1 | 0.0 | 25.5 | 15.6 |
-| generic | 1 m 50 Ω coax + 100 pF | 96 | 61.0 | 1.7 | 0.0 | 42.2 | 20.2 |
+| vendor | lumped 0 pF + 0 pF | 43 | 68.3 | 1.3 | 1.2 | 46.6 | 32.6 |
+| vendor | lumped 0 pF + 15 pF | 39 | 67.3 | 1.6 | 1.1 | 47.2 | 35.1 |
+| vendor | lumped 100 pF + 15 pF | 33 | 74.8 | 1.7 | 0.0 | 56.4 | 48.3 |
+| vendor | lumped 300 pF + 15 pF | 32 | 78.8 | 1.1 | 0.1 | 87.8 | 65.7 |
+| vendor | lumped 1000 pF + 15 pF | 32 | 80.7 | 0.3 | 1.4 | 124.3 | 92.6 |
+| vendor | 1 m 50 Ω coax + 15 pF | 32 | 77.9 | 1.8 | 0.1 | 54.6 | 48.4 |
+| vendor | 1 m 50 Ω coax + 100 pF | 32 | 84.3 | 1.6 | 0.0 | 66.6 | 57.1 |
+| generic | lumped 0 pF + 0 pF | 39 | 57.6 | 1.5 | 1.3 | 48.6 | 32.6 |
+| generic | lumped 0 pF + 15 pF | 37 | 56.6 | 1.8 | 1.0 | 49.0 | 34.5 |
+| generic | lumped 100 pF + 15 pF | 33 | 61.8 | 2.1 | 0.0 | 56.5 | 46.4 |
+| generic | lumped 300 pF + 15 pF | 33 | 64.6 | 1.9 | 0.1 | 88.0 | 63.2 |
+| generic | lumped 1000 pF + 15 pF | 33 | 66.0 | 1.1 | 1.3 | 125.9 | 90.5 |
+| generic | 1 m 50 Ω coax + 15 pF | 33 | 64.1 | 2.0 | 0.0 | 54.3 | 46.5 |
+| generic | 1 m 50 Ω coax + 100 pF | 33 | 68.5 | 1.9 | 0.0 | 66.7 | 54.8 |
 
 
 
@@ -153,5 +153,5 @@ Polyfuse steady-state check (RMS, the PTCs respond in seconds):
 | 14 | F2 RMS, worst solenoid duty, EM off | 1.18 A | 2.45 A hold @ 40 °C | 2.1× | PASS |
 | 15 | F3 RMS, worst solenoid duty (500/501 ms) | 1.18 A | 1.23 A hold @ 40 °C | 1.05× | PASS |
 | 16 | polyfuse event I²t (hot-plug / start) vs F3 trip point 8 A × 0.5 s | 0.263 A²s | 32 A²s | 122× | PASS |
-| 17 | scope buffer: phase margin, ≤ 300 pF + probe | 52.5° | ≥ 45° | +7.5° | PASS |
+| 17 | scope buffer: phase margin, ≤ 300 pF + probe | 56.6° | ≥ 45° | +11.6° | PASS |
 | 18 | scope buffer: solenoid divider input (12 V + flyback) | 3.18 V | ≤ 5.1 V | 1.92 V | PASS |

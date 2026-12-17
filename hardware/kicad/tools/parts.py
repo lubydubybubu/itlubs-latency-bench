@@ -2,7 +2,8 @@
 
 LCSC codes were looked up in the JLCPCB parts library on 2026-12-16 (rev C additions
 OPA354AIDBVR, 1812L300/24SLER, PZ254V-12-8P, Keystone 5001 on 2026-12-17; 330k
-0603WAF3303T5E, 10M 0603WAF1005T5E and 18R 0402WGF180JTCE on 2026-12-17, hardware/sim changes) (stock and
+0603WAF3303T5E, 10M 0603WAF1005T5E and 18R 0402WGF180JTCE on 2026-12-17, hardware/sim changes;
+OPA365AIDBVR on 2026-12-17, replacing OPA354AIDBVR C36384 at 0 stock) (stock and
 basic/extended status change; re-check before ordering).  'smt': True = JLCPCB
 SMT assembly; False = through-hole, hand-soldered by the owner (or JLCPCB THT
 assembly at extra cost).  An empty 'lcsc' means no stocked exact match was found.
@@ -58,7 +59,7 @@ _BY_VALUE = {
     ("TPS2051C", "SOT-23-5"): dict(mpn="TPS2051CDBVR", lcsc="C129581"),
     ("TMUX1101", "SOT-23-5"): dict(mpn="TMUX1101DBVR", lcsc="C1852057"),
     ("TLV3501", "SOT-23-6"): dict(mpn="TLV3501AIDBVR", lcsc="C193413"),
-    ("OPA354", "SOT-23-5"): dict(mpn="OPA354AIDBVR", lcsc="C36384"),
+    ("OPA365", "SOT-23-5"): dict(mpn="OPA365AIDBVR", lcsc="C96626"),
     ("USBLC6-2SC6", "SOT-23-6"): dict(mpn="USBLC6-2SC6", lcsc="C7519"),
     ("AMS1117-3.3", "SOT-223-3_TabPin2"): dict(mpn="AMS1117-3.3", lcsc="C6186"),
     ("DRV8871", "Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias"):

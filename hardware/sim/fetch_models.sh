@@ -23,5 +23,5 @@ PY
 }
 
 fetch SBOMBU5 tlv3501.lib tlv3501.lib                                   # TLV3501 PSpice model
-fetch SBOM282 OPA354_TINA_AIO/OPA354.LIB OPA354.LIB                     # OPA354 (PSpice syntax)
+fetch SBOC133 OPA365-PSpiceFiles/SCHEMATIC1/TransientAnalysis/OPA365.lib OPA365.lib  # OPA365 (PSpice syntax)
 fetch SCDM242 TMUX1101-PSpiceFiles/tmux1101.lib tmux1101.lib            # TMUX1101 (valid at VDD 5 V)

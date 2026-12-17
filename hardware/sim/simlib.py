@@ -13,7 +13,7 @@ GENERIC = os.path.join(HERE, "models", "generic")
 VENDOR = os.path.join(HERE, "models", "vendor")
 
 # vendor file name -> subckt it provides (TI models, fetched by fetch_models.sh, never committed)
-VENDOR_FILES = {"TLV3501": "tlv3501.lib", "OPA354": "OPA354.LIB", "TMUX1101": "tmux1101.lib"}
+VENDOR_FILES = {"TLV3501": "tlv3501.lib", "OPA365": "OPA365.lib", "TMUX1101": "tmux1101.lib"}
 
 
 def vendor_available(part):
@@ -25,7 +25,7 @@ def models_inc(use_vendor):
     ignored, not an error, when the vendor model has no such parameter."""
     lines = [f".include {os.path.join(GENERIC, 'discretes.lib')}"]
     used = {}
-    for part in ("TLV3501", "OPA354"):
+    for part in ("TLV3501", "OPA365"):
         if use_vendor and vendor_available(part):
             lines.append(f".include {os.path.join(VENDOR, VENDOR_FILES[part])}")
             used[part] = "vendor"

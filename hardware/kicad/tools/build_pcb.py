@@ -245,11 +245,11 @@ def setup_project(d):
     bd = d["board"]["design_settings"]
     bd["rules"].update({
         "min_clearance": 0.127, "min_track_width": 0.127, "min_via_diameter": 0.45,
-        "min_through_hole_diameter": 0.2, "min_via_annular_width": 0.1, "min_hole_clearance": 0.2,
+        "min_through_hole_diameter": 0.3, "min_via_annular_width": 0.075, "min_hole_clearance": 0.2,
         "min_hole_to_hole": 0.25, "min_copper_edge_clearance": 0.3, "min_silk_clearance": 0.0,
     })
     bd["track_widths"] = [0.0, 0.2, 0.28, 0.4, 0.6, 1.0]
-    bd["via_dimensions"] = [{"diameter": 0.0, "drill": 0.0}, {"diameter": 0.45, "drill": 0.2},
+    bd["via_dimensions"] = [{"diameter": 0.0, "drill": 0.0}, {"diameter": 0.45, "drill": 0.3},
                             {"diameter": 0.6, "drill": 0.3}, {"diameter": 0.8, "drill": 0.4}]
     bd["diff_pair_dimensions"] = [{"gap": 0.0, "via_gap": 0.0, "width": 0.0},
                                   {"gap": 0.17, "via_gap": 0.25, "width": 0.28}]

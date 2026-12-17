@@ -1,0 +1,22 @@
+* Generic OPA365 (behavioural two-pole op amp, written for this repo from datasheet SBOS365G typ values).
+* Not the TI model. Pin order matches the TI model: +IN -IN +V -V OUT
+* GBW 50 MHz, Aol 120 dB, SR 25 V/us, input 2 pF CM / 6 pF differential, rail-to-rail input
+* ((V-) - 0.1 V .. (V+) + 0.1 V, zero crossover), output swing to ~10 mV of rails,
+* open-loop output impedance 30 ohm (f = 1 MHz).
+.subckt OPA365 inp inm vp vn out
+Cip inp vn 2p
+Cim inm vn 2p
+Cd inp inm 6p
+* gm 314 uS, unity-gain 50 MHz (gm/2piC1), slew = 25 uA / C1 = 25 V/us, Aol = gm*R1 = 1e6
+B1 0 n1 I = 25u*tanh(314u*V(inp,inm)/25u)
+R1 n1 0 3.18e9
+C1 n1 0 1p
+* second pole ~ 200 MHz (TI model: crossover ~43 MHz, phase margin ~68 deg at unity gain, no load)
+E2 n2 0 n1 0 1
+R2 n2 n3 1
+C2 n3 0 0.8n
+Bout n4 0 V = max(V(vn)+0.01, min(V(vp)-0.01, V(n3)))
+Ro n4 out 30
+* quiescent current 4.6 mA
+Iq vp vn 4.6m
+.ends OPA365

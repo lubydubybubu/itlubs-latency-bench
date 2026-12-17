@@ -34,7 +34,7 @@ mm = pcbnew.FromMM
 
 W_PAIR, GAP = 0.28, 0.17
 H = (W_PAIR + GAP) / 2          # centreline -> trace centre
-VIA_S = (0.45, 0.2)             # small via (pair layer changes, USB-C jumpers)
+VIA_S = (0.45, 0.3)             # small via (pair layer changes, USB-C jumpers), JLC standard 0.3 mm drill class
 
 
 class R:
