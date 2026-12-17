@@ -75,12 +75,12 @@ _BY_FOOTPRINT = {
     "BarrelJack_CUI_PJ-063AH_Horizontal": dict(mpn="CUI PJ-063AH", lcsc="C22434582", smt=False),
     "TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal":
         dict(mpn="KF128-5.08-2P (MKDS 1,5/2-5.08 compatible)", lcsc="C474952", smt=False),
-    "TerminalBlock_Phoenix_MKDS-1,5-3-5.08_1x03_P5.08mm_Horizontal":
-        dict(mpn="KF128-5.08-3P (MKDS 1,5/3-5.08 compatible)", lcsc="C474953", smt=False),
     "PinHeader_1x02_P2.54mm_Vertical": dict(mpn="PZ254V-11-02P", lcsc="C492401", smt=False),
     "PinHeader_1x03_P2.54mm_Vertical": dict(mpn="PZ254V-11-03P", lcsc="C2937625", smt=False),
     "PinHeader_2x05_P1.27mm_Vertical": dict(mpn="2x5 1.27 mm THT header (SWD)", lcsc="", smt=False),
     "TestPoint_Pad_D1.5mm": dict(mpn="(copper pad)", lcsc="", smt=False, nopart=True),
+    "SolderJumper-2_P1.3mm_Open_RoundedPad1.0x1.5mm": dict(mpn="(solder jumper, open)", lcsc="", smt=False,
+                                                           nopart=True),
     "MountingHole_3.2mm_M3": dict(mpn="(hole)", lcsc="", smt=False, nopart=True),
 }
 

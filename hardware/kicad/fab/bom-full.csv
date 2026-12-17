@@ -83,10 +83,10 @@ J3,"MARKER (OUT, GND)",PinHeader_1x02_P2.54mm_Vertical,PZ254V-11-02P,C492401,han
 J4,USB-C CONTROL,USB_C_Receptacle_HRO_TYPE-C-31-M-12,TYPE-C-31-M-12,C165948,JLCPCB SMT
 J5,USB-C HS HID,USB_C_Receptacle_HRO_TYPE-C-31-M-12,TYPE-C-31-M-12,C165948,JLCPCB SMT
 J6,USB-A DUT,USB_A_Molex_67643_Horizontal,Molex 67643-0910,C2798029,hand-solder (THT)
-J7,"CLICK OUT (A,B,G)","TerminalBlock_Phoenix_MKDS-1,5-3-5.08_1x03_P5.08mm_Horizontal","KF128-5.08-3P (MKDS 1,5/3-5.08 compatible)",C474953,hand-solder (THT)
-J8,"SENS OUT (A,B,G)","TerminalBlock_Phoenix_MKDS-1,5-3-5.08_1x03_P5.08mm_Horizontal","KF128-5.08-3P (MKDS 1,5/3-5.08 compatible)",C474953,hand-solder (THT)
-J9,"KEY1 OUT (A,B,G)","TerminalBlock_Phoenix_MKDS-1,5-3-5.08_1x03_P5.08mm_Horizontal","KF128-5.08-3P (MKDS 1,5/3-5.08 compatible)",C474953,hand-solder (THT)
-J10,"KEY2 OUT (A,B,G)","TerminalBlock_Phoenix_MKDS-1,5-3-5.08_1x03_P5.08mm_Horizontal","KF128-5.08-3P (MKDS 1,5/3-5.08 compatible)",C474953,hand-solder (THT)
+J7,"CLICK OUT (A,B)","TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal","KF128-5.08-2P (MKDS 1,5/2-5.08 compatible)",C474952,hand-solder (THT)
+J8,"SENS OUT (A,B)","TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal","KF128-5.08-2P (MKDS 1,5/2-5.08 compatible)",C474952,hand-solder (THT)
+J9,"KEY1 OUT (A,B)","TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal","KF128-5.08-2P (MKDS 1,5/2-5.08 compatible)",C474952,hand-solder (THT)
+J10,"KEY2 OUT (A,B)","TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal","KF128-5.08-2P (MKDS 1,5/2-5.08 compatible)",C474952,hand-solder (THT)
 J11,"CONTACT (SIG, GND)","TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal","KF128-5.08-2P (MKDS 1,5/2-5.08 compatible)",C474952,hand-solder (THT)
 J12,"PC_IN (SIG, GND)","TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal","KF128-5.08-2P (MKDS 1,5/2-5.08 compatible)",C474952,hand-solder (THT)
 J13,"MOTION (SIG, GND)",PinHeader_1x02_P2.54mm_Vertical,PZ254V-11-02P,C492401,hand-solder (THT)

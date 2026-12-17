@@ -1,8 +1,112 @@
 ** Drc report for itlubs-bench.kicad_pcb **
-** Created on 2026-12-17T10:00:08+0900 **
+** Created on 2026-12-17T13:06:35+0900 **
 ** Report includes: Errors, Warnings, Exclusions **
 
-** Found 85 DRC violations **
+** Found 83 DRC violations **
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
+    @(120.3000 mm, 122.4000 mm): PCB text 'SLOW DECAY' on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(119.0000 mm, 121.3800 mm): Segment of JP5 on F.Silkscreen
+    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
+    @(117.7000 mm, 109.5000 mm): PCB text 'SOL12V + GND' on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
+    @(117.7000 mm, 109.5000 mm): PCB text 'SOL12V + GND' on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
+    @(117.7000 mm, 109.5000 mm): PCB text 'SOL12V + GND' on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(118.0100 mm, 114.5500 mm): Segment of D18 on F.Silkscreen
+    @(117.7000 mm, 109.5000 mm): PCB text 'SOL12V + GND' on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
+    @(117.6200 mm, 121.3800 mm): Segment of JP5 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
+    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
+    @(117.9900 mm, 117.8500 mm): Segment of D19 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
+    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
+    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
+    @(118.0100 mm, 114.5500 mm): Segment of D18 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
+    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
+    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(118.0100 mm, 114.5500 mm): Segment of D18 on F.Silkscreen
+    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
+    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
+    @(117.9900 mm, 117.8500 mm): Segment of D19 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
+    @(117.9900 mm, 117.8500 mm): Segment of D19 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(120.3000 mm, 122.4000 mm): PCB text 'SLOW DECAY' on F.Silkscreen
+    @(124.1000 mm, 123.2500 mm): Circle of TP2 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(122.9200 mm, 121.3800 mm): Segment of JP5 on F.Silkscreen
+    @(123.9150 mm, 120.0000 mm): Reference field of JP5
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(168.8550 mm, 125.0000 mm): Reference field of C26
+    @(169.5900 mm, 127.3456 mm): Segment of C26 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(128.6350 mm, 99.6000 mm): Reference field of JP4
+    @(129.6200 mm, 100.9800 mm): Segment of JP4 on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(162.6200 mm, 92.3800 mm): Segment of JP1 on F.Silkscreen
+    @(161.6350 mm, 91.0000 mm): Reference field of JP1
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(174.1600 mm, 170.1200 mm): Segment of J10 on F.Silkscreen
+    @(173.1750 mm, 165.1050 mm): Reference field of J10
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(137.6400 mm, 76.9000 mm): Segment of D15 on F.Silkscreen
+    @(141.2700 mm, 76.8000 mm): PCB text 'MOTION SIG GND' on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(139.0000 mm, 76.9000 mm): Segment of D15 on F.Silkscreen
+    @(141.2700 mm, 76.8000 mm): PCB text 'MOTION SIG GND' on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
     @(118.0000 mm, 93.5000 mm): PCB text '12V (EM)' on F.Silkscreen
@@ -14,6 +118,10 @@
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
     @(121.0400 mm, 88.9200 mm): Segment of C7 on F.Silkscreen
+    @(118.0000 mm, 93.5000 mm): PCB text '12V (EM)' on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; warning
+    @(121.2000 mm, 88.9240 mm): Segment of C7 on F.Silkscreen
     @(118.0000 mm, 93.5000 mm): PCB text '12V (EM)' on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
@@ -29,10 +137,6 @@
     @(118.0000 mm, 93.5000 mm): PCB text '12V (EM)' on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
-    @(121.2000 mm, 88.9240 mm): Segment of C7 on F.Silkscreen
-    @(118.0000 mm, 93.5000 mm): PCB text '12V (EM)' on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
     @(121.2400 mm, 88.9260 mm): Segment of C7 on F.Silkscreen
     @(118.0000 mm, 93.5000 mm): PCB text '12V (EM)' on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
@@ -45,143 +149,31 @@
     @(118.0000 mm, 93.5000 mm): PCB text '12V (EM)' on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
-    @(120.3000 mm, 122.4000 mm): PCB text 'SLOW DECAY' on F.Silkscreen
-    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
+    @(128.2000 mm, 83.5000 mm): PCB text 'OUT' on F.Silkscreen
+    @(129.6200 mm, 83.5000 mm): Segment of J3 on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
-    @(119.0000 mm, 121.3800 mm): Segment of JP5 on F.Silkscreen
-    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(117.6200 mm, 121.3800 mm): Segment of JP5 on F.Silkscreen
-    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
-    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
-    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
-    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(117.7000 mm, 123.5000 mm): PCB text 'SOL OUT +12V SW' on F.Silkscreen
-    @(117.9900 mm, 117.8500 mm): Segment of D19 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
-    @(117.7000 mm, 109.5000 mm): PCB text 'SOL12V + GND' on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(117.7000 mm, 109.5000 mm): PCB text 'SOL12V + GND' on F.Silkscreen
-    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(118.0100 mm, 114.5500 mm): Segment of D18 on F.Silkscreen
-    @(117.7000 mm, 109.5000 mm): PCB text 'SOL12V + GND' on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(117.7000 mm, 109.5000 mm): PCB text 'SOL12V + GND' on F.Silkscreen
-    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
-    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
-    @(118.0100 mm, 114.5500 mm): Segment of D18 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
-    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
-    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
-    @(117.9900 mm, 117.8500 mm): Segment of D19 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(118.0100 mm, 114.5500 mm): Segment of D18 on F.Silkscreen
-    @(117.9900 mm, 114.5500 mm): Segment of D19 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(118.0100 mm, 117.8500 mm): Segment of D18 on F.Silkscreen
-    @(117.9900 mm, 117.8500 mm): Segment of D19 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(122.9200 mm, 121.3800 mm): Segment of JP5 on F.Silkscreen
-    @(123.9150 mm, 120.0000 mm): Reference field of JP5
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(128.6350 mm, 99.6000 mm): Reference field of JP4
-    @(129.6200 mm, 100.9800 mm): Segment of JP4 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(150.0000 mm, 167.2000 mm): PCB text 'itlubs-bench v0.8' on F.Silkscreen
-    @(151.7600 mm, 167.1000 mm): Segment of J8 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(150.0000 mm, 167.2000 mm): PCB text 'itlubs-bench v0.8' on F.Silkscreen
-    @(151.7600 mm, 160.0800 mm): Segment of J8 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(150.0000 mm, 167.2000 mm): PCB text 'itlubs-bench v0.8' on F.Silkscreen
-    @(152.6800 mm, 170.1200 mm): Segment of J9 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(150.0000 mm, 167.2000 mm): PCB text 'itlubs-bench v0.8' on F.Silkscreen
-    @(168.1600 mm, 167.1000 mm): Segment of J9 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(185.5350 mm, 165.1050 mm): Reference field of J10
-    @(184.5600 mm, 160.0800 mm): Segment of J10 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(120.3000 mm, 122.4000 mm): PCB text 'SLOW DECAY' on F.Silkscreen
-    @(124.1000 mm, 123.2500 mm): Circle of TP2 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(140.0000 mm, 76.8000 mm): PCB text 'MOTION' on F.Silkscreen
-    @(137.6400 mm, 76.9000 mm): Segment of D15 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(139.0000 mm, 76.9000 mm): Segment of D15 on F.Silkscreen
-    @(140.0000 mm, 76.8000 mm): PCB text 'MOTION' on F.Silkscreen
+    @(129.6200 mm, 84.7700 mm): Segment of J3 on F.Silkscreen
+    @(128.2000 mm, 86.0400 mm): PCB text 'GND' on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
     @(160.5000 mm, 81.8000 mm): PCB text 'CONTACT SIG GND' on F.Silkscreen
     @(162.6406 mm, 81.2900 mm): Segment of C47 on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
-    @(176.5000 mm, 81.8000 mm): PCB text 'PC IN SIG GND' on F.Silkscreen
     @(176.0500 mm, 81.4000 mm): Segment of D14 on F.Silkscreen
+    @(176.5000 mm, 81.8000 mm): PCB text 'PC IN SIG GND' on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
     @(170.3650 mm, 74.8950 mm): Reference field of J12
     @(171.3400 mm, 79.9200 mm): Segment of J12 on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
-    @(186.9150 mm, 83.0000 mm): Reference field of JP3
-    @(185.9200 mm, 84.3800 mm): Segment of JP3 on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(184.0000 mm, 115.5000 mm): PCB text 'DUT' on F.Silkscreen
-    @(184.6200 mm, 125.1600 mm): Segment of J6 on F.Silkscreen
+    @(160.5000 mm, 81.8000 mm): PCB text 'CONTACT SIG GND' on F.Silkscreen
+    @(158.6900 mm, 80.6000 mm): Segment of D13 on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
     @(160.0500 mm, 81.4000 mm): Segment of D13 on F.Silkscreen
-    @(160.5000 mm, 81.8000 mm): PCB text 'CONTACT SIG GND' on F.Silkscreen
-[silk_overlap]: Silkscreen overlap
-    Rule: board setup constraints silk; warning
-    @(158.6900 mm, 80.6000 mm): Segment of D13 on F.Silkscreen
     @(160.5000 mm, 81.8000 mm): PCB text 'CONTACT SIG GND' on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
@@ -189,12 +181,12 @@
     @(155.3400 mm, 79.9200 mm): Segment of J11 on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
-    @(162.6200 mm, 92.3800 mm): Segment of JP1 on F.Silkscreen
-    @(161.6350 mm, 91.0000 mm): Reference field of JP1
+    @(186.9150 mm, 83.0000 mm): Reference field of JP3
+    @(185.9200 mm, 84.3800 mm): Segment of JP3 on F.Silkscreen
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
-    @(168.8550 mm, 125.0000 mm): Reference field of C26
-    @(169.5900 mm, 127.3456 mm): Segment of C26 on F.Silkscreen
+    @(184.6200 mm, 125.1600 mm): Segment of J6 on F.Silkscreen
+    @(184.0000 mm, 115.5000 mm): PCB text 'DUT' on F.Silkscreen
 [silk_over_copper]: Silkscreen clipped by solder mask
     Local override; warning
     @(118.0000 mm, 93.5000 mm): PCB text '12V (EM)' on F.Silkscreen
@@ -203,7 +195,7 @@
     @(120.3000 mm, 122.4000 mm): PCB text 'SLOW DECAY' on F.Silkscreen
 [silk_over_copper]: Silkscreen clipped by solder mask
     Local override; warning
-    @(140.0000 mm, 76.8000 mm): PCB text 'MOTION' on F.Silkscreen
+    @(141.2700 mm, 76.8000 mm): PCB text 'MOTION SIG GND' on F.Silkscreen
 [silk_over_copper]: Silkscreen clipped by solder mask
     Local override; warning
     @(160.5000 mm, 81.8000 mm): PCB text 'CONTACT SIG GND' on F.Silkscreen
@@ -231,14 +223,6 @@
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
-    @(169.0800 mm, 170.1200 mm): Segment of J10 on F.Silkscreen
-[silk_edge_clearance]: Silkscreen clipped by board edge
-    Rule: board setup constraints silk; warning
-    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
-    @(184.5600 mm, 160.0800 mm): Segment of J10 on F.Silkscreen
-[silk_edge_clearance]: Silkscreen clipped by board edge
-    Rule: board setup constraints silk; warning
-    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
     @(199.5800 mm, 125.8100 mm): Segment of J6 on F.Silkscreen
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
@@ -263,6 +247,22 @@
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
+    @(124.9600 mm, 170.1200 mm): Segment of J7 on F.Silkscreen
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; warning
+    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
+    @(135.3600 mm, 160.0800 mm): Segment of J7 on F.Silkscreen
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; warning
+    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
+    @(174.1600 mm, 170.1200 mm): Segment of J10 on F.Silkscreen
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; warning
+    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
+    @(184.5600 mm, 160.0800 mm): Segment of J10 on F.Silkscreen
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; warning
+    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
     @(155.3400 mm, 79.9200 mm): Segment of J11 on F.Silkscreen
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
@@ -276,6 +276,14 @@
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
     @(109.9200 mm, 128.6600 mm): Segment of J16 on F.Silkscreen
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; warning
+    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
+    @(141.3600 mm, 170.1200 mm): Segment of J8 on F.Silkscreen
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; warning
+    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
+    @(151.7600 mm, 160.0800 mm): Segment of J8 on F.Silkscreen
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
@@ -295,22 +303,6 @@
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
-    @(119.8800 mm, 170.1200 mm): Segment of J7 on F.Silkscreen
-[silk_edge_clearance]: Silkscreen clipped by board edge
-    Rule: board setup constraints silk; warning
-    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
-    @(135.3600 mm, 160.0800 mm): Segment of J7 on F.Silkscreen
-[silk_edge_clearance]: Silkscreen clipped by board edge
-    Rule: board setup constraints silk; warning
-    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
-    @(152.6800 mm, 170.1200 mm): Segment of J9 on F.Silkscreen
-[silk_edge_clearance]: Silkscreen clipped by board edge
-    Rule: board setup constraints silk; warning
-    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
-    @(168.1600 mm, 160.0800 mm): Segment of J9 on F.Silkscreen
-[silk_edge_clearance]: Silkscreen clipped by board edge
-    Rule: board setup constraints silk; warning
-    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
     @(99.8900 mm, 79.8900 mm): Segment of J1 on F.Silkscreen
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
@@ -327,11 +319,11 @@
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
-    @(136.2800 mm, 170.1200 mm): Segment of J8 on F.Silkscreen
+    @(157.7600 mm, 170.1200 mm): Segment of J9 on F.Silkscreen
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
-    @(151.7600 mm, 160.0800 mm): Segment of J8 on F.Silkscreen
+    @(168.1600 mm, 160.0800 mm): Segment of J9 on F.Silkscreen
 
 ** Found 0 unconnected pads **
 

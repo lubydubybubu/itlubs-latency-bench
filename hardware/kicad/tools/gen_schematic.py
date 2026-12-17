@@ -244,10 +244,10 @@ def flag(sh, net, at):
 
 
 FP_TB2 = "TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal"
-FP_TB3 = "TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1,5-3-5.08_1x03_P5.08mm_Horizontal"
 FP_HDR3 = "Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical"
 FP_HOLE = "MountingHole:MountingHole_3.2mm_M3"
 FP_USBC = "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12"
+FP_SJ = "Jumper:SolderJumper-2_P1.3mm_Open_RoundedPad1.0x1.5mm"
 
 # STM32H743VIT6 (LQFP-100) pin map. Keep in sync with firmware/h743/src/board.h.
 MCU_NETS = {
@@ -294,10 +294,14 @@ def sense_frontend(sh, sig, out, x, y, divide=True, vth="VTH"):
 
 def closer_channel(sh, n, label, x, y):
     a, b = f"CH{n}_A", f"CH{n}_B"
-    sh.text(f"Closer {n} ({label}): A = DUT switch node (sensed), B = other side, G = DUT GND.\n"
-            f"Fit TMUX1101 (default, ns, bidirectional) OR CPC1017N + 220R (isolated option, DNP).", (x - 10, y - 30))
-    sh.part("Connector_Generic:Conn_01x03", ref("J"), f"{label} (A,B,G)", (x, y), 0, FP_TB3,
-            {"1": a, "2": b, "3": "GND"})
+    sh.text(f"Closer {n} ({label}): two leads. A = DUT switch input (sensed node), B = switch GND / other side.\n"
+            f"Fit TMUX1101 (default, ns, bidirectional) OR CPC1017N + 220R (isolated option, DNP).\n"
+            f"JP{5 + n} (B=GND, open): bridge only for a DUT with no GND path to the board (battery wireless)\n"
+            f"and B on the switch GND terminal ('gnd' wiring); never for 'vcc' / 'matrix'.", (x - 10, y - 36))
+    sh.part("Connector_Generic:Conn_01x02", ref("J"), f"{label} (A,B)", (x, y), 0, FP_TB2,
+            {"1": a, "2": b})
+    sh.part("Jumper:SolderJumper_2_Open", f"JP{5 + n}", "B=GND", (x - 5, y + 25), 90, FP_SJ,
+            {"1": b, "2": "GND"})
     sh.part("Diode:ESD9B5.0ST5G", ref("D"), "ESD9B5.0ST5G", (x + 20, y + 25), 90, None, {"1": a, "2": "GND"})
     sh.part("Diode:ESD9B5.0ST5G", ref("D"), "ESD9B5.0ST5G", (x + 32, y + 25), 90, None, {"1": b, "2": "GND"})
     sh.part("Analog_Switch:TMUX1101DBV", ref("U"), "TMUX1101", (x + 60, y - 5), 0, None,

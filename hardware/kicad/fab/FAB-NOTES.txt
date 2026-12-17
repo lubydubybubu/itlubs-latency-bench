@@ -9,3 +9,6 @@ Vias       EPOXY FILLED & CAPPED (via-in-pad) - REQUIRED.
            outside the SMD pads (tools/check_via_in_pad.py).  JLCPCB applies the option to all vias.
 Min via    0.45 / 0.20 mm (USB-C jumpers, pair layer changes, return vias); standard 0.6 / 0.3 mm
 Assembly   top side only; bom-jlcpcb.csv + cpl-jlcpcb.csv (check rotations in the placement preview)
+Silkscreen both sides (top + bottom).  Korean function labels are TrueType text (Noto Sans CJK KR)
+           already converted to outlines in the Gerbers; nothing to install at the fab.
+Jumpers    JP6-JP9 are bare solder-jumper pads (no part, ship OPEN); not in the BOM / CPL.

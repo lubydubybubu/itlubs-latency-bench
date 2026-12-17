@@ -9,6 +9,7 @@
   (lib (name "Diode")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Diode.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Driver_Motor")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Driver_Motor.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Interface_USB")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Interface_USB.kicad_sym")(options "")(descr "KiCad standard library"))
+  (lib (name "Jumper")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Jumper.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "MCU_ST_STM32H7")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/MCU_ST_STM32H7.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Mechanical")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Mechanical.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Power_Management")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Power_Management.kicad_sym")(options "")(descr "KiCad standard library"))

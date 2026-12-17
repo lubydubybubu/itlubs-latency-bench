@@ -49,8 +49,11 @@ FIXED = {
     "J4": (96.35, 31.75, 90),
     "J5": (96.35, 63.25, 90),
     "J6": (87.0, 52.0, 90),
-    # --- bottom edge: closer terminals (A, B, G), wires leave downwards
+    # --- bottom edge: closer terminals, 2 pins (A = switch input, B = switch GND / other side),
+    # wires leave downwards; pin 1 (A) and pin 2 (B) stay where the v0.8 3-pin blocks had them.
+    # B=GND solder jumpers (open) left of each block, where the old G pin was
     "J7": (32.7, 94.8, 180), "J8": (49.1, 94.8, 180), "J9": (65.5, 94.8, 180), "J10": (81.9, 94.8, 180),
+    "JP6": (22.3, 92.6, 90), "JP7": (38.7, 92.6, 90), "JP8": (55.1, 92.6, 90), "JP9": (71.5, 92.6, 90),
     # --- top edge: MOTION (header), CONTACT, PC_IN terminals, wires leave upwards
     "J13": (40.0, 3.6, 90),
     "J11": (58.0, 5.2, 0), "J12": (74.0, 5.2, 0),
@@ -302,6 +305,7 @@ def main():
         if c["dnp"]:
             fp.SetDNP(True)             # still "in BOM" like the symbol; make_fab lists it as DNP
             fp.SetExcludedFromPosFiles(True)
+        fp.SetExcludedFromBOM(False)    # match the symbols (all "in BOM"); make_fab.py filters
         if fp.GetLocalClearance() is not None and fp.GetLocalClearance() > 0:
             fp.SetLocalClearance(None)    # MSOP-10 lib override (0.2 mm) is wider than its own pad gap
         if ref.startswith("H"):
