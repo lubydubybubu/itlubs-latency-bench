@@ -1,0 +1,13 @@
+{
+  "name": "itlubs-bench-web",
+  "private": true,
+  "description": "Test tooling for web/benchmark (the pages themselves need no build).",
+  "scripts": {
+    "test": "node --test benchmark/test/ benchmark-legacy/test/",
+    "e2e": "playwright test",
+    "screenshots": "SCREENSHOT_DIR=benchmark/screenshots playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0"
+  }
+}

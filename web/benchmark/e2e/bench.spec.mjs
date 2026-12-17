@@ -1,0 +1,467 @@
+// End-to-end: web/benchmark driven in headless Chromium against the virtual board (lib/mock-board.js), both
+// measurement modes: connect -> run -> results -> export. One test also drives the real Web Serial code path
+// through a fake navigator.serial backed by the same mock board.
+// Run from web/: npx playwright test   (SCREENSHOT_DIR=benchmark/screenshots also writes the PR screenshots)
+import { test, expect } from "@playwright/test";
+import { pathToFileURL } from "node:url";
+import { readFileSync, mkdirSync } from "node:fs";
+import path from "node:path";
+
+const PAGE = pathToFileURL(path.resolve(import.meta.dirname, "../index.html")).href;
+const shots = process.env.SCREENSHOT_DIR ? path.resolve(import.meta.dirname, "../..", process.env.SCREENSHOT_DIR) : null;
+
+async function open(page, mockOptions = {}) {
+  await page.addInitScript((o) => {
+    window.BENCH_MOCK_OPTIONS = o;
+  }, { seed: 42, ...mockOptions });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  await page.goto(PAGE);
+  return errors;
+}
+
+async function connectMock(page) {
+  await page.check("#useMock");
+  await page.click("#connectBtn");
+  await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.0 · 지원");
+  await expect(page.locator("#infoDut")).toContainText("준비됨");
+}
+
+async function download(page, button) {
+  const [dl] = await Promise.all([page.waitForEvent("download"), page.click(button)]);
+  const file = await dl.path();
+  return { name: dl.suggestedFilename(), text: readFileSync(file, "utf8") };
+}
+
+const csvBody = (text) => text.replace(/^﻿/, "").trim().split("\r\n").filter((l) => !l.startsWith("# "));
+
+test("click/key mode: connect, run, stats, histogram, CSV and JSON export", async ({ page }) => {
+  const errors = await open(page);
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 유선 마우스");
+  await page.fill("#clickInterval", "40");
+  await page.fill("#clickHold", "15");
+  await page.fill("#clickCount", "30");
+  await expect(page.locator("#jp6Note")).toContainText("JP6");
+  await expect(page.locator("#offsetNote")).toContainText("0.67 µs");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("30 / 30 회", { timeout: 15_000 });
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)");
+  await expect(page.locator("#runState")).toContainText("준비됨");
+
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent).toEqual(expect.arrayContaining(["STATUS", "DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "CLICKRUN 40 15 30"]));
+  expect(sent.indexOf("CLICKCH b1 gnd sense")).toBeLessThan(sent.indexOf("CLICKRUN 40 15 30"));
+
+  // 60 RES rows (press + release per cycle), stats per edge = rows without a flag
+  await expect(page.locator("#sampleRows tr")).toHaveCount(60);
+  const samples = await page.evaluate(() => window.benchApp.session.samples);
+  for (const edge of ["press", "release"]) {
+    const ok = samples.filter((s) => s.edge === edge && s.flag === 0).length;
+    const card = page.locator(`.stat-card[data-series="${edge}"]`);
+    await expect(card.locator('tr[data-stat="개수"] td').nth(1)).toHaveText(new RegExp(`^${ok}( \\(제외 \\d+\\))?$`));
+    await expect(card.locator(".basis")).toHaveText("기준: 스위치 노드 엣지 (SENSE)");
+    for (const k of ["최소", "평균", "중앙값", "p95", "p99", "최대", "표준편차"]) await expect(card.locator(`tr[data-stat="${k}"] td`).nth(1)).toHaveText(/\d.* µs$/);
+  }
+  await expect(page.locator("#histSeries button")).toHaveCount(2);
+  await page.click('#histSeries button[data-series="release"]');
+  await expect(page.locator('#histSeries button[data-series="release"]')).toHaveAttribute("aria-pressed", "true");
+  await page.click('#histSeries button[data-series="press"]');
+
+  await expect(page.locator("#dbSave")).toBeDisabled();
+  await expect(page.locator("#dbNote")).toContainText("아직 연결되지 않았습니다");
+
+  const csv = await download(page, "#exportCsv");
+  expect(csv.name).toMatch(/^itlubs-h743_click_.+_virtual\.csv$/);
+  expect(csv.text).toContain("# device_name,가상 유선 마우스");
+  expect(csv.text).toContain("# firmware,0.11.0");
+  expect(csv.text).toContain("# virtual_board,yes");
+  expect(csv.text).toContain("# hold_ms,15");
+  const rows = csvBody(csv.text);
+  expect(rows[0]).toBe("index,edge,latency_us,flag,flag_text,basis,onset,onset_us,motion_us,total_us,drive,drive_us,target");
+  expect(rows.length).toBe(61);
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.samples.length).toBe(60);
+  expect(json.settings).toMatchObject({ mode: "click", target: "b1", wiring: "gnd", onset: "sense", intervalMs: 40, holdMs: 15, count: 30 });
+  expect(json.meta.device_name).toBe("가상 유선 마우스");
+  expect(errors).toEqual([]);
+});
+
+test("sensor mode: connect, run, latency and MOTION stats, CSV and JSON export", async ({ page }) => {
+  const errors = await open(page);
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 센서 지그");
+  await page.click("#tabSensor");
+  await expect(page.locator("#sensorForm")).toBeVisible();
+  await expect(page.locator("#solDuration")).toHaveAttribute("max", "498");
+  await page.fill("#solInterval", "40");
+  await page.fill("#solDuration", "15");
+  await page.fill("#solCount", "30");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("30 / 30 회", { timeout: 15_000 });
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)");
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent).toContain("SOLRUN 40 15 30");
+  await expect(page.locator("#sampleRows tr")).toHaveCount(30);
+  await expect(page.locator('.stat-card[data-series="latency"] .basis')).toHaveText("기준: MOTION 엣지 (J13)");
+  await expect(page.locator('.stat-card[data-series="motion"] tr[data-stat="개수"] td').nth(1)).toHaveText("30");
+  const csv = await download(page, "#exportCsv");
+  expect(csv.name).toMatch(/^itlubs-h743_sensor_.+_virtual\.csv$/);
+  expect(csv.text).toContain("# mode,sensor (SOLRUN)");
+  expect(csv.text).toContain("# duration_ms,15");
+  expect(csvBody(csv.text).length).toBe(31);
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.stats.motion.count).toBe(30);
+  expect(json.samples.every((s) => s.motionUs > 0)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("limits: the page never sends a solenoid or hold time beyond the firmware guard", async ({ page }) => {
+  await open(page);
+  await connectMock(page);
+  await page.fill("#deviceName", "x");
+  await page.click("#tabSensor");
+  await page.fill("#solInterval", "1000");
+  await page.fill("#solDuration", "499");
+  await page.click("#startBtn");
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("최대 498 ms");
+  await page.click("#tabClick");
+  await page.fill("#clickInterval", "1000");
+  await page.fill("#clickHold", "600");
+  await page.click("#startBtn");
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("최대 498 ms");
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent.filter((l) => /^(SOLRUN|CLICKRUN|CLICKCH|EMOUT|EMRUN)/.test(l))).toEqual([]);
+});
+
+test("STOP mid-run waits for STOPPED; partial results still export", async ({ page }) => {
+  await open(page);
+  await connectMock(page);
+  await page.fill("#deviceName", "stop test");
+  await page.fill("#clickInterval", "50");
+  await page.fill("#clickHold", "20");
+  await page.fill("#clickCount", "1000");
+  await page.click("#startBtn");
+  await expect.poll(() => page.evaluate(() => window.benchApp.session?.samples.length || 0)).toBeGreaterThan(4);
+  await page.click("#stopBtn");
+  await expect(page.locator("#progressText")).toContainText("중지됨 (STOPPED)");
+  await expect(page.locator("#startBtn")).toBeEnabled();
+  const csv = await download(page, "#exportCsv");
+  expect(csv.text).toContain("# end,stopped");
+});
+
+test("unsupported firmware: connect works, measuring is refused", async ({ page }) => {
+  await open(page, { fw: "0.10.3" });
+  await page.check("#useMock");
+  await page.click("#connectBtn");
+  await expect(page.locator('.alert[data-key="fw"]')).toContainText("0.10.3");
+  await expect(page.locator("#infoFw")).toContainText("지원 안 함");
+  await expect(page.locator("#startBtn")).toBeDisabled();
+});
+
+test("guard trip from the board is shown and blocks the next run", async ({ page }) => {
+  await open(page);
+  await connectMock(page);
+  await page.evaluate(() => window.benchApp.t.board.tripGuard("max_on"));
+  await expect(page.locator('.alert[data-key="guard"]')).toContainText("안전 가드 작동 (max_on)");
+  await expect(page.locator("#infoGuard")).toContainText("래치됨");
+  await expect(page.locator("#startBtn")).toBeDisabled();
+});
+
+test("Web Serial path: fake navigator.serial backed by the mock board", async ({ page }) => {
+  await page.addInitScript(() => {
+    const calls = (window.__serial = { filters: null, written: "", opened: null });
+    const port = {
+      getInfo: () => ({ usbVendorId: 0x1209, usbProductId: 0x0001 }),
+      async open(opts) {
+        calls.opened = opts;
+        const board = new window.BenchMockBoard.MockBoard({ seed: 3 });
+        const enc = new TextEncoder();
+        let ctrl;
+        this.readable = new ReadableStream({ start: (c) => (ctrl = c), cancel: () => board.close() });
+        // the board's lines arrive in arbitrary chunks, like USB packets
+        board.onLine = (l) => {
+          const b = enc.encode(`${l}\r\n`);
+          const cut = Math.max(1, b.length >> 1);
+          ctrl.enqueue(b.slice(0, cut));
+          ctrl.enqueue(b.slice(cut));
+        };
+        this.writable = new WritableStream({
+          write: (chunk) => {
+            const s = new TextDecoder().decode(chunk);
+            calls.written += s;
+            board.write(s);
+          },
+        });
+      },
+      async close() {},
+    };
+    Object.defineProperty(navigator, "serial", { value: { requestPort: async (o) => ((calls.filters = o.filters), port) } });
+  });
+  await page.goto(PAGE);
+  await expect(page.locator("#useMock")).not.toBeChecked();
+  await page.click("#connectBtn");
+  await expect(page.locator("#connPill")).toHaveText("보드 연결됨");
+  await expect(page.locator("#infoLink")).toHaveText("Web Serial · CONTROL CDC");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.0 · 지원");
+  const serial = await page.evaluate(() => window.__serial);
+  expect(serial.filters).toEqual([{ usbVendorId: 0x1209, usbProductId: 0x0001 }]);
+  await page.fill("#deviceName", "serial path");
+  await page.fill("#clickInterval", "40");
+  await page.fill("#clickHold", "15");
+  await page.fill("#clickCount", "5");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("5 / 5 회", { timeout: 10_000 });
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)");
+  const written = await page.evaluate(() => window.__serial.written);
+  expect(written).toContain("STATUS\r\nDUTPOLL BINTERVAL\r\nCLICKCH b1 gnd sense\r\nCLICKRUN 40 15 5\r\n");
+  await expect(page.locator("#sampleRows tr")).toHaveCount(10);
+  await page.click("#disconnectBtn");
+  await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
+});
+
+// STOP path 1: STOP pressed while the page is still configuring (config reply delayed). Nothing of the start
+// sequence may be sent after the STOP, and the page must end idle with the board confirmed stopped.
+for (const mode of ["click", "sensor"]) {
+  test(`STOP during configuration (${mode}): no run command after STOP`, async ({ page }) => {
+    const tag = mode === "click" ? "CLICKCH" : "DUTPOLL";
+    await open(page, { replyDelayMs: { [tag]: 800 } });
+    await connectMock(page);
+    await page.fill("#deviceName", "stop during config");
+    if (mode === "sensor") await page.click("#tabSensor");
+    await page.click("#startBtn");
+    await expect(page.locator("#runState")).toHaveText("보드 설정 중…");
+    await expect(page.locator("#stopBtn")).toBeEnabled();
+    await page.click("#stopBtn");
+    await expect(page.locator("#runState")).toContainText("준비됨");
+    await page.waitForTimeout(2500); // past the delayed reply and the reply timeout
+    const sent = await page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l !== "STATUS"));
+    const stopAt = sent.indexOf("STOP");
+    expect(stopAt).toBeGreaterThan(-1);
+    expect(sent.slice(stopAt + 1).filter((l) => /^(CLICKCH|CLICKRUN|SOLRUN|DUTPOLL)/.test(l))).toEqual([]);
+    expect(sent.some((l) => /^(CLICKRUN|SOLRUN)/.test(l))).toBe(false);
+    expect(await page.evaluate(() => window.benchApp.t.board.run)).toBeNull();
+    await expect(page.locator("#stopBtn")).toBeEnabled();
+    await expect(page.locator("#startBtn")).toBeEnabled();
+  });
+}
+
+// STOP path 2a: the RUN reply is lost but the board runs anyway. The page must keep Stop available, send STOP
+// on the reply timeout and only allow a new start once STOPPED confirms the board is idle.
+test("missing RUN reply: page sends STOP on the timeout and resets", async ({ page }) => {
+  await open(page, { dropReplies: ["RUN"], flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "lost RUN");
+  await page.fill("#clickCount", "1000");
+  await page.click("#startBtn");
+  await expect.poll(() => page.evaluate(() => !!window.benchApp.t.board.run)).toBe(true);
+  await expect(page.locator("#stopBtn")).toBeEnabled();
+  await expect(page.locator("#startBtn")).toBeDisabled();
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("STOP을 보냈습니다", { timeout: 5000 });
+  await expect(page.locator("#runState")).toContainText("준비됨");
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l !== "STATUS"));
+  expect(sent.indexOf("STOP")).toBeGreaterThan(sent.indexOf("CLICKRUN 100 40 1000"));
+  expect(await page.evaluate(() => window.benchApp.t.board.run)).toBeNull();
+  await expect(page.locator("#stopBtn")).toBeEnabled();
+});
+
+// STOP path 2b: the link drops mid-run (no chance to send STOP), the board keeps running; on reconnect the page
+// sees STATE;run=1 and stops it before anything else.
+test("reconnect mid-run: page finds the active run and stops it", async ({ page }) => {
+  await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "reconnect");
+  await page.fill("#clickCount", "1000");
+  await page.click("#startBtn");
+  await expect.poll(() => page.evaluate(() => window.benchApp.session?.samples.length || 0)).toBeGreaterThan(2);
+  await page.evaluate(() => window.benchApp.t.onGone(new Error("케이블 분리 (시험)")));
+  await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
+  expect(await page.evaluate(() => !!window.benchApp.t)).toBe(false);
+  await page.waitForTimeout(300);
+  await page.click("#connectBtn");
+  await expect(page.locator('.alert[data-key="reconnect"]')).toContainText("STOP을 보냈습니다");
+  await expect(page.locator("#runState")).toContainText("준비됨");
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l !== "STATUS"));
+  expect(sent.at(-1)).toBe("STOP");
+  expect(await page.evaluate(() => window.benchApp.t.board.run)).toBeNull();
+  await expect(page.locator("#startBtn")).toBeEnabled();
+});
+
+// A run the page did not start (or lost track of) shows up in STATE;run=1: Stop is offered, Start is blocked.
+test("board running while the page is idle: Start blocked until STOPPED and a fresh STATUS", async ({ page }) => {
+  await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "foreign run");
+  await expect(page.locator("#stopBtn")).toBeEnabled();
+  await page.evaluate(() => window.benchApp.t.board.write("SOLRUN 100 50 1000\r\n"));
+  await expect(page.locator('.alert[data-key="boardrun"]')).toContainText("보드가 측정 중입니다", { timeout: 5000 });
+  await expect(page.locator("#stopBtn")).toBeEnabled();
+  await expect(page.locator("#startBtn")).toBeDisabled();
+  await page.click("#stopBtn");
+  await expect(page.locator("#runState")).toContainText("준비됨");
+  expect(await page.evaluate(() => window.benchApp.t.board.run)).toBeNull();
+  await expect(page.locator("#startBtn")).toBeEnabled();
+});
+
+// Disconnect is one-way: re-review repro of a42da95. STOPPED is lost and a late DONE arrives while the page is
+// disconnecting; that DONE must not re-enable Start (which let a new run survive teardown with Stop disabled).
+test("late DONE during disconnect with lost STOPPED: Start never re-enables, no new run", async ({ page }) => {
+  await open(page, { replyDelayMs: { DONE: 800 }, dropReplies: ["STOPPED"], flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "disconnect race");
+  await page.fill("#clickCount", "1");
+  await page.click("#startBtn");
+  await expect(page.locator("#runState")).toHaveText("측정 중…");
+  await expect.poll(() => page.evaluate(() => window.benchApp.t.board.run)).toBeNull(); // board finished, DONE still in flight
+  await page.click("#stopBtn");
+  await page.click("#disconnectBtn");
+  const states = [];
+  const t0 = Date.now();
+  while (Date.now() - t0 < 1800) {
+    const st = await page.evaluate(() => ({ link: window.benchApp.link, start: document.getElementById("startBtn").disabled, stop: document.getElementById("stopBtn").disabled, connect: document.getElementById("connectBtn").disabled }));
+    states.push(st);
+    // try to start anyway (a click on a disabled button does nothing; start() itself must refuse too)
+    await page.evaluate(() => document.getElementById("startBtn").click());
+    await page.waitForTimeout(50);
+  }
+  expect(await page.evaluate(() => window.benchApp.log.some((l) => l.startsWith("DONE;")))).toBe(true); // the late DONE did arrive
+  for (const st of states) {
+    expect(st.start).toBe(true);
+    if (st.link === "disconnecting") expect(st).toMatchObject({ stop: true, connect: true });
+  }
+  await expect(page.locator("#connPill")).toHaveText("연결 안 됨", { timeout: 5000 });
+  await expect(page.locator("#startBtn")).toBeDisabled();
+  const sent = await page.evaluate(() => window.benchApp.log.filter((l) => l.startsWith("> ")).map((l) => l.slice(2)).filter((l) => l !== "STATUS"));
+  expect(sent.filter((l) => /^(CLICKRUN|SOLRUN)/.test(l))).toEqual(["CLICKRUN 100 40 1"]);
+  expect(sent.at(-1)).toBe("STOP");
+});
+
+test("no board line can enable Start or leave the disconnecting state", async ({ page }) => {
+  await open(page, { dropReplies: ["STOPPED"], flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "disconnecting");
+  await page.fill("#clickCount", "1000");
+  await page.click("#startBtn");
+  await expect(page.locator("#runState")).toHaveText("측정 중…");
+  await page.click("#disconnectBtn");
+  await expect(page.locator("#connPill")).toHaveText("연결 해제 중…");
+  const lines = [
+    "DONE;count=1;capture=board-host",
+    "STATE;fw=itlubs-bench-0.11.0;tb_hz=200000000;ctl=3;run=0;drops=0;guard_latched=0;guard_crit_cyc=21;dut=configured;dut_vid=1209;dut_pid=7d00;dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0",
+    "RUN;mode=click;actuator=closer;interval_ms=100;duration_ms=40;count=1;target=b1;wiring=gnd;onset=sense;capture=board-host",
+    "CLICKCH;target=b1;wiring=gnd;onset=sense",
+    "RES;1,700,0;edge=press;onset=sense;onset_us=0.700;total_us=700.700;target=b1",
+    "ERR;cmd=GUARD;reason=max_on;trips=1",
+    "DUT;state=configured;vid=1209;pid=7d00;speed=full;ifaces=1;poll=binterval",
+  ];
+  for (const l of lines) {
+    await page.evaluate((x) => window.benchApp.t.board.onLine(x), l);
+    await page.waitForTimeout(20);
+    const st = await page.evaluate(() => ({ link: window.benchApp.link, start: document.getElementById("startBtn").disabled, stop: document.getElementById("stopBtn").disabled, connect: document.getElementById("connectBtn").disabled, disconnect: document.getElementById("disconnectBtn").disabled }));
+    expect(st, l).toEqual({ link: "disconnecting", start: true, stop: true, connect: true, disconnect: true });
+  }
+  // STOPPED answers the disconnect's STOP: the only way out is teardown to "off", never back to connected
+  await page.evaluate(() => window.benchApp.t.board.onLine("STOPPED"));
+  await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
+  expect(await page.evaluate(() => window.benchApp.link)).toBe("off");
+  await expect(page.locator("#startBtn")).toBeDisabled();
+  await expect(page.locator("#connectBtn")).toBeEnabled();
+});
+
+// Review of b72fd02: a delayed DONE from run one arrives during run two. Completions carry no run id; the
+// page must not end run two on it, must keep Stop, keep Start blocked, and disconnect must still send STOP.
+test("delayed DONE from run one during run two: ignored, Stop kept, Start blocked, disconnect sends STOP", async ({ page }) => {
+  await open(page, { replyDelayMs: { DONE: 1000 }, flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "late DONE");
+  await page.fill("#clickCount", "1");
+  await page.click("#startBtn");
+  await expect.poll(() => page.evaluate(() => window.benchApp.t.board.sent.includes("CLICKRUN 100 40 1"))).toBe(true);
+  await expect.poll(() => page.evaluate(() => window.benchApp.t.board.run)).toBeNull(); // run one done on the board
+  await page.click("#stopBtn"); // before its DONE arrives
+  await expect(page.locator("#runState")).toContainText("준비됨"); // STOPPED, then a fresh STATUS run=0
+  await page.fill("#clickCount", "1000");
+  await page.click("#startBtn");
+  await expect(page.locator("#runState")).toHaveText("측정 중…");
+  // the late DONE;count=1 of run one arrives during run two
+  await expect.poll(() => page.evaluate(() => window.benchApp.log.some((l) => l.startsWith("DONE;count=1"))), { timeout: 3000 }).toBe(true);
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => !!window.benchApp.t.board.run)).toBe(true);
+  await expect(page.locator("#runState")).toHaveText("측정 중…");
+  await expect(page.locator("#stopBtn")).toBeEnabled();
+  await expect(page.locator("#startBtn")).toBeDisabled();
+  const before = await page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l === "STOP").length);
+  const board = await page.evaluateHandle(() => window.benchApp.t.board);
+  await page.click("#disconnectBtn");
+  await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
+  expect(await board.evaluate((b) => b.sent.filter((l) => l === "STOP").length)).toBe(before + 1);
+  expect(await board.evaluate((b) => b.run)).toBeNull();
+});
+
+// Invariant: Stop is enabled in every connected state (idle, configuring, running, stopping, unconfirmed), and
+// an unsolicited DONE or STATE never enables Start.
+test("Stop is enabled in every connected state; unsolicited DONE/STATE never enable Start", async ({ page }) => {
+  await open(page, { replyDelayMs: { CLICKCH: 600 }, dropReplies: [], flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "stop everywhere");
+  const seen = new Set();
+  const check = async () => {
+    const st = await page.evaluate(() => ({ link: window.benchApp.link, phase: window.benchApp.phase, stop: document.getElementById("stopBtn").disabled }));
+    if (st.link === "connected") {
+      expect(st.stop, st.phase).toBe(false);
+      seen.add(st.phase);
+    }
+  };
+  await check(); // idle
+  await page.fill("#clickCount", "1000");
+  await page.click("#startBtn");
+  await check(); // configuring (CLICKCH reply delayed)
+  await expect(page.locator("#runState")).toHaveText("측정 중…");
+  await check(); // running
+  // stopping, then unconfirmed: STOPPED lost for this STOP
+  await page.evaluate(() => (window.benchApp.t.board.o.dropReplies = ["STOPPED"]));
+  await page.click("#stopBtn");
+  await check();
+  await expect(page.locator("#runState")).toContainText("STOP 확인 없음", { timeout: 4000 });
+  await check();
+  expect([...seen].sort()).toEqual(["configuring", "idle", "running", "stopping", "unconfirmed"]);
+  // unsolicited lines: nothing was asked, so nothing may enable Start
+  // (one synchronous block, so no STATUS poll can interleave; a reply to a real query would be legitimate)
+  const r = await page.evaluate(() => {
+    const app = window.benchApp;
+    app.idleOk = false;
+    app.statusQ.length = 0;
+    const b = app.t.board;
+    b.onLine("DONE;count=1000;capture=board-host");
+    const afterDone = { idleOk: app.idleOk, start: document.getElementById("startBtn").disabled, stop: document.getElementById("stopBtn").disabled };
+    app.statusQ.length = 0; // drop the STATUS the DONE just queued: this STATE does not answer it
+    b.onLine("STATE;fw=itlubs-bench-0.11.0;tb_hz=200000000;ctl=3;run=0;drops=0;guard_latched=0;guard_crit_cyc=21;dut=configured;dut_vid=1209;dut_pid=7d00;dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0");
+    return { afterDone, afterState: { idleOk: app.idleOk, start: document.getElementById("startBtn").disabled, stop: document.getElementById("stopBtn").disabled } };
+  });
+  expect(r.afterDone).toEqual({ idleOk: false, start: true, stop: false });
+  expect(r.afterState).toEqual({ idleOk: false, start: true, stop: false });
+});
+
+test("screenshots of both modes with virtual-board data", async ({ page }) => {
+  test.skip(!shots, "set SCREENSHOT_DIR to write the screenshots");
+  mkdirSync(shots, { recursive: true });
+  await page.setViewportSize({ width: 1180, height: 900 });
+  await open(page, { seed: 11 });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 보드 예시 (실측 아님)");
+  await page.fill("#clickInterval", "30");
+  await page.fill("#clickHold", "12");
+  await page.fill("#clickCount", "200");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 30_000 });
+  await page.screenshot({ path: path.join(shots, "click-mode.png"), fullPage: true });
+  await page.click("#tabSensor");
+  await page.fill("#solInterval", "30");
+  await page.fill("#solDuration", "12");
+  await page.fill("#solCount", "200");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 30_000 });
+  await page.screenshot({ path: path.join(shots, "sensor-mode.png"), fullPage: true });
+});

@@ -20,7 +20,7 @@ flowchart LR
   B -- "솔레노이드 구동" --> SOL["솔레노이드 → 센서 아래 판"]
 ```
 
-- PC는 USB-C `PC 연결 (웹, 전원)` 포트에 꽂고, 크롬 계열 브라우저에서 [`web/benchmark`](web/benchmark) 페이지를 열어 Web Serial로 보드를 조작합니다. 보드 전원도 이 포트에서 받습니다.
+- PC는 USB-C `PC 연결 (웹, 전원)` 포트에 꽂고, 크롬 계열 브라우저에서 [`web/benchmark`](web/benchmark) 페이지를 열어 Web Serial로 보드를 조작합니다([아래 사용법](#웹-페이지-사용법-webbenchmark)). 보드 전원도 이 포트에서 받습니다.
 - 측정할 마우스·키보드(또는 무선 동글)는 USB-A `측정 장비(DUT)` 포트에 꽂습니다. 이때 보드가 PC 대신 USB 호스트가 됩니다. 허브는 쓰지 않습니다.
 - 12 V 3 A 이상 어댑터는 DC 잭에 꽂습니다. 센서 측정용 솔레노이드(와 EM 출력)에만 쓰입니다.
 
@@ -42,17 +42,43 @@ flowchart LR
 
 **디버그.** 오실로스코프 단자에 신호 하나(스위치 노드, MOTION, 솔레노이드, MARKER)를 내보낼 수 있고, `J17` 헤더에 점퍼 하나를 끼워 고릅니다. **실제 측정 때는 J17 점퍼를 빼 둡니다.** 스코프 트리거는 `MARKER` 헤더(보드 명령을 따라가는 펄스)를 씁니다.
 
-**결과.** 웹 페이지가 샘플을 받아 통계(평균, 중앙값, 표준편차 등), 차트, 표를 보여 주고 CSV로 저장합니다. itlubs.com 벤치마크 DB 저장(`/api/admin/benchmarks`)은 사이트 API에 이 보드용 필드가 아직 없어 **지금은 막혀 있고 CSV로만 저장**합니다([아래](#h743-results-and-the-site-db)).
+**결과.** 웹 페이지가 결과 줄(`RES`)을 받아 통계(개수, 최소, 평균, 중앙값, p95, p99, 최대, 표준편차), 히스토그램, 샘플 표를 보여 주고 CSV·JSON으로 저장합니다. itlubs.com 벤치마크 DB 저장(`/api/admin/benchmarks`)은 사이트 API에 이 보드용 필드가 아직 없어 **지금은 연결하지 않았고 CSV·JSON으로만 저장**합니다([아래](#h743-results-and-the-site-db)).
 
 **정확도(시뮬레이션).** 스위치 닫힘(누름) 감지 지연은 0.22–5.48 µs입니다. 시뮬레이션 기준값 0.67 µs를 빼고 보면 −0.45 / +4.81 µs 폭이고, 최악은 기기 쪽 100 nF 디바운스 커패시터가 있을 때입니다. 0.67 µs는 시뮬레이션 수치라 펌웨어가 빼지 않으며(결과는 시각 차이 그대로), 실보드에서 보정한 뒤에만 뺄 수 있습니다. MOTION 입력 지연 폭은 0.25 µs 이내입니다. 실보드 확인은 아직 하지 않았습니다.
+
+### 웹 페이지 사용법 (`web/benchmark`)
+
+v0.9 보드 전용 페이지입니다(펌웨어 `firmware/h743` 0.11.x). 빌드 없이 `web/benchmark/index.html`을 Chrome·Edge 데스크톱에서 엽니다. Web Serial은 `https://` 또는 `http://localhost`에서 동작하므로, 파일로 열어 포트 선택이 안 되면 `web/`에서 `python3 -m http.server 8000`을 띄우고 `http://localhost:8000/benchmark/`로 엽니다.
+
+1. **보드 연결**을 누르고 `itlubs-bench v0.9 CONTROL`(VID 1209 / PID 0001) 포트를 고릅니다. 페이지가 `STATUS`를 보내 펌웨어 버전, 타이머, 안전 가드, DUT(J6) 상태(VID:PID, 속도, bInterval, 실측 리포트 간격, 손실 수)를 보여 줍니다. **0.11.x가 아닌 펌웨어나 응답이 없는 포트는 연결만 하고 측정은 막습니다.**
+2. **측정 기기 이름**을 적습니다(결과 파일에 기록).
+3. 모드를 고릅니다.
+   - **클릭·키 지연**: 대상(버튼 1–5 또는 키 usage), 배선(GND 공통 / VCC 공통 / 매트릭스), 온셋(`sense` 스위치 노드 엣지 / `act` 명령 시각), 간격, 누름 유지, 횟수. 페이지는 `CLICKCH`를 보내 보드의 확인 줄을 받은 뒤에만 `CLICKRUN`을 보냅니다. JP6 경고와 클로저 감지 오프셋(0.67 µs, 시뮬레이션 값, **빼지 않음**, 실보드 보정 필요)이 이 모드에 표시됩니다.
+   - **센서(움직임) 지연**: 간격, 솔레노이드 구동 시간, 횟수로 `SOLRUN`을 보냅니다. 지연(MOTION → 첫 HID 움직임 리포트)과 참고값(솔레노이드 구동 → MOTION)을 따로 보여 줍니다. DUT가 없어도 MOTION 시각은 기록됩니다(지연은 플래그 3).
+4. **측정 시작** → 진행률, 샘플 표, 통계, 히스토그램이 실시간으로 갱신됩니다. **중지**는 `STOP`을 보내고 보드의 `STOPPED`를 받은 뒤에만 대기 상태로 돌아갑니다(2초 안에 없으면 오류로 표시). 중지 버튼은 보드에 연결되어 있는 동안 **항상** 켜져 있습니다(쉬고 있는 보드에 `STOP`을 보내도 문제없음). 중지하면 아직 보내지 않은 설정·실행 명령은 보내지 않고, 연결 해제도 언제나 먼저 `STOP`을 보냅니다. 실행 응답(`RUN`)이 오지 않거나, 다시 연결했는데 보드가 측정 중이면 페이지가 스스로 `STOP`을 보냅니다. `DONE`·`STOPPED`·응답 시간 초과 뒤에는 페이지가 `STATUS`를 새로 보내고 그 답이 `run=0`일 때만 측정 시작을 다시 켭니다. 보드 줄에는 실행 번호가 없어서 `DONE`은 `count=`가 지금 실행과 같을 때만 그 실행의 끝으로 봅니다.
+5. **CSV 저장 / JSON 저장**: 원시 샘플 전부(플래그 행 포함, 플래그 행의 지연 칸은 비움)와 메타데이터(기기 이름, 펌웨어, 모드, 설정, DUT, 시작·끝 시각, 가상 보드 여부)를 씁니다. CSV는 `# key,value` 메타데이터 줄 뒤에 표가 옵니다.
+
+**안전.** 펌웨어 가드는 솔레노이드·EM·MARKER 출력을 한 번에 500 ms까지만 켭니다. 페이지는 솔레노이드 구동과 누름 유지(클로저를 따라가는 MARKER도 가드 대상)를 **498 ms**(500 − 여유 2 ms)까지만 받고, 보내기 직전에 모든 명령을 한 번 더 검사합니다. `EMOUT`, `CLOSE`, `PULSE` 같은 수동 명령은 보내지 않습니다. 보드가 `ERR;cmd=GUARD`를 보내면 경고를 띄우고 측정을 멈추며, `STATUS`의 `guard_latched`가 풀릴 때까지 새 측정을 막습니다.
+
+**가상 보드.** `가상 보드 (하드웨어 없이 시험)`를 켜고 연결하면 펌웨어와 같은 줄 형식과 인자 검사로 응답하는 가상 보드(`web/benchmark/lib/mock-board.js`)에 붙습니다. 값은 만든 숫자이며 결과 파일에 `virtual_board,yes`로 표시됩니다. 같은 가상 보드를 단위 테스트와 브라우저 E2E 테스트(Playwright)가 씁니다.
+
+| 클릭·키 모드 (가상 보드) | 센서 모드 (가상 보드) |
+|---|---|
+| ![click](web/benchmark/screenshots/click-mode.png) | ![sensor](web/benchmark/screenshots/sensor-mode.png) |
+
+테스트: `node --test web/benchmark/test/`(프로토콜 파싱, 실행 계획·전송 검사, 통계, CSV/JSON, DB 어댑터, 가상 보드) · `cd web && npm ci && npx playwright install chromium && npx playwright test`(두 모드 연결 → 측정 → 결과 → 내보내기). 둘 다 CI에서 돕니다.
+
+이전 페이지(XLAT / TAB Rabbit / RabbitBridge, 더 이상 쓰지 않음)는 동작을 바꾸지 않고 [`web/benchmark-legacy`](web/benchmark-legacy)로 옮겼습니다.
 
 더 읽을 곳: 보드 설계 [hardware/README.md](hardware/README.md) · 회로 시뮬레이션 [hardware/sim/README.md](hardware/sim/README.md) · 펌웨어 [firmware/h743](firmware/h743) · 웹 페이지 [web/benchmark](web/benchmark)
 
 ## Contents
 
 ```
-web/benchmark/index.html    measurement UI (Web Serial, XLAT + TAB Rabbit protocols, stats, chart, save)
-web/benchmark/test/         node --test: pure H743 page logic (pairing, onset basis, CLICKCH commit), DB Save guard
+web/benchmark/              v0.9 board measurement page (Web Serial, FW 0.11.x): index.html, app.js, lib/ (protocol, stats,
+                            export, disabled DB adapter, virtual board), test/ (node --test), e2e/ (Playwright)
+web/benchmark-legacy/       previous page (XLAT + TAB Rabbit + H743 adapter), moved unchanged, with its node tests
+web/package.json            test tooling only (Playwright); the pages need no build
 web/database/index.html     results database page (admin edit + public list)
 bridge/                     RabbitBridge: .NET 9 WinForms tray app, local HTTP on 127.0.0.1:53941
 firmware/patches/           patches against teamfinalmouse/xlat v1.4.0 (GPL-3.0)
@@ -63,7 +89,7 @@ hardware/                   itlubs-bench v0.9 board: design notes (Korean) and K
 
 ## Legacy: XLAT tester + TAB Rabbit
 
-> 기존 방식입니다. v0.9 보드 이전의 측정 경로이며, 과거 결과와 비교하거나 보드가 없을 때를 위해 남겨 둡니다.
+> 기존 방식입니다. v0.9 보드 이전의 측정 경로이며, 과거 결과와 비교하거나 보드가 없을 때를 위해 남겨 둡니다. 이 경로의 웹 페이지는 동작을 바꾸지 않고 [`web/benchmark-legacy`](web/benchmark-legacy)로 옮겼습니다(`web/benchmark`는 이제 v0.9 보드 전용 페이지).
 
 Before the board, measurements used two external testers:
 
@@ -77,7 +103,7 @@ Both paths collect press/release latency samples in one web UI, compute statisti
 ```mermaid
 flowchart LR
   M[Mouse under test] --> X[XLAT tester<br/>patched firmware]
-  X -- USB CDC / Web Serial --> W[web/benchmark<br/>browser]
+  X -- USB CDC / Web Serial --> W[web/benchmark-legacy<br/>browser]
   M2[Keyboard under test] --> R[TAB Rabbit]
   R -- serial 921600 --> B[RabbitBridge.exe<br/>127.0.0.1:53941]
   B -- local HTTP --> W
@@ -120,11 +146,11 @@ The bridge listens only on `127.0.0.1:53941` (`/health`, `/status`, `/start`, `/
 
 ## Web pages
 
-The pages are copies of what runs on itlubs.com. They call the site's own APIs (`/api/admin/benchmarks`, `/api/benchmarks`) and expect an authenticated admin session for saving; the server side lives in the site repository and is not included. Opened standalone they still work as a measurement UI over Web Serial (Chromium-based browsers).
+`web/benchmark` is the v0.9 board page (above); it makes no site API call. `web/benchmark-legacy` and `web/database` are copies of what runs on itlubs.com. They call the site's own APIs (`/api/admin/benchmarks`, `/api/benchmarks`) and expect an authenticated admin session for saving; the server side lives in the site repository and is not included. Opened standalone they still work as a measurement UI over Web Serial (Chromium-based browsers).
 
 ### H743 results and the site DB
 
-**DB 저장** is disabled for results from the itlubs-bench H743 board (H743 결과는 아직 사이트 DB 저장을 지원하지 않음, CSV로 저장). The site API (`POST /api/admin/benchmarks`, owned by the itlubs-web repository) has fields for XLAT / TAB Rabbit results only; posted as-is, H743 rows would lose their target, edge and onset basis and a timeout (flag) would land as an unmarked zero. The page disables the button and `saveBenchmark` refuses H743 samples as well. Use **CSV 저장** for H743 runs until the API supports them.
+Site DB upload is **not connected** for results from the itlubs-bench H743 board (H743 결과는 아직 사이트 DB 저장을 지원하지 않음, CSV·JSON으로 저장). The site API (`POST /api/admin/benchmarks`, owned by the itlubs-web repository) has fields for XLAT / TAB Rabbit results only; posted as-is, H743 rows would lose their target, edge and onset basis and a timeout (flag) would land as an unmarked zero. In `web/benchmark` the upload lives in one isolated adapter, `lib/upload.js`: `enabled = false`, `upload()` always rejects, and the file contains no network call (a unit test checks this); `buildPayload()` sketches the fields below. The **사이트 DB 저장** button stays disabled. The legacy page (`web/benchmark-legacy`) keeps its own guard (button disabled, `saveBenchmark` refuses H743 samples). Use **CSV / JSON 저장** for H743 runs until the API supports them.
 
 Proposal for the site team — fields an H743 result would need (nothing here is implemented on the site side):
 

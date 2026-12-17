@@ -1,0 +1,890 @@
+/* itlubs-bench v0.9 measurement page: Web Serial (or the virtual board) <-> lib/protocol.js.
+ * DOM only here; protocol, stats, export, upload and the mock board are in lib/ and unit-tested. */
+(function () {
+  "use strict";
+  const P = window.BenchProtocol;
+  const S = window.BenchStats;
+  const X = window.BenchExport;
+  const U = window.BenchUpload;
+  const M = window.BenchMockBoard;
+  const $ = (id) => document.getElementById(id);
+  const PAGE = "itlubs-bench web 1.0.0 (web/benchmark)";
+  const REPLY_MS = 1500;
+  const STOP_MS = 2000;
+  const STATUS_EVERY_MS = 2000;
+
+  const app = {
+    t: null, // transport { kind, send(line), close() }
+    // Two explicit states drive every control (syncControls):
+    //   link:  off -> connecting -> connected -> disconnecting -> off. Only connect() leaves "off" and only
+    //          teardown() leaves "disconnecting" (always to "off"); no board line (DONE, STOPPED, STATE...) can
+    //          move it, and while it is not "connected" board lines change nothing but pending waits.
+    //   phase: run phase while connected: idle | configuring | running | stopping | unconfirmed.
+    // Invariants (board lines are not tied to a run, so none of them may unlock anything by itself):
+    //   - Stop is enabled whenever the link is connecting or connected; STOP on an idle board is harmless.
+    //   - Disconnect always sends STOP and waits briefly for STOPPED.
+    //   - Start needs idleOk: a STATE;run=0 that answers a STATUS this page sent after the last event that
+    //     could mean "a run may be active" (connect, start, STOP, RUN, DONE, STOPPED, STATE run=1, timeouts).
+    //     DONE / STOPPED / STATE never set it by themselves; they only clear it and ask again.
+    //   - DONE ends the current session only if its count= matches the run's count (firmware prints no run id).
+    // Start is allowed only in: link connected, phase idle, idleOk, firmware supported, guard not latched.
+    link: "off",
+    phase: "idle",
+    boardRun: null, // last run= / RUN / DONE seen: for messages only, never for enabling anything
+    idleOk: false,
+    idleEpoch: 0, // bumped by unconfirmIdle(); a STATE counts only if its STATUS was sent in the same epoch
+    statusQ: [], // epochs of the STATUS queries sent and not yet answered (the board answers in order)
+    op: 0, // start-sequence token: STOP, disconnect and guard trips bump it, so a pending start sends nothing more
+    mode: "click",
+    board: { fw: "", fwCheck: null, tbHz: null, guardLatched: 0, drops: 0 },
+    dut: { state: "", vid: "", pid: "", speed: "", binterval: null, periodUs: null, poll: "", lost: 0, resync: 0, rate: null },
+    guardTrips: [],
+    session: null,
+    waiters: [],
+    statusTimer: null,
+    stopTimer: null,
+    log: [],
+    series: null,
+    alerts: new Map(),
+  };
+
+  // ------------------------------------------------------------ alerts
+  function alert(key, kind, text) {
+    if (!text) app.alerts.delete(key);
+    else app.alerts.set(key, { kind, text });
+    const box = $("alerts");
+    box.textContent = "";
+    for (const [k, a] of app.alerts) {
+      const div = document.createElement("div");
+      div.className = `alert ${a.kind}`;
+      div.dataset.key = k;
+      div.textContent = a.text;
+      box.appendChild(div);
+    }
+  }
+
+  // ------------------------------------------------------------ transports
+  function makeSendQueue(write) {
+    let chain = Promise.resolve();
+    return (line) => {
+      const p = chain.then(() => write(line));
+      chain = p.catch(() => {});
+      return p;
+    };
+  }
+
+  async function openSerial() {
+    if (!("serial" in navigator)) throw new Error("이 브라우저는 Web Serial을 지원하지 않습니다. Chrome 또는 Edge 데스크톱에서 여세요 (또는 가상 보드를 켜세요).");
+    const port = await navigator.serial.requestPort({ filters: [P.USB_IDS] });
+    await port.open({ baudRate: 115200 });
+    const t = { kind: "serial", port, reader: null, onLine: null, onGone: null, closing: false };
+    const enc = new TextEncoder();
+    t.send = makeSendQueue(async (line) => {
+      if (!port.writable) throw new Error("포트에 쓸 수 없습니다.");
+      const w = port.writable.getWriter();
+      try {
+        await w.write(enc.encode(`${line}\r\n`));
+      } finally {
+        w.releaseLock();
+      }
+    });
+    t.close = async () => {
+      t.closing = true;
+      try { await t.reader?.cancel(); } catch (_) { /* already gone */ }
+      try { await port.close(); } catch (_) { /* already closed */ }
+    };
+    (async () => {
+      const dec = new TextDecoder();
+      let buf = "";
+      try {
+        while (port.readable) {
+          t.reader = port.readable.getReader();
+          try {
+            for (;;) {
+              const { value, done } = await t.reader.read();
+              if (done) break;
+              buf += dec.decode(value, { stream: true });
+              const parts = buf.split(/\r\n|\n|\r/);
+              buf = parts.pop();
+              for (const line of parts) if (line.trim() && t.onLine) t.onLine(line);
+            }
+          } finally {
+            t.reader.releaseLock();
+          }
+          if (t.closing) break;
+        }
+      } catch (e) {
+        if (!t.closing && t.onGone) t.onGone(e);
+        return;
+      }
+      if (!t.closing && t.onGone) t.onGone(new Error("포트가 닫혔습니다."));
+    })();
+    return t;
+  }
+
+  // one virtual board per page: like real hardware it keeps running across disconnect / reconnect
+  let mockBoard = null;
+  function openMock() {
+    const opts = Object.assign({ seed: (Date.now() & 0xffff) || 1 }, window.BENCH_MOCK_OPTIONS || {});
+    const board = (mockBoard ||= new M.MockBoard(opts));
+    const t = { kind: "mock", board, onLine: null, onGone: null };
+    board.onLine = (line) => t.onLine && t.onLine(line);
+    t.send = makeSendQueue(async (line) => board.write(`${line}\r\n`));
+    t.close = async () => board.detach();
+    return t;
+  }
+
+  // every line to the board goes through here: firmware limits are checked again right before writing
+  async function send(line) {
+    const why = P.checkCommand(line);
+    if (why) throw new Error(`보내지 않음: ${line} (${why})`);
+    if (!app.t) throw new Error("보드가 연결되어 있지 않습니다.");
+    logLine(`> ${line}`);
+    if (line !== "STATUS") return app.t.send(line);
+    const tok = { epoch: app.idleEpoch };
+    app.statusQ.push(tok);
+    try {
+      await app.t.send(line);
+    } catch (e) {
+      app.statusQ = app.statusQ.filter((x) => x !== tok);
+      throw e;
+    }
+  }
+
+  // wait for the first board line accepted by match(msg, line) (registered before the command is sent)
+  // op: the start sequence waiting (invalidate() rejects its waiters at once)
+  function expect(match, ms, what, op = null) {
+    let w;
+    const p = new Promise((resolve, reject) => {
+      w = { match, resolve, reject, op };
+      w.timer = setTimeout(() => {
+        app.waiters = app.waiters.filter((x) => x !== w);
+        reject(new Error(`보드 응답 없음 (${what})`));
+      }, ms);
+      app.waiters.push(w);
+    });
+    p.cancel = () => {
+      clearTimeout(w.timer);
+      app.waiters = app.waiters.filter((x) => x !== w);
+    };
+    return p;
+  }
+  async function request(line, match, what, op = null) {
+    const reply = expect(match, REPLY_MS, what, op);
+    try {
+      await send(line);
+    } catch (e) {
+      reply.cancel();
+      throw e;
+    }
+    return reply;
+  }
+
+  // ------------------------------------------------------------ connect / disconnect
+  function setLink(next) {
+    const ok = { off: ["connecting"], connecting: ["connected", "off"], connected: ["disconnecting", "off"], disconnecting: ["off"] };
+    if (next !== app.link && !ok[app.link].includes(next)) throw new Error(`link ${app.link} -> ${next}`);
+    app.link = next;
+    syncControls();
+  }
+
+  async function connect() {
+    if (app.link !== "off") return;
+    const mock = $("useMock").checked;
+    app.phase = "idle";
+    setLink("connecting");
+    alert("conn", "", "");
+    try {
+      const t = mock ? openMock() : await openSerial();
+      if (app.link !== "connecting") return void (await t.close());
+      app.t = t;
+      t.onLine = (line) => onLine(t, line);
+      t.onGone = (e) => {
+        if (app.t !== t) return;
+        alert("conn", "error", `보드 연결이 끊겼습니다: ${e?.message || e}`);
+        teardown();
+      };
+      app.board = { fw: "", fwCheck: null, tbHz: null, guardLatched: 0, drops: 0 };
+      app.dut = { state: "", vid: "", pid: "", speed: "", binterval: null, periodUs: null, poll: "", lost: 0, resync: 0, rate: null };
+      app.guardTrips = [];
+      app.boardRun = null;
+      app.statusQ = [];
+      unconfirmIdle(); // only the STATUS reply below can confirm the board idle
+      let st = null;
+      try {
+        st = await request("STATUS", (m) => m.type === "state", "STATUS");
+      } catch (_) {
+        st = null;
+      }
+      app.board.fwCheck = P.checkFirmware(st ? st.fw : null);
+      alert("fw", app.board.fwCheck.ok ? "" : "error", app.board.fwCheck.ok ? "" : app.board.fwCheck.message);
+      if (app.link !== "connecting" || app.t !== t) return; // torn down meanwhile (cable pulled)
+      app.statusTimer = setInterval(() => {
+        if (app.link === "connected" && app.phase !== "configuring") send("STATUS").catch(() => {});
+      }, STATUS_EVERY_MS);
+      setLink("connected");
+      setPhase("idle");
+      // reconnect while a run is still active (cable pulled, page reloaded, reply lost): stop it first
+      if (st && st.run) {
+        alert("reconnect", "warn", "연결해 보니 보드가 측정 중이었습니다. 안전을 위해 STOP을 보냈습니다.");
+        stop();
+      }
+    } catch (e) {
+      if (e && e.name === "NotFoundError") alert("conn", "info", "포트를 고르지 않았습니다.");
+      else alert("conn", "error", `연결 실패: ${e?.message || e}`);
+      await teardown();
+    }
+  }
+
+  // a run may be active (or the page cannot tell): Start stays off until a fresh STATUS says run=0
+  function unconfirmIdle() {
+    app.idleOk = false;
+    app.idleEpoch++;
+  }
+  function queryStatus() {
+    if ((app.link === "connected" || app.link === "connecting") && app.t) send("STATUS").catch(() => {});
+  }
+
+  // Disconnecting is one-way: from here only teardown() (-> off) changes the link, whatever the board sends.
+  // It always sends STOP, whatever the page believes about the board.
+  async function disconnect() {
+    if (app.link !== "connected" && app.link !== "connecting") return;
+    if (!app.t) return;
+    setLink("disconnecting");
+    unconfirmIdle();
+    invalidate();
+    clearInterval(app.statusTimer);
+    app.statusTimer = null;
+    clearTimeout(app.stopTimer);
+    app.stopTimer = null;
+    const ack = expect((m) => m.type === "stopped", STOP_MS, "STOPPED");
+    try {
+      await send("STOP");
+      await ack;
+      endSession("stopped");
+    } catch (e) {
+      ack.cancel();
+      alert("stop", "error", `연결을 끊기 전 STOP 확인을 받지 못했습니다 (${e.message}). 보드 동작을 확인하세요.`);
+    }
+    await teardown();
+  }
+
+  // abandon any pending start sequence: its waiters reject now and it checks app.op after every await
+  function invalidate() {
+    app.op++;
+    for (const w of app.waiters.filter((x) => x.op !== null)) {
+      clearTimeout(w.timer);
+      w.reject(new Error("중지됨"));
+    }
+    app.waiters = app.waiters.filter((x) => x.op === null);
+  }
+
+  async function teardown() {
+    invalidate();
+    clearInterval(app.statusTimer);
+    clearTimeout(app.stopTimer);
+    app.statusTimer = null;
+    app.stopTimer = null;
+    for (const w of app.waiters) {
+      clearTimeout(w.timer);
+      w.reject(new Error("연결 해제"));
+    }
+    app.waiters = [];
+    const t = app.t;
+    app.t = null;
+    if (app.session && app.session.end === "running") endSession("incomplete");
+    app.boardRun = null;
+    unconfirmIdle();
+    app.statusQ = [];
+    if (t) await t.close();
+    alert("dutwarn", "", "");
+    alert("boardrun", "", "");
+    alert("reconnect", "", "");
+    app.phase = "idle";
+    setLink("off");
+    setPhase("idle");
+  }
+
+  // ------------------------------------------------------------ board lines
+  function logLine(line) {
+    app.log.push(line);
+    if (app.log.length > 400) app.log.splice(0, app.log.length - 400);
+    scheduleLog();
+  }
+  let logPending = false;
+  function scheduleLog() {
+    if (logPending) return;
+    logPending = true;
+    requestAnimationFrame(() => {
+      logPending = false;
+      $("log").textContent = app.log.join("\n");
+    });
+  }
+
+  function onLine(t, line) {
+    if (t !== app.t) return; // a closed transport
+    logLine(line.trim());
+    const m = P.parseLine(line);
+    if (!m) return;
+    const w = app.waiters.find((x) => x.match(m, line));
+    if (w) {
+      clearTimeout(w.timer);
+      app.waiters = app.waiters.filter((x) => x !== w);
+      w.resolve(m);
+    }
+    // disconnecting: the line may answer the STOP above, but it never changes state or controls
+    if (app.link !== "connected" && app.link !== "connecting") return;
+    switch (m.type) {
+      case "state":
+        app.board.fw = m.fw;
+        app.board.tbHz = m.tbHz;
+        app.board.drops = m.drops;
+        app.board.guardLatched = m.guardLatched;
+        if (!app.board.fwCheck || app.board.fwCheck.fw?.raw !== m.fw) {
+          app.board.fwCheck = P.checkFirmware(m.fw);
+          alert("fw", app.board.fwCheck.ok ? "" : "error", app.board.fwCheck.ok ? "" : app.board.fwCheck.message);
+        }
+        Object.assign(app.dut, { state: m.dut, lost: m.dutLost, resync: m.dutResync });
+        if (m.dut === "configured") Object.assign(app.dut, { vid: m.dutVid, pid: m.dutPid, speed: m.dutSpeed, binterval: m.dutBinterval, periodUs: m.dutPeriodUs });
+        else app.dut.rate = null;
+        if (!m.guardLatched) alert("guard", "", "");
+        app.boardRun = m.run;
+        {
+          const tok = app.statusQ.shift(); // the STATUS this line answers; none = unsolicited
+          if (m.run) unconfirmIdle();
+          else if (tok && tok.epoch === app.idleEpoch) app.idleOk = true;
+        }
+        if (m.run && app.phase === "idle")
+          alert("boardrun", "error", "보드가 측정 중입니다 (이 페이지가 시작하지 않았거나 응답을 놓쳤습니다). 중지 (STOP)를 누르세요.");
+        else if (!m.run) alert("boardrun", "", "");
+        setPhase(app.phase);
+        break;
+      case "dut":
+        app.dut.state = m.state === "detached" ? "idle" : m.state === "attached" ? "enum" : m.state;
+        if (m.state === "configured") Object.assign(app.dut, { vid: m.vid, pid: m.pid, speed: m.speed, poll: m.poll || app.dut.poll });
+        if (m.state === "error") alert("dut", "error", `DUT 열거 실패: ${m.step} / ${m.reason}`);
+        else alert("dut", "", "");
+        if (m.state !== "configured") app.dut.rate = null;
+        renderBoard();
+        break;
+      case "dutif":
+        if (m.fields.polled === "1") Object.assign(app.dut, { binterval: Number(m.fields.binterval), periodUs: Number(m.fields.period_us) });
+        renderBoard();
+        break;
+      case "dutrate":
+        app.dut.rate = m;
+        renderBoard();
+        break;
+      case "dutpoll":
+        app.dut.poll = m.mode;
+        renderBoard();
+        break;
+      case "err":
+        if (m.cmd === "GUARD") {
+          app.board.guardLatched = 1;
+          app.guardTrips.push(`${m.reason}${m.trips ? ` #${m.trips}` : ""}`);
+          alert("guard", "error", `안전 가드 작동 (${m.reason}): 보드가 출력을 강제로 껐습니다. 측정을 멈추고 솔레노이드·배선을 확인하세요. 가드가 풀릴 때까지 측정을 막습니다.`);
+          renderBoard();
+          if (app.phase === "running" || app.phase === "configuring") stop();
+        } else if (m.cmd === "RX") {
+          alert("rx", "warn", `보드가 명령 줄을 버렸습니다 (dropped=${m.dropped}).`);
+        } else if (app.phase !== "configuring") {
+          alert("err", "warn", `보드 오류: ${line.trim()}`);
+        }
+        break;
+      case "res":
+        onResult(m.sample);
+        break;
+      case "run":
+        app.boardRun = true;
+        unconfirmIdle();
+        syncControls();
+        break;
+      case "done": {
+        // completions carry no run id; count= is the only thing that ties DONE to a run
+        unconfirmIdle();
+        const s = app.session;
+        const mine = s && s.end === "running" && m.count === s.settings.count && (app.phase === "running" || app.phase === "stopping" || app.phase === "unconfirmed");
+        if (mine) {
+          app.boardRun = false;
+          endSession("done");
+          setPhase("idle");
+        } else {
+          logLine(`(DONE;count=${m.count} does not match the current run: ignored)`);
+          syncControls();
+        }
+        queryStatus();
+        break;
+      }
+      case "stopped":
+        unconfirmIdle();
+        queryStatus();
+        app.boardRun = false;
+        clearTimeout(app.stopTimer);
+        app.stopTimer = null;
+        alert("stop", "", "");
+        alert("boardrun", "", "");
+        endSession("stopped");
+        setPhase("idle");
+        break;
+      default:
+        break;
+    }
+  }
+
+  function onResult(sample) {
+    const s = app.session;
+    if (!s || s.end !== "running" || sample.mode !== s.settings.mode) return;
+    sample.basis = P.basisOf(sample, s.settings.wiring);
+    s.samples.push(sample);
+    s.lastIndex = Math.max(s.lastIndex || 0, sample.index);
+    scheduleRender();
+  }
+
+  // ------------------------------------------------------------ run
+  function formSettings() {
+    const n = (id) => Number($(id).value);
+    if (app.mode === "sensor") return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value });
+    let target = $("clickTarget").value;
+    if (target === "k") target = `k${$("clickKey").value.trim()}`;
+    return P.planClick({ target, wiring: $("clickWiring").value, onset: $("clickOnset").value, intervalMs: n("clickInterval"), holdMs: n("clickHold"), count: n("clickCount"), dutPoll: $("clickPoll").value });
+  }
+
+  function startBlockedReason() {
+    if (app.link !== "connected") return app.link === "disconnecting" ? "연결 해제 중…" : app.link === "connecting" ? "연결 중…" : "보드를 연결하세요.";
+    if (!app.board.fwCheck || !app.board.fwCheck.ok) return app.board.fwCheck ? app.board.fwCheck.message : "펌웨어 확인 전입니다.";
+    if (app.board.guardLatched) return "안전 가드가 래치되어 있습니다. 보드가 해제할 때까지 기다리세요.";
+    if (!app.idleOk) return app.boardRun ? "보드가 측정 중입니다. 중지 (STOP)를 누르세요." : "보드가 멈춰 있는지 확인하는 중입니다 (STATUS).";
+    return "";
+  }
+
+  function canStart() {
+    return app.link === "connected" && app.phase === "idle" && !startBlockedReason();
+  }
+
+  async function start() {
+    if (!canStart()) return;
+    const blocked = startBlockedReason();
+    if (blocked) return alert("run", "error", blocked);
+    const name = $("deviceName").value.trim();
+    if (!name) {
+      $("deviceName").focus();
+      return alert("run", "error", "측정 기기 이름을 입력하세요 (결과 파일에 기록됩니다).");
+    }
+    const plan = formSettings();
+    if (plan.error) return alert("run", "error", plan.error);
+    alert("run", "", "");
+    alert("err", "", "");
+    alert("dutwarn", app.dut.state === "configured" ? "" : "warn", app.dut.state === "configured" ? "" : app.mode === "sensor" ? "DUT가 열거되지 않았습니다. MOTION 시각(구동 → MOTION)만 기록되고 지연은 플래그 3이 됩니다." : "DUT가 열거되지 않았습니다. 결과는 모두 플래그 3(DUT 없음)이 됩니다.");
+    const op = ++app.op;
+    unconfirmIdle();
+    // still this start, not stopped / disconnected meanwhile: checked after every await and right before
+    // each line is queued, so nothing of the sequence is sent after a STOP
+    const alive = () => app.op === op && app.link === "connected" && app.phase === "configuring" && !!app.t;
+    setPhase("configuring");
+    try {
+      const lines = plan.lines;
+      for (const line of lines.slice(0, -1)) {
+        const cmd = line.split(" ")[0];
+        if (!alive()) return;
+        const reply = await request(line, (m, raw) => (cmd === "DUTPOLL" ? m.type === "dutpoll" : m.type === "clickch") || raw.startsWith(`ERR;cmd=${cmd}`), cmd, op);
+        if (!alive()) return;
+        if (reply.type === "err") throw new Error(`${line} → ERR ${reply.reason}`);
+        if (cmd === "CLICKCH" && !P.clickchMatches(reply, plan.settings)) throw new Error(`${line} → 보드 설정이 다릅니다`);
+      }
+      const runLine = lines[lines.length - 1];
+      const runCmd = runLine.split(" ")[0];
+      if (!alive()) return;
+      app.session = {
+        page: PAGE,
+        deviceName: name,
+        mock: app.t.kind === "mock",
+        startedAt: new Date().toISOString(),
+        finishedAt: "",
+        end: "running",
+        board: { fw: app.board.fwCheck.fw.version, tbHz: app.board.tbHz },
+        dut: { ...app.dut, rate: undefined },
+        settings: plan.settings,
+        samples: [],
+        lastIndex: 0,
+      };
+      app.series = null;
+      render();
+      if (!alive()) return;
+      const reply = await request(runLine, (m, raw) => m.type === "run" || raw.startsWith(`ERR;cmd=${runCmd}`), runCmd, op);
+      if (!alive()) return;
+      if (reply.type === "err") throw new Error(`${runLine} → ERR ${reply.reason}`);
+      setPhase("running");
+    } catch (e) {
+      if (!alive()) return; // stopped or disconnected meanwhile: that path owns the state
+      if (app.session && app.session.end === "running") endSession("incomplete");
+      // a reply went missing or the board refused: it may still have started (the firmware activates a run
+      // before it writes RUN), so always STOP and wait for STOPPED before another start
+      alert("run", "error", `측정을 시작하지 못했습니다: ${e.message} · 안전을 위해 STOP을 보냈습니다.`);
+      stop();
+    }
+  }
+
+  async function stop() {
+    if (!app.t || (app.link !== "connected" && app.link !== "connecting")) return;
+    invalidate(); // a pending start sends nothing more
+    unconfirmIdle();
+    if (app.link === "connecting") {
+      // connect() is still checking the board: just send STOP; STOPPED and the next STATUS settle the state
+      send("STOP").catch((e) => alert("stop", "error", `STOP 전송 실패: ${e.message}`));
+      return syncControls();
+    }
+    setPhase("stopping");
+    clearTimeout(app.stopTimer);
+    app.stopTimer = setTimeout(() => {
+      app.stopTimer = null;
+      if (app.phase !== "stopping") return;
+      alert("stop", "error", "보드가 2초 안에 STOPPED로 답하지 않았습니다. 측정이 계속되고 있을 수 있습니다. 다시 중지하거나 연결을 확인하세요.");
+      setPhase("unconfirmed");
+    }, STOP_MS);
+    try {
+      await send("STOP");
+    } catch (e) {
+      clearTimeout(app.stopTimer);
+      alert("stop", "error", `STOP 전송 실패: ${e.message}`);
+      setPhase("unconfirmed");
+    }
+  }
+
+  function endSession(end) {
+    const s = app.session;
+    if (!s || s.end !== "running") return;
+    s.end = end;
+    s.finishedAt = new Date().toISOString();
+    render();
+  }
+
+  // ------------------------------------------------------------ export
+  function download(name, type, body) {
+    const blob = new Blob([body], { type });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+  function exportSession(kind) {
+    const s = app.session;
+    if (!s || !s.samples.length) return;
+    if (kind === "csv") download(X.filename(s, "csv"), "text/csv;charset=utf-8", "﻿" + X.toCsv(s));
+    else download(X.filename(s, "json"), "application/json", X.toJson(s));
+  }
+
+  // ------------------------------------------------------------ render
+  const fmt = (v, d = 1) => (v === null || v === undefined || !Number.isFinite(v) ? "—" : v.toLocaleString("ko-KR", { minimumFractionDigits: d, maximumFractionDigits: d }));
+
+  function setPhase(p) {
+    app.phase = p;
+    syncControls();
+    renderBoard();
+    render();
+  }
+
+  // The only place that enables or disables controls: a pure function of link, phase and board state.
+  function syncControls() {
+    const L = app.link;
+    const p = app.phase;
+    const connected = L === "connected";
+    const busy = connected && (p === "configuring" || p === "running" || p === "stopping" || p === "unconfirmed");
+    $("connectBtn").disabled = L !== "off";
+    $("useMock").disabled = L !== "off";
+    $("disconnectBtn").disabled = !connected;
+    $("startBtn").disabled = !canStart();
+    // Stop: always while connecting or connected (STOP on an idle board is harmless); while disconnecting the
+    // disconnect itself sends STOP and nothing is enabled
+    $("stopBtn").disabled = !(L === "connected" || L === "connecting");
+    const lock = busy || L === "disconnecting";
+    $("tabClick").disabled = lock;
+    $("tabSensor").disabled = lock;
+    for (const el of document.querySelectorAll("#setupCard input, #setupCard select")) el.disabled = lock || (el.id === "clickKey" && $("clickTarget").value !== "k");
+    const pill = $("connPill");
+    const kind = app.t ? (app.t.kind === "mock" ? "mock" : "on") : "off";
+    pill.dataset.kind = L === "off" ? "off" : kind;
+    pill.textContent = { off: "연결 안 됨", connecting: "연결 중…", disconnecting: "연결 해제 중…", connected: kind === "mock" ? "가상 보드 연결됨" : "보드 연결됨" }[L];
+    $("runState").textContent = !connected
+      ? { off: "보드를 연결하세요.", connecting: "연결 중…", disconnecting: "연결 해제 중 (STOP 확인 대기)…" }[L]
+      : {
+          idle: startBlockedReason() || "준비됨. 설정을 확인하고 측정을 시작하세요.",
+          configuring: "보드 설정 중…",
+          running: "측정 중…",
+          stopping: "STOP 보냄, STOPPED 기다리는 중…",
+          unconfirmed: "STOP 확인 없음: 보드가 아직 움직일 수 있습니다. 다시 중지하세요.",
+        }[p];
+  }
+
+  function renderBoard() {
+    const b = app.board;
+    const d = app.dut;
+    const on = !!app.t;
+    $("infoLink").textContent = on ? (app.t.kind === "mock" ? "가상 보드 (시험용, 실측 아님)" : "Web Serial · CONTROL CDC") : "—";
+    $("infoFw").textContent = b.fwCheck ? `${b.fw || "없음"} · ${b.fwCheck.ok ? "지원" : "지원 안 함"}` : "—";
+    $("infoTb").textContent = b.tbHz ? `${(b.tbHz / 1e6).toFixed(0)} MHz (TIM2, 64비트)` : "—";
+    $("infoGuard").textContent = !on ? "—" : b.guardLatched ? `래치됨 · 측정 막음${app.guardTrips.length ? ` (${app.guardTrips.join(", ")})` : ""}` : `정상 · 최대 ${P.LIMITS.maxOnMs} ms${app.guardTrips.length ? ` · 작동 이력 ${app.guardTrips.join(", ")}` : ""}`;
+    const dutName = { off: "호스트 꺼짐", idle: "연결 없음", enum: "열거 중", configured: "준비됨", error: "열거 실패" };
+    $("infoDut").textContent = !on ? "—" : d.state === "configured" ? `준비됨 · ${d.vid}:${d.pid} · ${d.speed}-speed · bInterval ${d.binterval ?? "?"} (${d.periodUs ?? "?"} µs)` : dutName[d.state] || d.state || "?";
+    $("infoPoll").textContent = !on ? "—" : d.poll === "frame" ? "매 (마이크로)프레임" : d.poll === "binterval" ? "bInterval (PC와 같음)" : "bInterval (기본)";
+    $("infoRate").textContent = d.rate && d.rate.meanUs ? `평균 ${fmt(d.rate.meanUs, 1)} µs (${fmt(d.rate.minUs, 0)}–${fmt(d.rate.maxUs, 0)})` : "—";
+    $("infoLost").textContent = on ? `${d.lost} · ${d.resync}` : "—";
+    syncControls();
+  }
+
+  let renderPending = false;
+  function scheduleRender() {
+    if (renderPending) return;
+    renderPending = true;
+    requestAnimationFrame(() => {
+      renderPending = false;
+      render();
+    });
+  }
+
+  // series of the session: { key, label, color, basis, values }
+  function seriesList(s) {
+    if (!s) return [];
+    const css = getComputedStyle(document.documentElement);
+    const v = X.seriesOf(s);
+    const set = s.settings;
+    if (set.mode === "sensor")
+      return [
+        { key: "latency", label: "MOTION → HID 리포트 (지연)", color: css.getPropertyValue("--press").trim(), basis: P.BASIS_LABEL.motion, values: v.latency, total: s.samples.length },
+        { key: "motion", label: "솔레노이드 구동 → MOTION", color: css.getPropertyValue("--release").trim(), basis: "구동 시작(SW 엣지 또는 명령) 기준, 참고값", values: v.motion, total: s.samples.length },
+      ];
+    const basisFor = (edge) => {
+      const one = s.samples.find((x) => x.edge === edge);
+      if (one) return P.BASIS_LABEL[one.basis];
+      return P.BASIS_LABEL[set.onset === "act" || (set.wiring === "matrix" && edge === "release") ? "cmd" : set.wiring === "matrix" ? "scan" : "node"];
+    };
+    const n = (edge) => s.samples.filter((x) => x.edge === edge).length;
+    return [
+      { key: "press", label: "누름 (press)", color: css.getPropertyValue("--press").trim(), basis: basisFor("press"), values: v.press, total: n("press") },
+      { key: "release", label: "뗌 (release)", color: css.getPropertyValue("--release").trim(), basis: basisFor("release"), values: v.release, total: n("release") },
+    ];
+  }
+
+  function render() {
+    const s = app.session;
+    // progress
+    const count = s ? s.settings.count : 0;
+    const shown = s ? Math.min(count, s.end === "done" ? count : s.lastIndex || 0) : 0;
+    $("progressBar").style.width = count ? `${(100 * shown) / count}%` : "0";
+    const endText = { done: "완료 (DONE)", stopped: "중지됨 (STOPPED)", incomplete: "중단됨", running: "" };
+    $("progressText").textContent = s ? `${shown} / ${count} 회 · 결과 ${s.samples.length}줄${endText[s.end] ? ` · ${endText[s.end]}` : ""}` : "0 / 0";
+    // meta
+    if (s) {
+      const set = s.settings;
+      const what = set.mode === "sensor" ? `센서 · 간격 ${set.intervalMs} ms · 구동 ${set.durationMs} ms · ${set.count}회` : `${set.target.startsWith("k") ? `키 usage ${set.target.slice(1)}` : `버튼 ${set.target.slice(1)}`} · ${set.wiring} · 온셋 ${set.onset} · 간격 ${set.intervalMs} ms · 유지 ${set.holdMs} ms · ${set.count}회`;
+      $("resultMeta").textContent = `${s.deviceName} · ${what} · FW ${s.board.fw}${s.mock ? " · 가상 보드 (실측 아님)" : ""}`;
+    } else $("resultMeta").textContent = "아직 측정 결과가 없습니다.";
+    const has = !!(s && s.samples.length);
+    const busy = app.phase === "running" || app.phase === "configuring" || app.phase === "stopping" || app.phase === "unconfirmed";
+    $("exportCsv").disabled = !has || busy;
+    $("exportJson").disabled = !has || busy;
+    $("dbSave").disabled = !U.enabled;
+    $("dbSave").title = U.enabled ? "" : U.reason;
+    $("dbNote").textContent = U.enabled ? "" : U.reason;
+    renderStats(s);
+    renderTable(s);
+  }
+
+  function renderStats(s) {
+    const list = seriesList(s);
+    const box = $("stats");
+    box.textContent = "";
+    for (const sr of list) {
+      const st = S.summarize(sr.values);
+      const card = document.createElement("div");
+      card.className = "stat-card";
+      card.dataset.series = sr.key;
+      const excluded = sr.total - st.count;
+      card.innerHTML = `<h3><i></i><span class="t"></span></h3><div class="basis"></div><div class="big"></div><table><tbody></tbody></table>`;
+      card.querySelector("i").style.background = sr.color;
+      card.querySelector(".t").textContent = sr.label;
+      card.querySelector(".basis").textContent = `기준: ${sr.basis}`;
+      card.querySelector(".big").textContent = st.count ? `${fmt(st.median, 1)} µs` : "—";
+      const rows = [
+        ["개수", st.count ? `${st.count}${excluded ? ` (제외 ${excluded})` : ""}` : `0${excluded ? ` (제외 ${excluded})` : ""}`],
+        ["최소", `${fmt(st.min, 1)} µs`],
+        ["평균", `${fmt(st.mean, 1)} µs`],
+        ["중앙값", `${fmt(st.median, 1)} µs`],
+        ["p95", `${fmt(st.p95, 1)} µs`],
+        ["p99", `${fmt(st.p99, 1)} µs`],
+        ["최대", `${fmt(st.max, 1)} µs`],
+        ["표준편차", `${fmt(st.std, 1)} µs`],
+      ];
+      const tb = card.querySelector("tbody");
+      for (const [k, v] of rows) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = "<td></td><td></td>";
+        tr.children[0].textContent = k;
+        tr.children[1].textContent = v;
+        tr.dataset.stat = k;
+        tb.appendChild(tr);
+      }
+      box.appendChild(card);
+    }
+    // histogram series buttons
+    const seg = $("histSeries");
+    if (!list.find((x) => x.key === app.series)) app.series = list.length ? list[0].key : null;
+    seg.textContent = "";
+    for (const sr of list) {
+      const b = document.createElement("button");
+      b.textContent = sr.label;
+      b.dataset.series = sr.key;
+      b.setAttribute("aria-pressed", String(sr.key === app.series));
+      b.addEventListener("click", () => {
+        app.series = sr.key;
+        renderStats(app.session);
+      });
+      seg.appendChild(b);
+    }
+    drawHistogram(list.find((x) => x.key === app.series));
+  }
+
+  function drawHistogram(sr) {
+    const cv = $("hist");
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.clientWidth || 600;
+    const h = cv.clientHeight || 220;
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+    const g = cv.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    const css = getComputedStyle(document.documentElement);
+    const muted = css.getPropertyValue("--muted").trim();
+    const line = css.getPropertyValue("--line").trim();
+    g.font = "12px system-ui, sans-serif";
+    if (!sr || !sr.values.length) {
+      g.fillStyle = muted;
+      g.fillText("표시할 값이 없습니다.", 12, h / 2);
+      return;
+    }
+    const hist = S.histogram(sr.values);
+    const pad = { l: 40, r: 18, t: 10, b: 40 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+    const maxC = Math.max(...hist.counts);
+    const bw = pw / hist.counts.length;
+    g.strokeStyle = line;
+    g.fillStyle = muted;
+    g.beginPath();
+    g.moveTo(pad.l, pad.t);
+    g.lineTo(pad.l, pad.t + ph);
+    g.lineTo(pad.l + pw, pad.t + ph);
+    g.stroke();
+    g.textAlign = "right";
+    g.fillText(String(maxC), pad.l - 6, pad.t + 10);
+    g.fillText("0", pad.l - 6, pad.t + ph);
+    g.fillStyle = sr.color;
+    hist.counts.forEach((c, i) => {
+      const bh = maxC ? (c / maxC) * ph : 0;
+      g.fillRect(pad.l + i * bw + 1, pad.t + ph - bh, Math.max(1, bw - 2), bh);
+    });
+    g.fillStyle = muted;
+    g.textAlign = "center";
+    const ticks = Math.min(hist.counts.length, Math.max(2, Math.floor(pw / 80)));
+    const step = Math.ceil(hist.counts.length / ticks);
+    for (let i = 0; i <= hist.counts.length; i += step) g.fillText(fmt(hist.start + i * hist.width, hist.width < 1 ? 2 : 0), pad.l + i * bw, pad.t + ph + 16);
+    g.fillText(`${sr.label} (µs) · 개수 ${sr.values.length}`, pad.l + pw / 2, pad.t + ph + 34);
+  }
+
+  const ROW_CAP = 1000;
+  function renderTable(s) {
+    const head = $("sampleHead");
+    const body = $("sampleRows");
+    const sensor = s ? s.settings.mode === "sensor" : app.mode === "sensor";
+    const cols = sensor ? ["#", "지연 (µs)", "플래그", "구동 → MOTION (µs)", "전체 (µs)", "구동 기준"] : ["#", "구분", "지연 (µs)", "플래그", "온셋", "명령 → 온셋 (µs)", "전체 (µs)"];
+    head.innerHTML = `<tr>${cols.map(() => "<th></th>").join("")}</tr>`;
+    [...head.querySelectorAll("th")].forEach((th, i) => (th.textContent = cols[i]));
+    body.textContent = "";
+    if (!s || !s.samples.length) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td colspan="${cols.length}"></td>`;
+      tr.firstChild.textContent = "아직 샘플이 없습니다.";
+      body.appendChild(tr);
+      return;
+    }
+    const rows = s.samples.slice(-ROW_CAP).reverse();
+    const frag = document.createDocumentFragment();
+    for (const x of rows) {
+      const tr = document.createElement("tr");
+      if (x.flag) tr.className = "flagged";
+      const flag = x.flag ? `${x.flag} ${P.FLAGS[x.flag] || "?"}` : "0";
+      const cells = sensor
+        ? [x.index, x.flag ? "—" : fmt(x.latencyUs, 0), flag, fmt(x.motionUs, 3), fmt(x.totalUs, 3), x.drive === "sense" ? "SW 엣지" : x.drive === "cmd" ? "명령" : x.drive]
+        : [x.index, x.edge === "press" ? "누름" : "뗌", x.flag ? "—" : fmt(x.latencyUs, 0), flag, x.onset, fmt(x.onsetUs, 3), fmt(x.totalUs, 3)];
+      for (const [i, c] of cells.entries()) {
+        const td = document.createElement("td");
+        td.textContent = String(c);
+        if (!sensor && i === 1) td.className = x.edge === "press" ? "edge-press" : "edge-release";
+        if (c === flag && x.flag) td.classList.add("flag-bad");
+        tr.appendChild(td);
+      }
+      frag.appendChild(tr);
+    }
+    body.appendChild(frag);
+    if (s.samples.length > ROW_CAP) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td colspan="${cols.length}"></td>`;
+      tr.firstChild.textContent = `최근 ${ROW_CAP}줄만 표시합니다. 전체는 CSV/JSON에 있습니다.`;
+      body.appendChild(tr);
+    }
+  }
+
+  // ------------------------------------------------------------ form
+  function setMode(mode) {
+    app.mode = mode;
+    $("tabClick").setAttribute("aria-selected", String(mode === "click"));
+    $("tabSensor").setAttribute("aria-selected", String(mode === "sensor"));
+    $("clickForm").hidden = mode !== "click";
+    $("sensorForm").hidden = mode !== "sensor";
+    if (!app.session) renderTable(null);
+  }
+
+  function init() {
+    const sel = $("clickTarget");
+    for (const [v, label] of [...P.BUTTONS, ["k", "키보드 키 (usage)"]]) {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = label;
+      sel.appendChild(o);
+    }
+    sel.addEventListener("change", syncControls);
+    $("clickWiring").addEventListener("change", () => $("jp6Note").classList.toggle("warn", true));
+    $("tabClick").addEventListener("click", () => setMode("click"));
+    $("tabSensor").addEventListener("click", () => setMode("sensor"));
+    $("connectBtn").addEventListener("click", connect);
+    $("disconnectBtn").addEventListener("click", disconnect);
+    $("startBtn").addEventListener("click", start);
+    $("stopBtn").addEventListener("click", stop);
+    $("exportCsv").addEventListener("click", () => exportSession("csv"));
+    $("exportJson").addEventListener("click", () => exportSession("json"));
+    $("dbSave").addEventListener("click", () => {
+      U.upload(app.session).catch((e) => alert("db", "info", e.message));
+    });
+    try {
+      const name = localStorage.getItem("itlubs-bench.deviceName");
+      if (name) $("deviceName").value = name;
+    } catch (_) { /* storage blocked */ }
+    $("deviceName").addEventListener("change", () => {
+      try { localStorage.setItem("itlubs-bench.deviceName", $("deviceName").value.trim()); } catch (_) { /* storage blocked */ }
+    });
+    if (!("serial" in navigator)) {
+      $("useMock").checked = true;
+      $("connHint").textContent = "이 브라우저는 Web Serial을 지원하지 않습니다 (Chrome·Edge 데스크톱 필요). 가상 보드로만 시험할 수 있습니다.";
+    }
+    window.addEventListener("resize", () => scheduleRender());
+    setMode("click");
+    setPhase("idle");
+  }
+
+  window.benchApp = app; // for the e2e test and the console
+  init();
+})();

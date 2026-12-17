@@ -32,7 +32,8 @@ hardware/
     fab/                     JLCPCB 제조 파일 (6.6)
   sim/                       ngspice 회로 시뮬레이션 (클로저, MOTION, 솔레노이드, 12 V, 스코프 버퍼, 5.1절, sim/README.md)
 firmware/h743/               STM32CubeH7 HAL + ST USB 디바이스 라이브러리, PlatformIO (pio run)
-web/benchmark/index.html     기존 측정 페이지 + H743 프로토콜 어댑터
+web/benchmark/               v0.9 보드 전용 측정 페이지 (4.2)
+web/benchmark-legacy/        기존 측정 페이지 + H743 프로토콜 어댑터 (레거시, 동작 그대로 옮김)
 ```
 
 **오너 결정 사항** (이 문서의 전제)
@@ -42,7 +43,7 @@ web/benchmark/index.html     기존 측정 페이지 + H743 프로토콜 어댑�
 - 클릭과 키는 **직결**(스위치 접점 양단에 선을 연결하고 보드가 전기적으로 닫음)로 측정합니다. 솔레노이드로 버튼을 누르지 않습니다.
 - 센서 지그는 **솔레노이드가 판을 움직입니다**(오너 정정: 지그의 `TSN0101B 12VDC 1.2A`는 전자석이 아니라 12 V 푸시풀 솔레노이드). 그래서 원래 보드처럼 솔레노이드 구동 채널(`SOL GATE`)을 둡니다. v0.9부터 솔레노이드는 12 V 잭(J1)에서 바로 공급합니다.
 - `EM OUT` H-브리지는 원래 보드와 같이 두지만, 지그에서 무엇을 구동했는지는 **불명**이라 선택 사항입니다.
-- `web/benchmark`는 다시 만들지 않고, 보드 프로토콜만 추가해 같은 통계, 차트, 표, CSV가 나오게 합니다.
+- (처음 방침) `web/benchmark`는 다시 만들지 않고, 보드 프로토콜만 추가해 같은 통계, 차트, 표, CSV가 나오게 합니다. → 이후 v0.9 전용 페이지를 새로 만들었고, 이 방침으로 만든 페이지는 `web/benchmark-legacy`로 옮겼습니다(4.2).
 - **v0.9 (2026-12)**: 보드는 DUT만 잽니다.
   1. HS HID 포트(J5)와 FSUSB42(U7)를 뺐습니다. USB3300 → ESD(U5) → DUT USB-A(J6) 직결, 90 Ω 쌍은 GND 기준 그대로. 펌웨어의 `HSMODE`와 HS HID 장치 스택도 뺐고, HS 코어는 부팅 때부터 호스트입니다.
   2. `CONTACT`(J11), `PC IN`(J12) 입력과 그 앞단, JP2/JP3를 뺐습니다. MOTION(J13)과 MARKER(J3)는 그대로입니다.
@@ -279,7 +280,7 @@ HS 배선(ULPI 12가닥 60 MHz, D+/D− 90 Ω)과 연속된 GND면 때문에 PCB
 - **유효 폴링레이트** = 1 / (표본 표준편차 × √12) → 894 Hz. 균일 분포 폭 W의 표준편차가 W/√12인 것을 이용해 폴링 간격 W를 거꾸로 구한 값입니다.
 - **MAD 유효 폴링레이트** = 1 / (4 × MAD) → 1188 Hz. 균일 분포의 MAD가 W/4인 것을 이용합니다(이상치에 강함).
 
-**주의**: 저장소의 `web/benchmark/index.html`은 현재 `1,000,000 ÷ (중앙값 + MAD)`처럼 다른 식을 씁니다. 지시에 따라 페이지는 고치지 않고 H743 프로토콜만 추가했으므로, 오너 페이지와 같은 숫자를 내려면 이 두 식으로 맞추는 작업이 따로 필요합니다.
+**주의**: 레거시 페이지 `web/benchmark-legacy/index.html`은 `1,000,000 ÷ (중앙값 + MAD)`처럼 다른 식을 씁니다. 지시에 따라 페이지는 고치지 않고 H743 프로토콜만 추가했으므로, 오너 페이지와 같은 숫자를 내려면 이 두 식으로 맞추는 작업이 따로 필요합니다.
 
 ---
 
@@ -363,7 +364,9 @@ USB VID/PID는 pid.codes VID(0x1209)에 임시 PID 0x0001/0x0002를 썼습니다
 
 ### 4.2 웹 (`web/benchmark`)
 
-기존 페이지에 H743 어댑터만 추가했습니다.
+**지금은 v0.9 보드 전용 페이지 `web/benchmark`를 씁니다.** 사용법, 안전 제한(솔레노이드 구동·누름 유지 498 ms), 가상 보드, 테스트는 [루트 README의 웹 페이지 사용법](../README.md#웹-페이지-사용법-webbenchmark)을 보세요. 아래는 그 전에 기존 페이지에 붙였던 H743 어댑터 설명이며, 그 페이지는 동작을 바꾸지 않고 `web/benchmark-legacy`로 옮겼습니다.
+
+(레거시) 기존 페이지에 H743 어댑터만 추가했습니다.
 - VID 0x1209 / PID 0x0001 포트를 고르면 `h743` 프로토콜로 연결합니다. HS 포트는 부팅 때부터 DUT 호스트라 따로 보낼 모드 명령이 없습니다(`STATE`의 `dut=off`면 "DUT 호스트가 꺼져 있습니다 (보드를 다시 시작하세요).").
 - 'BOARD-HOST CAPTURE · DUT' 패널이 DUT의 VID/PID, 속도(High/Full/Low), bInterval과 그에 따른 폴링 주기, 보드가 잰 리포트 간격(`DUTRATE`의 평균, 최소–최대), 인터페이스 목록, 리포트 손실 수를 보여 줍니다. 결과 제목 아래 연결 기기 줄에도 `DUT VID:PID · 속도 · bInterval`이 나옵니다. 기존 'USB POLLING' 패널은 bInterval로 정한 값과 `DUTRATE`로 잰 값을 씁니다.
 - 측정 종류: 센서(`SOLRUN`), 클릭/키(`CLICKCH` + `CLICKRUN`). 클릭/키는 설정 한 줄에서 타깃(L/R/M/BACK/FWD = 버튼 1–5, 또는 키 usage, `0x2C`처럼 16진도 가능), 배선(GND 공통 / VCC 공통 / 매트릭스), 온셋(SENSE 노드 / 명령 시각)을 고르고, interval, duration(hold), count, DUT 폴링 방식(`DUTPOLL`)을 정합니다. 페이지는 `CLICKCH`를 보내고 보드의 `CLICKCH;` 응답을 기다린 뒤 `CLICKRUN`을 보냅니다. `ERR;cmd=CLICKCH`가 오면 실행하지 않습니다.
