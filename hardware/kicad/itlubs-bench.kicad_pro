@@ -4,6 +4,10 @@
       [
         "pin_to_pin|3505200|2095500|bac15f1c-33d4-5aaf-be99-32b099afa46e|e40b44e7-8fa2-5bff-936c-6ffc9734d86f|/70276c73-8dbd-5eea-a4e1-3fe448748707/d5a59830-b166-5cd1-bff2-6c804f276d2f|/70276c73-8dbd-5eea-a4e1-3fe448748707/d5a59830-b166-5cd1-bff2-6c804f276d2f|/70276c73-8dbd-5eea-a4e1-3fe448748707/d5a59830-b166-5cd1-bff2-6c804f276d2f",
         "USB3300 pins 15+26 (VDD1.8) joined on one digital 1.8 V rail per DS00001783C; the KiCad symbol types both as power output."
+      ],
+      [
+        "pin_to_pin|3098800|2425700|3f3cdb17-e036-57e7-8f13-3ce5620f1769|cd29124e-db00-58ee-8f1a-d87f0debc389|/70276c73-8dbd-5eea-a4e1-3fe448748707/d5a59830-b166-5cd1-bff2-6c804f276d2f|/70276c73-8dbd-5eea-a4e1-3fe448748707/d5a59830-b166-5cd1-bff2-6c804f276d2f|/70276c73-8dbd-5eea-a4e1-3fe448748707/16e9da2a-84a9-5bbc-85ac-43033676c80d",
+        "USB3300 REG_EN (pin 31) is an input tied high to the 3.3 V LDO output to enable its internal 1.8 V regulator (DS00001783C); the KiCad symbol types it as bidirectional."
       ]
     ],
     "meta": {
@@ -462,14 +466,6 @@
       {
         "netclass": "Power",
         "pattern": "/MCU/VCAP*"
-      },
-      {
-        "netclass": "USB_HS",
-        "pattern": "/USB/PHY_D*"
-      },
-      {
-        "netclass": "USB_HS",
-        "pattern": "/USB/HID_D*"
       },
       {
         "netclass": "USB_HS",

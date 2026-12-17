@@ -18,8 +18,8 @@ web/database/index.html     results database page (admin edit + public list)
 bridge/                     RabbitBridge: .NET 9 WinForms tray app, local HTTP on 127.0.0.1:53941
 firmware/patches/           patches against teamfinalmouse/xlat v1.4.0 (GPL-3.0)
 firmware/jlink/             J-Link Commander scripts (backup / flash / verify)
-firmware/h743/              itlubs-bench v0.8 board firmware skeleton (STM32H743, PlatformIO)
-hardware/                   itlubs-bench v0.8 board: design notes (Korean) and KiCad 9 schematic
+firmware/h743/              itlubs-bench v0.9 board firmware skeleton (STM32H743, PlatformIO)
+hardware/                   itlubs-bench v0.9 board: design notes (Korean) and KiCad 9 schematic
 ```
 
 ```mermaid
@@ -72,7 +72,7 @@ The pages are copies of what runs on itlubs.com. They call the site's own APIs (
 
 ### H743 results and the site DB
 
-**DB 저장** is disabled for results from the itlubs-bench H743 board (H743 결과는 아직 사이트 DB 저장을 지원하지 않음, CSV로 저장). The site API (`POST /api/admin/benchmarks`, owned by the itlubs-web repository) has fields for XLAT / TAB Rabbit results only; posted as-is, H743 rows would lose their channel and target (duplicate indices become indistinguishable) and a timeout (flag) would land as an unmarked zero. The page disables the button and `saveBenchmark` refuses H743 samples as well. Use **CSV 저장** for H743 runs until the API supports them.
+**DB 저장** is disabled for results from the itlubs-bench H743 board (H743 결과는 아직 사이트 DB 저장을 지원하지 않음, CSV로 저장). The site API (`POST /api/admin/benchmarks`, owned by the itlubs-web repository) has fields for XLAT / TAB Rabbit results only; posted as-is, H743 rows would lose their target, edge and onset basis and a timeout (flag) would land as an unmarked zero. The page disables the button and `saveBenchmark` refuses H743 samples as well. Use **CSV 저장** for H743 runs until the API supports them.
 
 Proposal for the site team — fields an H743 result would need (nothing here is implemented on the site side):
 
@@ -85,10 +85,10 @@ Proposal for the site team — fields an H743 result would need (nothing here is
 | run | `dut.speed` | `"low"` / `"full"` / `"high"` (as in `DUT;speed=`) |
 | run | `dut.bInterval`, `dut.periodUs` | endpoint bInterval and the resulting poll period |
 | run | `mode`, `intervalMs`, `durationMs`, `count` | run plan (click / key / sensor) |
-| run | `channels[]` | per channel: `ch`, `target` (`b<n>` / `k<usage>`), `wiring`, `onset` |
-| sample | `ch`, `target` | closer channel and button/key; `(ch, index, edge)` is the sample key |
+| run | `click` | closer config (one closer since board v0.9): `target` (`b<n>` / `k<usage>`), `wiring`, `onset` |
+| sample | `target` | button/key; `(index, edge)` is the sample key |
 | sample | `edge` | `press` / `release` |
-| sample | `index` | per-channel cycle index |
+| sample | `index` | cycle index |
 | sample | `latencyUs`, `onsetUs`, `totalUs` | as in the CSV |
 | sample | `onset`, `basis` | onset source and onset basis; stats must not mix bases |
 | sample | `flag` | non-zero = timeout / lost report etc.; flagged samples must be stored as such, never as 0 µs |

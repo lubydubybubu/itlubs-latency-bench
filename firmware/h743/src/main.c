@@ -1,55 +1,46 @@
-/* itlubs-bench v0.8 firmware skeleton (STM32H743VIT6).
+/* itlubs-bench v0.9 firmware skeleton (STM32H743VIT6).
  *
  * Every timestamp comes from one clock (TIM2, 200 MHz, 64-bit extended);
  * no PC clock is involved. The web page (web/benchmark, Web Serial on the
- * CONTROL port) sends commands and receives text lines.
+ * CONTROL port) sends commands and receives text lines. The OTG_HS core is
+ * the DUT host from boot (USB3300 wired straight to the USB-A DUT port).
  *
  * Commands (one per line):
  *   STATUS
- *   CLOSE <ch> | OPEN <ch> | PULSE <ch> <ms>      direct-wiring closers, ch = 1..4
+ *   CLOSE | OPEN | PULSE <ms>                      the closer (J7 "클릭·키 직결") by hand
  *   SOLRUN <interval_ms> <duration_ms> <count>     sensor jig run (mouse-move-latch): the
  *                                                  solenoid pushes the plate; EMRUN = alias;
  *                                                  duration <= 498 ms (hardware guard, guard.c)
  *   EMOUT FWD | REV | OFF                          EM OUT H-bridge by hand (use unknown)
- *   HIDMOVE <dx> <dy> | HIDCLICK <ms>              board-generated input on the HS HID port
- *   HSMODE HID | HSMODE HOST                       route the HS PHY: HS HID device, or DUT host
- *                                                  (the mouse/keyboard under test on the USB-A port)
- *   CLICKCH <ch> <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]
- *                                                  set up closer ch for click/key runs: target
+ *   CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]
+ *                                                  set up the closer for click/key runs: target
  *                                                  button n / key usage, how the leads sit on the
  *                                                  switch (ctl.h), onset (default sense; matrix
  *                                                  release is always act). Refused during a run.
- *   CLICKRUN <ch[,ch..]> <interval_ms> <hold_ms> <count> [alt|seq]
- *                                                  click/key run on the listed channels (CLICKCH),
- *                                                  one at a time: alt = 1,2,1,2.., seq = all cycles
- *                                                  of each channel in list order; count per channel.
- *                                                  Each cycle: closer on -> SENSE edge to the closed
- *                                                  level -> first report with the target down;
- *                                                  closer off -> edge to the open level -> ... up
- *   CLICKRUN <ch> <interval_ms> <hold_ms> <count> <b<n>|k<usage>> [act]
- *                                                  one channel, gnd wiring (sets CLICKCH ch)
+ *   CLICKRUN <interval_ms> <hold_ms> <count>       click/key run (CLICKCH first). Each cycle:
+ *                                                  closer on -> SENSE edge to the closed level ->
+ *                                                  first report with the target down; closer off
+ *                                                  -> edge to the open level -> ... up
  *   DUTPOLL BINTERVAL | FRAME                      poll like a PC (default) or every (micro)frame
  *   RPTLOG ON | OFF                                print every DUT report (debug; CDC may drop lines)
  *   STOP                                           always handled, even if other lines are
  *                                                  queued or dropped; discards every line sent
  *                                                  before it, drives the solenoid, EM OUT and
- *                                                  closers off, then acknowledged with STOPPED
+ *                                                  the closer off, then acknowledged with STOPPED
  * Output lines:
- *   EV;src=<sense1..4|motion|contact|pcin|sol>;node=<low|high>;t_us=<float>
+ *   EV;src=<sense|motion|sol>;node=<low|high>;t_us=<float>
  *                                                  (sol = solenoid drain SW; low = drive on)
- *   ACT;ch=<n>;on=<0|1>;t_us=<float>
+ *   ACT;on=<0|1>;t_us=<float>                      closer command edge
  *   SOL;n=<i>;on=<0|1>;t_us=<float>                solenoid gate command edge
- *   HID;t_us=<float>                               HS HID IN transfer completed
  *   DUT;state=<attached|configured|detached|error>;...   DUT host state (configured: vid, pid, speed)
  *   DUTIF;if=<n>;ep=;mps=;binterval=;period_us=;proto=;polled=;xy=;buttons=;keys=   per HID interface
  *   DUTRATE;if=<n>;n=<reports>;mean_us=;min_us=;max_us=   measured report interval, once a second
  *   RPT;if=<n>;len=<n>;t_us=<float>;data=<hex>     DUT report (RPTLOG ON)
  *   RES;<index>,<latency_us>,<flag>;motion_us=<f>;total_us=<f>;drive=<sense|cmd>;drive_us=<f>
- *   RES;<index>,<latency_us>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>;ch=<n>
- *                                                  (index counts the cycles of that channel)
- *   CLICKCH;ch=<n>;target=<b1|k4..|off>;wiring=<gnd|vcc|matrix>;onset=<sense|act>
+ *   RES;<index>,<latency_us>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>
  *                                                  flags: 0 ok, 1 no onset edge, 2 no report, 3 no DUT,
  *                                                  4 report lost, 5 target already in that state
+ *   CLICKCH;target=<b1|k4..|off>;wiring=<gnd|vcc|matrix>;onset=<sense|act>
  *   DONE;count=<n>;capture=board-host
  *   STOPPED                                        STOP acknowledgement (retried until sent)
  *   STATE;...   ERR;...                            ERR;cmd=RX;reason=overflow;dropped=<n>
@@ -73,13 +64,11 @@
 #include "usbd_cdc.h"
 #include "usbd_core.h"
 #include "usbd_desc.h"
-#include "usbd_hid.h"
 #include "usbh.h"
 
-#define FW_VERSION "0.10.0"
+#define FW_VERSION "0.11.0"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
-USBD_HandleTypeDef usbd_hid; /* HS HID: OTG_HS + ULPI, mouse */
 
 /* ------------------------------------------------------------ port (ctl.h) */
 /* BASEPRI, never PRIMASK: the guard IRQs stay live (irq.h). port_sol,
@@ -88,30 +77,28 @@ uint32_t port_irq_save(void) { return irq_mask_save(); }
 void port_irq_restore(uint32_t s) { irq_mask_restore(s); }
 int port_write(const char *s, uint16_t n) { return cdc_write(s, n); }
 
-/* ------------------------------------------------------------ closers */
-static uint64_t closer_release_at[NCLOSER];
+/* ------------------------------------------------------------ closer */
+static uint64_t closer_release_at;
 
 /* Timestamp and pin change back to back with interrupts off. MARKER mirrors
- * every closer command for logic-analyzer checks. */
-static uint64_t closer(int i, int on)
+ * every closer command for scope / logic-analyzer checks. */
+static uint64_t closer(int on)
 {
     struct event e = {0};
     e.kind = EV_ACT;
-    e.ch = (uint8_t)i;
     e.level = (uint8_t)on;
     uint32_t m = irq_mask_save();
     e.t = tb_now();
-    HAL_GPIO_WritePin(CTRL_PORT, CTRL_PIN[i], on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(CTRL_PORT, CTRL_PIN, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
     port_marker(on); /* guarded like the other actuator outputs (max-on) */
     irq_mask_restore(m);
     ev_push(&e);
     return e.t;
 }
 
-uint64_t port_closer(int ch, int on) { return closer(ch, on); }
+uint64_t port_closer(int on) { return closer(on); }
 
 /* ------------------------------------------------------------ DUT host (usbh.c) */
-volatile int hs_host; /* OTG_HS role: 0 = HS HID device, 1 = DUT host (stm32h7xx_it.c) */
 static int rpt_log;
 static struct hid_state dut_st[HID_MAX_IFACES], dut_merged;
 static uint32_t dut_lost_seen;
@@ -123,15 +110,7 @@ struct rate {
 static struct rate dut_rate[HID_MAX_IFACES];
 static uint64_t dut_rate_at;
 
-int port_dut_ready(void) { return hs_host && usbh_info()->state == USBH_RUN; }
-
-static void ulpi_reset(void)
-{
-    HAL_GPIO_WritePin(HS_PORT, ULPI_RST_PIN, GPIO_PIN_SET);
-    HAL_Delay(2);
-    HAL_GPIO_WritePin(HS_PORT, ULPI_RST_PIN, GPIO_PIN_RESET);
-    HAL_Delay(2);
-}
+int port_dut_ready(void) { return usbh_info()->state == USBH_RUN; }
 
 static void dut_report(const struct usbh_rpt *r)
 {
@@ -171,7 +150,6 @@ static void dut_report(const struct usbh_rpt *r)
 
 static void dut_poll(uint64_t now)
 {
-    if (!hs_host) return;
     usbh_poll(now);
     const struct usbh_info *in = usbh_info();
     if (in->state != dut_state_seen) { /* new device or gone: fresh state */
@@ -198,21 +176,6 @@ static void dut_poll(uint64_t now)
     }
 }
 
-/* ------------------------------------------------------------ HS HID (board-generated input) */
-static uint8_t hid_report[4]; /* boot mouse: buttons, dx, dy, wheel */
-
-static void hid_send(uint8_t buttons, int8_t dx, int8_t dy)
-{
-    hid_report[0] = buttons;
-    hid_report[1] = (uint8_t)dx;
-    hid_report[2] = (uint8_t)dy;
-    hid_report[3] = 0;
-    if (usbd_hid.dev_state != USBD_STATE_CONFIGURED || USBD_HID_SendReport(&usbd_hid, hid_report, 4) != USBD_OK)
-        out("ERR;cmd=HID;reason=not_ready");
-}
-
-static uint64_t hid_release_at;
-
 /* ------------------------------------------------------------ commands
  * The USB ISR assembles lines into a small queue (cmdq.c); ctl.c takes STOP
  * or one line per main-loop pass. STOP never goes through the queue and
@@ -223,24 +186,13 @@ void cmd_rx_byte(uint8_t c) { cmdq_rx_byte(c); } /* USB interrupt context */
 
 void port_stop_board(void)
 {
-    for (int i = 0; i < NCLOSER; i++) {
-        closer_release_at[i] = 0;
-        closer(i, 0);
-    }
-    if (hid_release_at) {
-        hid_release_at = 0;
-        hid_send(0, 0, 0);
-    }
-}
-
-static int channel_arg(const char *a)
-{
-    int ch = a ? atoi(a) : 0;
-    return (ch >= 1 && ch <= NCLOSER) ? ch - 1 : -1;
+    closer_release_at = 0;
+    closer(0);
 }
 
 void port_command(char *cmd, char *a1, char *a2, char *a3)
 {
+    (void)a2;
     (void)a3;
     if (!strcmp(cmd, "STATUS")) {
         static const char *const dst[] = {"off", "idle", "enum", "configured", "error"};
@@ -248,69 +200,31 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
         const struct usbh_ifc *f = 0; /* main interface: the first polled one */
         for (int i = 0; i < in->nif && !f; i++)
             if (in->ifc[i].polled) f = &in->ifc[i];
-        out("STATE;fw=itlubs-bench-%s;tb_hz=%lu;ctl=%d;hid=%d;hs=%s;run=%d;drops=%lu;guard_latched=%lu;guard_crit_cyc=%lu;"
+        out("STATE;fw=itlubs-bench-%s;tb_hz=%lu;ctl=%d;run=%d;drops=%lu;guard_latched=%lu;guard_crit_cyc=%lu;"
             "dut=%s;dut_vid=%04x;dut_pid=%04x;dut_speed=%s;dut_binterval=%u;dut_period_us=%lu;dut_lost=%lu;dut_resync=%lu",
-            FW_VERSION, (unsigned long)TB_HZ, usbd_ctl.dev_state, usbd_hid.dev_state, hs_host ? "HOST" : "HID",
+            FW_VERSION, (unsigned long)TB_HZ, usbd_ctl.dev_state,
             ctl_run_active(), (unsigned long)ev_drops(), (unsigned long)guard_latched(),
             (unsigned long)guard_crit_cycles(), dst[in->state], in->vid, in->pid,
             in->state == USBH_RUN ? (in->speed == HID_SPEED_HIGH ? "high" : in->speed == HID_SPEED_FULL ? "full" : "low")
                                   : "none",
             f ? f->d.binterval : 0, (unsigned long)(f ? f->period_us : 0), (unsigned long)usbh_lost(), (unsigned long)usbh_resync());
     } else if (!strcmp(cmd, "CLOSE") || !strcmp(cmd, "OPEN") || !strcmp(cmd, "PULSE")) {
-        int i = channel_arg(a1);
-        if (i < 0) {
-            out("ERR;cmd=%s;reason=channel", cmd);
-        } else if (cmd[0] == 'C') {
-            closer_release_at[i] = 0;
-            closer(i, 1);
-        } else if (cmd[0] == 'O') {
-            closer_release_at[i] = 0;
-            closer(i, 0);
-        } else {
-            long ms = a2 ? atol(a2) : 0;
+        if (cmd[0] == 'C' && !a1) {
+            closer_release_at = 0;
+            closer(1);
+        } else if (cmd[0] == 'O' && !a1) {
+            closer_release_at = 0;
+            closer(0);
+        } else if (cmd[1] == 'U') {
+            long ms = a1 ? atol(a1) : 0;
             if (ms <= 0 || ms > 5000) {
                 out("ERR;cmd=PULSE;reason=hold_ms");
             } else {
-                closer(i, 1);
-                closer_release_at[i] = tb_now() + ms_to_ticks((uint32_t)ms);
+                closer(1);
+                closer_release_at = tb_now() + ms_to_ticks((uint32_t)ms);
             }
-        }
-    } else if (!strcmp(cmd, "HIDMOVE")) {
-        hid_send(0, (int8_t)(a1 ? atoi(a1) : 0), (int8_t)(a2 ? atoi(a2) : 0));
-    } else if (!strcmp(cmd, "HIDCLICK")) {
-        long ms = a1 ? atol(a1) : 0;
-        if (ms <= 0 || ms > 5000) {
-            out("ERR;cmd=HIDCLICK;reason=hold_ms");
         } else {
-            hid_send(1, 0, 0);
-            hid_release_at = tb_now() + ms_to_ticks((uint32_t)ms);
-        }
-    } else if (!strcmp(cmd, "HSMODE")) {
-        /* one OTG_HS core: the HS HID device and the DUT host take turns */
-        if (a1 && !strcmp(a1, "HOST")) {
-            if (!hs_host) {
-                hid_release_at = 0;
-                USBD_Stop(&usbd_hid);
-                USBD_DeInit(&usbd_hid);
-                HAL_GPIO_WritePin(HS_PORT, HS_SEL_PIN, GPIO_PIN_SET); /* FSUSB42 -> HSD2 = DUT port */
-                ulpi_reset();
-                hs_host = 1;
-                usbh_start();
-            }
-            out("HSMODE;mode=HOST");
-        } else if (!a1 || !strcmp(a1, "HID")) {
-            if (hs_host) {
-                usbh_stop();
-                hs_host = 0;
-                HAL_GPIO_WritePin(HS_PORT, HS_SEL_PIN, GPIO_PIN_RESET);
-                ulpi_reset();
-                USBD_Init(&usbd_hid, &HID_Desc, DEVICE_HS);
-                USBD_RegisterClass(&usbd_hid, &USBD_HID);
-                USBD_Start(&usbd_hid);
-            }
-            out("HSMODE;mode=HID");
-        } else {
-            out("ERR;cmd=HSMODE;reason=args");
+            out("ERR;cmd=%s;reason=args", cmd);
         }
     } else if (!strcmp(cmd, "DUTPOLL")) {
         if (a1 && (!strcmp(a1, "FRAME") || !strcmp(a1, "BINTERVAL"))) {
@@ -330,32 +244,22 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
 /* ------------------------------------------------------------ events -> text */
 static void print_event(const struct event *e)
 {
-    static const char *src[] = {"sense1", "sense2", "sense3", "sense4"};
     double t = tb_us(e->t);
     switch (e->kind) {
     case EV_SENSE:
-        out("EV;src=%s;node=%s;t_us=%.3f", src[e->ch & 3], e->level ? "low" : "high", t);
+        out("EV;src=sense;node=%s;t_us=%.3f", e->level ? "low" : "high", t);
         break;
     case EV_MOTION:
         out("EV;src=motion;node=%s;t_us=%.3f", e->level ? "low" : "high", t);
-        break;
-    case EV_CONTACT:
-        out("EV;src=contact;node=%s;t_us=%.3f", e->level ? "low" : "high", t);
-        break;
-    case EV_PCIN:
-        out("EV;src=pcin;node=%s;t_us=%.3f", e->level ? "low" : "high", t);
         break;
     case EV_SOLSENSE: /* divided drain, not inverted: level = SW node level */
         out("EV;src=sol;node=%s;t_us=%.3f", e->level ? "high" : "low", t);
         break;
     case EV_ACT:
-        out("ACT;ch=%u;on=%u;t_us=%.3f", e->ch + 1, e->level, t);
+        out("ACT;on=%u;t_us=%.3f", e->level, t);
         break;
     case EV_SOL:
         out("SOL;n=%u;on=%u;t_us=%.3f", e->ch, e->level, t);
-        break;
-    case EV_HID:
-        out("HID;t_us=%.3f", t);
         break;
     }
 }
@@ -366,7 +270,7 @@ static void loop_event(const struct event *e)
     ctl_event(e);
     print_event(e);
 }
-static int loop_rpt_peek_t(uint64_t *t) { return hs_host && usbh_peek_t(t); }
+static int loop_rpt_peek_t(uint64_t *t) { return usbh_peek_t(t); }
 static void loop_rpt_take(void)
 {
     struct usbh_rpt r;
@@ -445,29 +349,21 @@ static void gpio_init(void)
     __HAL_RCC_GPIOD_CLK_ENABLE();
     __HAL_RCC_GPIOE_CLK_ENABLE();
     __HAL_RCC_SYSCFG_CLK_ENABLE();
-    uint32_t ctrl = 0;
-    for (int i = 0; i < NCLOSER; i++) ctrl |= CTRL_PIN[i];
-    gpio_out(CTRL_PORT, ctrl); /* all closers open */
+    gpio_out(CTRL_PORT, CTRL_PIN); /* closer open */
     gpio_out(EM_PORT, EM_IN1_PIN | EM_IN2_PIN);
     gpio_out(SOL_PORT, SOL_IN_PIN); /* solenoid off (also 100k pulldowns on the board) */
     gpio_out(MARKER_PORT, MARKER_PIN);
     gpio_out(LED_PORT, LED_PIN);
-    gpio_out(HS_PORT, HS_SEL_PIN | HS_OE_PIN | ULPI_RST_PIN); /* SEL=HID, OE enabled */
+    gpio_out(ULPI_RST_PORT, ULPI_RST_PIN);
 
-    gpio_edge_in(SENSE3_PORT, SENSE3_PIN);
-    gpio_edge_in(SENSE4_PORT, SENSE4_PIN);
-    gpio_edge_in(CONTACT_PORT, CONTACT_PIN);
-    gpio_edge_in(PCIN_PORT, PCIN_PIN);
     gpio_edge_in(SOL_SENSE_PORT, SOL_SENSE_PIN);
-    HAL_NVIC_SetPriority(EXTI0_IRQn, IRQ_PRIO_EXTI, 0);
-    HAL_NVIC_EnableIRQ(EXTI0_IRQn);
     HAL_NVIC_SetPriority(EXTI15_10_IRQn, IRQ_PRIO_EXTI, 0);
     HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 
     /* USB3300 reset pulse */
-    HAL_GPIO_WritePin(HS_PORT, ULPI_RST_PIN, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(ULPI_RST_PORT, ULPI_RST_PIN, GPIO_PIN_SET);
     HAL_Delay(2);
-    HAL_GPIO_WritePin(HS_PORT, ULPI_RST_PIN, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(ULPI_RST_PORT, ULPI_RST_PIN, GPIO_PIN_RESET);
     HAL_Delay(2);
 }
 
@@ -478,27 +374,23 @@ static void usb_init(void)
     USBD_CDC_RegisterInterface(&usbd_ctl, &cdc_fops);
     USBD_Start(&usbd_ctl);
 
-    USBD_Init(&usbd_hid, &HID_Desc, DEVICE_HS);
-    USBD_RegisterClass(&usbd_hid, &USBD_HID);
-    USBD_Start(&usbd_hid);
+    usbh_start(); /* OTG_HS: DUT host from boot */
 }
 
-/* Closers open from the first instruction of main: through reset and boot
- * the CTRL pins are analog (high impedance) and the 100k pulldown on each
- * CTRLn net (closers sheet) holds TMUX SEL / the photoMOS LED low; here they
- * become driven-low outputs before anything else runs (clock setup takes
+/* Closer open from the first instruction of main: through reset and boot
+ * the CTRL pin is analog (high impedance) and the 100k pulldown on CTRL1
+ * (closers sheet) holds TMUX SEL / the photoMOS LED low; here it becomes a
+ * driven-low output before anything else runs (clock setup takes
  * milliseconds). gpio_init repeats it. Faults: guard_fault_off (guard.c). */
-static void closers_open_at_boot(void)
+static void closer_open_at_boot(void)
 {
     __HAL_RCC_GPIOE_CLK_ENABLE();
-    uint32_t ctrl = 0;
-    for (int i = 0; i < NCLOSER; i++) ctrl |= CTRL_PIN[i];
-    gpio_out(CTRL_PORT, ctrl);
+    gpio_out(CTRL_PORT, CTRL_PIN);
 }
 
 int main(void)
 {
-    closers_open_at_boot();
+    closer_open_at_boot();
     SCB_EnableICache();
     HAL_Init();
     clock_config();
@@ -511,15 +403,9 @@ int main(void)
     for (;;) {
         uint64_t now = tb_now();
         ctl_commands(); /* STOP (all actuators off, then STOPPED) or one command line */
-        for (int i = 0; i < NCLOSER; i++) {
-            if (closer_release_at[i] && now >= closer_release_at[i]) {
-                closer_release_at[i] = 0;
-                closer(i, 0);
-            }
-        }
-        if (hid_release_at && now >= hid_release_at) {
-            hid_release_at = 0;
-            hid_send(0, 0, 0);
+        if (closer_release_at && now >= closer_release_at) {
+            closer_release_at = 0;
+            closer(0);
         }
         dut_poll(now);
         /* edges and DUT reports up to now in timestamp order, then the run

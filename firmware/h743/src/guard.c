@@ -137,15 +137,13 @@ void guard_all_off(void)
     __DSB();
 }
 
-/* Fault path: guard_all_off() and every closer open (TMUX SEL / photoMOS
- * LED low), also plain stores. STOP opens the closers through main.c; a
+/* Fault path: guard_all_off() and the closer open (TMUX SEL / photoMOS
+ * LED low), also plain stores. STOP opens the closer through main.c; a
  * fault never gets there, so the fault handlers below do it here. */
-#define CLOSER_PINS (GPIO_PIN_8 | GPIO_PIN_10 | GPIO_PIN_12 | GPIO_PIN_15)
-_Static_assert(NCLOSER == 4, "CLOSER_PINS lists every CTRL_PIN");
 void guard_fault_off(void)
 {
     guard_all_off();
-    CTRL_PORT->BSRR = (uint32_t)CLOSER_PINS << 16;
+    CTRL_PORT->BSRR = (uint32_t)CTRL_PIN << 16;
     __DSB();
 }
 
@@ -374,8 +372,8 @@ void guard_init(void)
     timer_init(TIM7, TIM7_IRQn);
 
     /* TIM1: outputs low (forced inactive, MOE = 0 -> idle level 0) before the
-     * pins are handed over; CH1N..CH3N stay disabled (PE8/10/12 are closers),
-     * no break input (PE15 is a closer). */
+     * pins are handed over; CH1N..CH3N stay disabled (PE8 is the closer),
+     * no break input. */
     TIM1->CR2 = 0; /* OISx = 0: idle level low */
     TIM1->CCR1 = TIM1->CCR2 = TIM1->CCR3 = 1;
     tim1_modes(0);

@@ -1,4 +1,4 @@
-/* DUT host capture on OTG_HS + ULPI (USB3300, FSUSB42 on the DUT side).
+/* DUT host capture on OTG_HS + ULPI (USB3300 wired straight to the USB-A DUT port).
  *
  * The board is the USB host of the mouse/keyboard under test: it enumerates
  * the device (no hub), polls every HID interrupt IN endpoint at the rate a PC
@@ -46,7 +46,7 @@ struct usbh_rpt {
     uint8_t data[USBH_RPT_MAX];
 };
 
-void usbh_start(void);       /* HS port -> DUT host (FSUSB42 SEL high), power the DUT */
+void usbh_start(void);       /* start the DUT host (from boot), power the DUT */
 void usbh_stop(void);        /* host off, DUT VBUS off */
 void usbh_poll(uint64_t now); /* main loop: attach/reset/enumeration state machine, status lines */
 void usbh_irq(void);         /* OTG_HS IRQ while in host mode */

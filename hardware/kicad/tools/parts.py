@@ -1,6 +1,7 @@
-"""Part numbers for the v0.8 BOM (JLCPCB / LCSC).
+"""Part numbers for the v0.9 BOM (JLCPCB / LCSC).
 
-LCSC codes were looked up in the JLCPCB parts library on 2026-12-16 (stock and
+LCSC codes were looked up in the JLCPCB parts library on 2026-12-16 (rev C additions
+OPA354AIDBVR, 1812L300/24SLER, PZ254V-12-8P, Keystone 5001 on 2026-12-17) (stock and
 basic/extended status change; re-check before ordering).  'smt': True = JLCPCB
 SMT assembly; False = through-hole, hand-soldered by the owner (or JLCPCB THT
 assembly at extra cost).  An empty 'lcsc' means no stocked exact match was found.
@@ -23,6 +24,7 @@ _BY_VALUE = {
     ("30k", "R_0603_1608Metric"): dict(mpn="0603WAF3002T5E", lcsc="C22984"),
     ("33k", "R_0603_1608Metric"): dict(mpn="0603WAF3302T5E", lcsc="C4216"),
     ("220 DNP", "R_0603_1608Metric"): dict(mpn="0603WAF2200T5E", lcsc="C22962"),
+    ("220", "R_0603_1608Metric"): dict(mpn="0603WAF2200T5E", lcsc="C22962"),
     # ---------------- capacitors
     ("100nF", "C_0603_1608Metric"): dict(mpn="CC0603KRX7R9BB104", lcsc="C14663"),
     ("1uF", "C_0603_1608Metric"): dict(mpn="CL10A105KB8NNNC", lcsc="C15849"),
@@ -45,14 +47,14 @@ _BY_VALUE = {
     ("24MHz", "Crystal_SMD_3225-4Pin_3.2x2.5mm"): dict(mpn="X322524MOB4SI", lcsc="C70590"),
     ("1.5A hold", "Fuse_1206_3216Metric"): dict(mpn="K1206L150AR (6 V)", lcsc="C2892425"),
     ("1.5A hold", "Fuse_1812_4532Metric"): dict(mpn="1812L150/24GR (24 V)", lcsc="C22392774"),
-    ("2A hold", "Fuse_1812_4532Metric"): dict(mpn="1812L200/24GR (24 V)", lcsc="C18198341"),
+    ("3A hold", "Fuse_1812_4532Metric"): dict(mpn="1812L300/24SLER (24 V, 6 A trip)", lcsc="C1512049"),
     # ---------------- semiconductors
     ("STM32H743VIT6", "LQFP-100_14x14mm_P0.5mm"): dict(mpn="STM32H743VIT6", lcsc="C114409"),
     ("USB3300-EZK", "QFN-32-1EP_5x5mm_P0.5mm_EP3.45x3.45mm"): dict(mpn="USB3300-EZK-TR", lcsc="C108383"),
-    ("FSUSB42", "MSOP-10_3x3mm_P0.5mm"): dict(mpn="FSUSB42MUX", lcsc="C11355"),
     ("TPS2051C", "SOT-23-5"): dict(mpn="TPS2051CDBVR", lcsc="C129581"),
     ("TMUX1101", "SOT-23-5"): dict(mpn="TMUX1101DBVR", lcsc="C1852057"),
     ("TLV3501", "SOT-23-6"): dict(mpn="TLV3501AIDBVR", lcsc="C193413"),
+    ("OPA354", "SOT-23-5"): dict(mpn="OPA354AIDBVR", lcsc="C36384"),
     ("USBLC6-2SC6", "SOT-23-6"): dict(mpn="USBLC6-2SC6", lcsc="C7519"),
     ("AMS1117-3.3", "SOT-223-3_TabPin2"): dict(mpn="AMS1117-3.3", lcsc="C6186"),
     ("DRV8871", "Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias"):
@@ -77,6 +79,8 @@ _BY_FOOTPRINT = {
         dict(mpn="KF128-5.08-2P (MKDS 1,5/2-5.08 compatible)", lcsc="C474952", smt=False),
     "PinHeader_1x02_P2.54mm_Vertical": dict(mpn="PZ254V-11-02P", lcsc="C492401", smt=False),
     "PinHeader_1x03_P2.54mm_Vertical": dict(mpn="PZ254V-11-03P", lcsc="C2937625", smt=False),
+    "PinHeader_2x04_P2.54mm_Vertical": dict(mpn="PZ254V-12-8P", lcsc="C492421", smt=False),
+    "TestPoint_Keystone_5000-5004_Miniature": dict(mpn="Keystone 5001 (black)", lcsc="C238122", smt=False),
     "PinHeader_2x05_P1.27mm_Vertical": dict(mpn="2x5 1.27 mm THT header (SWD)", lcsc="", smt=False),
     "TestPoint_Pad_D1.5mm": dict(mpn="(copper pad)", lcsc="", smt=False, nopart=True),
     "SolderJumper-2_P1.3mm_Open_RoundedPad1.0x1.5mm": dict(mpn="(solder jumper, open)", lcsc="", smt=False,

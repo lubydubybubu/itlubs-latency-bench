@@ -1,14 +1,19 @@
-itlubs-bench v0.8 - fabrication notes (JLCPCB)
+itlubs-bench v0.9 - fabrication notes (JLCPCB)
 
-Board      100 x 100 mm, 1.6 mm, 4 layers, stackup JLC04161H-7628 (impedance-controlled order:
+Board      84 x 72 mm, 1.6 mm, 4 layers, stackup JLC04161H-7628 (impedance-controlled order:
            USB HS differential 0.28 / 0.17 mm on L1 over L2 GND, target 90 ohm)
 Finish     lead-free HASL
 Vias       EPOXY FILLED & CAPPED (via-in-pad) - REQUIRED.
-           U8 (USB3300, QFN-32) has 4 GND vias (0.6 / 0.3 mm) inside its exposed pad (pad 33).
+           U8 (USB3300, QFN-32) has GND vias (0.6 / 0.3 mm) inside its exposed pad (pad 33).
            Open vias there would wick the exposed-pad solder during reflow.  Every other via is
            outside the SMD pads (tools/check_via_in_pad.py).  JLCPCB applies the option to all vias.
 Min via    0.45 / 0.20 mm (USB-C jumpers, pair layer changes, return vias); standard 0.6 / 0.3 mm
-Assembly   top side only; bom-jlcpcb.csv + cpl-jlcpcb.csv (check rotations in the placement preview)
+Assembly   top side only; bom-jlcpcb.csv + cpl-jlcpcb.csv (check rotations in the placement preview).
+           Through-hole parts (terminals J7/J8/J14/J16, USB-A J6, jack J1, headers J2/J3/J13/J17/JP1/JP5,
+           220 uF C52, GND hook TP3) are in bom-full.csv only: hand-solder or order JLC THT separately.
 Silkscreen both sides (top + bottom).  Korean function labels are TrueType text (Noto Sans CJK KR)
            already converted to outlines in the Gerbers; nothing to install at the fab.
-Jumpers    JP6-JP9 are bare solder-jumper pads (no part, ship OPEN); not in the BOM / CPL.
+Jumpers    JP6 (B=GND) is a bare solder-jumper pad (no part, ship OPEN); not in the BOM / CPL.
+           J17 (scope source select, 2x4 2.54 mm) takes one 2.54 mm shunt, fitted by hand.
+Power      one 12 V adapter rated 3 A or more on J1 feeds the solenoid and EM OUT (not needed for
+           direct-wiring click/key runs).

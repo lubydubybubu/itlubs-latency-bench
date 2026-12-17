@@ -1,12 +1,10 @@
 /* Low-level glue between the ST USB device library and the H7 PCD driver for
- * both cores: OTG_FS (CONTROL, internal FS PHY) and OTG_HS (HS HID, ULPI). */
+ * the one device port: OTG_FS (CONTROL, internal FS PHY). OTG_HS is the DUT
+ * host only (usbh.c); its ULPI pins are set up here too (ulpi_msp_init). */
 #include "usbd_conf.h"
 #include "usbd_core.h"
-#include "timebase.h"
-#include "events.h"
 
 PCD_HandleTypeDef hpcd_fs;
-PCD_HandleTypeDef hpcd_hs;
 
 /* ------------------------------------------------------------ MSP */
 static void gpio_af(GPIO_TypeDef *port, uint32_t pins, uint32_t af)
@@ -20,8 +18,7 @@ static void gpio_af(GPIO_TypeDef *port, uint32_t pins, uint32_t af)
     HAL_GPIO_Init(port, &g);
 }
 
-/* OTG_HS + ULPI pins, clocks and NVIC, shared by the HS HID device (PCD) and
- * the DUT host (HCD, usbh.c): one OTG_HS core, one role at a time. */
+/* OTG_HS + ULPI pins, clocks and NVIC for the DUT host (usbh.c). */
 void ulpi_msp_init(uint32_t irq_prio)
 {
     /* ULPI: CK PA5, D0 PA3, D1 PB0, D2 PB1, D3 PB10, D4 PB11, D5 PB12,
@@ -50,27 +47,13 @@ void HAL_PCD_MspInit(PCD_HandleTypeDef *hpcd)
         __HAL_RCC_USB2_OTG_FS_CLK_ENABLE();
         HAL_NVIC_SetPriority(OTG_FS_IRQn, 6, 0);
         HAL_NVIC_EnableIRQ(OTG_FS_IRQn);
-    } else {
-        ulpi_msp_init(5); /* HS HID device; host mode uses IRQ_PRIO_USBH (usbh.c) */
     }
 }
 
 /* ------------------------------------------------------------ PCD -> USBD */
 void HAL_PCD_SetupStageCallback(PCD_HandleTypeDef *h) { USBD_LL_SetupStage(h->pData, (uint8_t *)h->Setup); }
 void HAL_PCD_DataOutStageCallback(PCD_HandleTypeDef *h, uint8_t ep) { USBD_LL_DataOutStage(h->pData, ep, h->OUT_ep[ep].xfer_buff); }
-void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *h, uint8_t ep)
-{
-    /* Board-generated HID report: the IN transfer just completed, i.e. the
-     * PC's host controller has fetched it. This is the reference time for
-     * the PC-path (sensor/OS/game) measurements. */
-    if (h == &hpcd_hs && ep == 1) {
-        struct event e = {0};
-        e.t = tb_now();
-        e.kind = EV_HID;
-        ev_push(&e);
-    }
-    USBD_LL_DataInStage(h->pData, ep, h->IN_ep[ep].xfer_buff);
-}
+void HAL_PCD_DataInStageCallback(PCD_HandleTypeDef *h, uint8_t ep) { USBD_LL_DataInStage(h->pData, ep, h->IN_ep[ep].xfer_buff); }
 void HAL_PCD_SOFCallback(PCD_HandleTypeDef *h) { USBD_LL_SOF(h->pData); }
 void HAL_PCD_ResetCallback(PCD_HandleTypeDef *h)
 {
@@ -87,7 +70,7 @@ void HAL_PCD_DisconnectCallback(PCD_HandleTypeDef *h) { USBD_LL_DevDisconnected(
 /* ------------------------------------------------------------ USBD LL */
 USBD_StatusTypeDef USBD_LL_Init(USBD_HandleTypeDef *pdev)
 {
-    PCD_HandleTypeDef *h = pdev->id == DEVICE_FS ? &hpcd_fs : &hpcd_hs;
+    PCD_HandleTypeDef *h = &hpcd_fs;
     h->pData = pdev;
     pdev->pData = h;
     h->Init.dev_endpoints = 9;
@@ -98,24 +81,14 @@ USBD_StatusTypeDef USBD_LL_Init(USBD_HandleTypeDef *pdev)
     h->Init.battery_charging_enable = DISABLE;
     h->Init.vbus_sensing_enable = DISABLE; /* VBUS is not wired to the OTG VBUS pins */
     h->Init.use_dedicated_ep1 = DISABLE;
-    if (pdev->id == DEVICE_FS) {
-        h->Instance = USB2_OTG_FS;
-        h->Init.speed = PCD_SPEED_FULL;
-        h->Init.phy_itface = PCD_PHY_EMBEDDED;
-        if (HAL_PCD_Init(h) != HAL_OK) return USBD_FAIL;
-        HAL_PCDEx_SetRxFiFo(h, 0x80);
-        HAL_PCDEx_SetTxFiFo(h, 0, 0x40);
-        HAL_PCDEx_SetTxFiFo(h, 1, 0x80); /* CDC data IN */
-        HAL_PCDEx_SetTxFiFo(h, 2, 0x10); /* CDC notification */
-    } else {
-        h->Instance = USB1_OTG_HS;
-        h->Init.speed = PCD_SPEED_HIGH;
-        h->Init.phy_itface = USB_OTG_ULPI_PHY;
-        if (HAL_PCD_Init(h) != HAL_OK) return USBD_FAIL;
-        HAL_PCDEx_SetRxFiFo(h, 0x200);
-        HAL_PCDEx_SetTxFiFo(h, 0, 0x80);
-        HAL_PCDEx_SetTxFiFo(h, 1, 0x40); /* HID IN */
-    }
+    h->Instance = USB2_OTG_FS;
+    h->Init.speed = PCD_SPEED_FULL;
+    h->Init.phy_itface = PCD_PHY_EMBEDDED;
+    if (HAL_PCD_Init(h) != HAL_OK) return USBD_FAIL;
+    HAL_PCDEx_SetRxFiFo(h, 0x80);
+    HAL_PCDEx_SetTxFiFo(h, 0, 0x40);
+    HAL_PCDEx_SetTxFiFo(h, 1, 0x80); /* CDC data IN */
+    HAL_PCDEx_SetTxFiFo(h, 2, 0x10); /* CDC notification */
     return USBD_OK;
 }
 

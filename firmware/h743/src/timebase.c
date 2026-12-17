@@ -1,5 +1,5 @@
 /* TIM2: free-running 32-bit counter at 200 MHz, extended to 64 bits, with
- * input capture on CH1..CH3 (SENSE1, SENSE2, MOTION; both edges). Capture latches the
+ * input capture on CH1 (SENSE1) and CH3 (MOTION), both edges. Capture latches the
  * counter in hardware at the edge, so interrupt latency does not matter. */
 #include "timebase.h"
 #include "events.h"
@@ -39,7 +39,7 @@ void tb_init(void)
     GPIO_InitTypeDef g = {0};
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_TIM2_CLK_ENABLE();
-    g.Pin = GPIO_PIN_15 | GPIO_PIN_1 | GPIO_PIN_2; /* TIM2_CH1 SENSE1, CH2 SENSE2, CH3 MOTION */
+    g.Pin = GPIO_PIN_15 | GPIO_PIN_2; /* TIM2_CH1 SENSE1, CH3 MOTION */
     g.Mode = GPIO_MODE_AF_PP;
     g.Pull = GPIO_NOPULL;
     g.Speed = GPIO_SPEED_FREQ_LOW;
@@ -60,7 +60,6 @@ void tb_init(void)
     ic.ICPrescaler = TIM_ICPSC_DIV1;
     ic.ICFilter = 0; /* comparator output is clean; add filtering only if needed */
     HAL_TIM_IC_ConfigChannel(&htim2, &ic, TIM_CHANNEL_1);
-    HAL_TIM_IC_ConfigChannel(&htim2, &ic, TIM_CHANNEL_2);
     HAL_TIM_IC_ConfigChannel(&htim2, &ic, TIM_CHANNEL_3);
 
     /* below the guard only: capture latches in hardware, and the epoch only
@@ -69,7 +68,6 @@ void tb_init(void)
     HAL_NVIC_EnableIRQ(TIM2_IRQn);
     __HAL_TIM_ENABLE_IT(&htim2, TIM_IT_UPDATE);
     HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_1);
-    HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_2);
     HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_3);
 }
 
@@ -89,7 +87,6 @@ void TIM2_IRQHandler(void)
 {
     uint32_t sr = TIM2->SR;
     if (sr & TIM_SR_CC1IF) capture(EV_SENSE, 0, TIM2->CCR1, GPIO_PIN_15);
-    if (sr & TIM_SR_CC2IF) capture(EV_SENSE, 1, TIM2->CCR2, GPIO_PIN_1);
     if (sr & TIM_SR_CC3IF) capture(EV_MOTION, 0, TIM2->CCR3, GPIO_PIN_2);
     if (sr & TIM_SR_UIF) {
         TIM2->SR = ~TIM_SR_UIF;

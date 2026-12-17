@@ -110,11 +110,9 @@
     .dut-grid .dut-wide { grid-column: 1 / -1; }
     .ch-table { display: grid; gap: 6px; margin-top: 10px; }
     .ch-table[hidden] { display: none; }
-    .ch-row { display: grid; grid-template-columns: 74px 1.1fr 0.8fr 1.2fr 1fr; gap: 6px; align-items: center; }
+    .ch-row { display: grid; grid-template-columns: 1.1fr 0.8fr 1.2fr 1fr; gap: 6px; align-items: center; }
     .ch-row.ch-head span { color: var(--muted); font: 10px/1 var(--mono); }
-    .ch-row label { display: flex; align-items: center; gap: 6px; color: var(--muted); font: 11px/1 var(--mono); white-space: nowrap; }
-    .ch-row select, .ch-row input:not([type=checkbox]) { min-width: 0; width: 100%; font-size: 11px; padding: 8px 6px; }
-    .ch-row.off select, .ch-row.off input:not([type=checkbox]) { opacity: .45; }
+    .ch-row select, .ch-row input { min-width: 0; width: 100%; font-size: 11px; padding: 8px 6px; }
     .ch-hint { margin: 8px 0 0; color: var(--muted); font: 10px/1.5 var(--mono); }
     .results-view { margin-top: 10px; font-size: 11px; padding: 7px 8px; }
     .results-view[hidden] { display: none; }
@@ -257,15 +255,14 @@
             </div>
             <code class="device-state" id="dutState">DUT 호스트 모드 대기 중</code>
             <div class="remote-grid">
-              <label class="remote-field"><span>MEASURE</span><select id="h743Mode"><option value="sensor">센서 · 솔레노이드→MOTION→리포트</option><option value="click">클릭 / 키 · 클로저 채널→버튼·키</option></select></label>
-              <label class="remote-field"><span>CHANNEL ORDER</span><select id="h743Order"><option value="alt">번갈아 (1,2,1,2…)</option><option value="seq">채널별 연속 (1…1, 2…2)</option></select></label>
+              <label class="remote-field"><span>MEASURE</span><select id="h743Mode"><option value="sensor">센서 · 솔레노이드→MOTION→리포트</option><option value="click">클릭 / 키 · 클로저(J7)→버튼·키</option></select></label>
               <label class="remote-field"><span>INTERVAL ms</span><input id="h743Interval" type="number" min="2" max="60000" value="300"></label>
               <label class="remote-field"><span>DURATION / HOLD ms</span><input id="h743Duration" type="number" min="1" max="59999" value="150"></label>
-              <label class="remote-field"><span>COUNT (채널당)</span><input id="h743Count" type="number" min="1" max="100000" value="110"></label>
+              <label class="remote-field"><span>COUNT</span><input id="h743Count" type="number" min="1" max="100000" value="110"></label>
               <label class="remote-field"><span>DUT POLL</span><select id="h743Poll"><option value="BINTERVAL">bInterval (PC와 같음)</option><option value="FRAME">매 (마이크로)프레임</option></select></label>
             </div>
-            <div class="ch-table" id="h743Channels" aria-label="클로저 채널 설정"></div>
-            <p class="ch-hint" id="h743ChHint">선: A = 스위치 입력(신호) 단자, B = GND 단자(GND 공통) 또는 행/스캔 선(매트릭스). 매트릭스의 뗌 온셋은 항상 명령 시각입니다.</p>
+            <div class="ch-table" id="h743Channels" aria-label="클로저 설정 (J7 클릭·키 직결)"></div>
+            <p class="ch-hint" id="h743ChHint">J7 클릭·키 직결: A = 스위치 입력(신호) 단자, B = GND 단자(GND 공통, JP6 B=GND 가능) 또는 행/스캔 선(매트릭스). 매트릭스의 뗌 온셋은 항상 명령 시각입니다.</p>
           </section>
           <section class="neon-panel" aria-labelledby="neonTitle">
             <div class="neon-head"><div><p class="section-label">NEON TESTER</p><strong id="neonTitle">자동 반복 테스트</strong></div><span class="chip">XLAT MODE</span></div>
@@ -284,7 +281,7 @@
       </aside>
 
       <div class="main-stack card results-card">
-        <div class="results-title"><div><p class="section-label">BENCHMARK RESULT</p><h2>벤치마크 결과</h2><span class="connected-device" id="connectedDevice">연결 기기 대기 중</span><select class="results-view" id="h743View" aria-label="결과 채널" hidden><option value="all">모든 채널</option></select><select class="results-view" id="h743Basis" aria-label="온셋 기준 (기준이 다른 결과는 합치지 않음)" hidden></select></div><span id="sampleLabel">0 samples</span></div>
+        <div class="results-title"><div><p class="section-label">BENCHMARK RESULT</p><h2>벤치마크 결과</h2><span class="connected-device" id="connectedDevice">연결 기기 대기 중</span><select class="results-view" id="h743Basis" aria-label="온셋 기준 (기준이 다른 결과는 합치지 않음)" hidden></select></div><span id="sampleLabel">0 samples</span></div>
         <div class="stats-panel press">
           <div class="stats-head"><strong>PRESS · 누르는 시간</strong><span id="pressStatus">0 samples</span></div>
           <div class="stats-grid">
@@ -396,7 +393,7 @@
     // of a matrix row after the close (includes the keyboard's scan wait); cmd = the closer command time;
     // motion = sensor MOTION capture (sensor runs).
     const h743Bases = { node: "SWITCH NODE", scan: "MATRIX 1ST SCAN", cmd: "COMMAND", motion: "MOTION", unknown: "UNKNOWN" };
-    // onset: the RES line's onset field (sense|act, "" on sensor rows); wiring: the channel's committed CLICKCH wiring
+    // onset: the RES line's onset field (sense|act, "" on sensor rows); wiring: the committed CLICKCH wiring
     function h743BasisOf(onset, wiring) {
       if (!onset) return "motion";
       if (onset === "act") return "cmd";
@@ -404,35 +401,33 @@
       return wiring === "matrix" ? "scan" : (wiring === "gnd" || wiring === "vcc" ? "node" : "unknown");
     }
     // "RES;<index>,<latency_us>,<flag>;motion_us=<f>;total_us=<f>;drive=..;drive_us=<f>" -> one sample (CSV-compatible index,latency,flag)
-    // channels: the run's committed channel config [{ ch, target, wiring, onset }] (wiring decides node vs scan)
-    function parseH743Line(line, channels = []) {
+    // click: the run's committed closer config { target, wiring, onset } (wiring decides node vs scan), null for none
+    function parseH743Line(line, click = null) {
       if (!line.startsWith("RES;")) return null;
       const [, csv, ...extra] = line.trim().split(";");
       const [index, latency, flag] = csv.split(",").map(Number);
       if (![index, latency, flag].every(Number.isFinite)) return null;
       const fields = Object.fromEntries(extra.map((field) => field.split("=")));
-      // sensor rows carry motion_us; click/key rows carry edge=press|release and onset_us
-      // click/key rows also carry ch=<n> (closer channel) and target=b<n>|k<usage>; index counts that channel's cycles
-      const ch = fields.ch ? Number(fields.ch) : 0;
-      const wiring = channels.find((c) => c.ch === ch)?.wiring || "";
-      return { source: "h743", edge: fields.edge === "release" ? "release" : "press", report: index, index, latencyUs: latency, flag, motionUs: Number(fields.motion_us), onsetUs: Number(fields.onset_us), totalUs: Number(fields.total_us), onset: fields.onset || "", basis: h743BasisOf(fields.onset || "", wiring), ch, target: fields.target || "", deviceAverageUs: 0, deviceStdDevUs: 0 };
+      // sensor rows carry motion_us; click/key rows carry edge=press|release, onset_us and target=b<n>|k<usage>
+      const keyed = fields.edge === "press" || fields.edge === "release";
+      return { source: "h743", edge: fields.edge === "release" ? "release" : "press", report: index, index, keyed, latencyUs: latency, flag, motionUs: Number(fields.motion_us), onsetUs: Number(fields.onset_us), totalUs: Number(fields.total_us), onset: fields.onset || "", basis: h743BasisOf(fields.onset || "", click?.wiring || ""), target: fields.target || "", deviceAverageUs: 0, deviceStdDevUs: 0 };
     }
-    // Result table rows. Click/key rows (ch > 0) pair strictly by channel and per-channel sample index: a release
-    // only ever joins the press of the same channel and index, whatever was lost in between. A row missing one
-    // side is kept and flagged orphan (a release-only row always; a press-only row once its channel has moved on).
-    // Rows without a channel (sensor, XLAT, Rabbit) keep the arrival-order pairing.
+    // Result table rows. Click/key rows (keyed: the board's RES carries edge=) pair strictly by cycle index: a
+    // release only ever joins the press of the same cycle, whatever was lost in between. A row missing one side is
+    // kept and flagged orphan (a release-only row always; a press-only row once a later cycle arrived).
+    // Other rows (sensor, XLAT, Rabbit) keep the arrival-order pairing.
     function h743PairRows(samples) {
-      const rows = []; const open = new Map(); const lastOfCh = new Map();
+      const rows = []; const open = new Map(); let last = null;
       for (const s of samples) {
-        if (s.ch) {
-          const key = `${s.ch}:${s.index}`; let row = open.get(key);
-          if (!row || row[s.edge]) { row = { ch: s.ch, index: s.index, press: null, release: null, orphan: false }; rows.push(row); open.set(key, row); }
-          row[s.edge] = s; lastOfCh.set(s.ch, row);
-        } else if (s.edge === "press" || !rows.length || rows[rows.length - 1].ch || rows[rows.length - 1].release) {
-          rows.push({ ch: 0, press: s.edge === "press" ? s : null, release: s.edge === "release" ? s : null, orphan: false });
+        if (s.keyed) {
+          let row = open.get(s.index);
+          if (!row || row[s.edge]) { row = { keyed: true, index: s.index, press: null, release: null, orphan: false }; rows.push(row); open.set(s.index, row); }
+          row[s.edge] = s; last = row;
+        } else if (s.edge === "press" || !rows.length || rows[rows.length - 1].keyed || rows[rows.length - 1].release) {
+          rows.push({ keyed: false, press: s.edge === "press" ? s : null, release: s.edge === "release" ? s : null, orphan: false });
         } else rows[rows.length - 1].release = s;
       }
-      rows.forEach((row) => { if (row.ch && !(row.press && row.release)) row.orphan = !row.press || lastOfCh.get(row.ch) !== row; });
+      rows.forEach((row) => { if (row.keyed && !(row.press && row.release)) row.orphan = !row.press || last !== row; });
       return rows;
     }
     // bases present, in order of first appearance
@@ -440,56 +435,53 @@
     // one statistic = one basis: the samples of `basis` only (all samples when none carries a basis: XLAT, Rabbit)
     function h743OfBasis(samples, basis) { return basis ? samples.filter((s) => s.basis === basis) : samples; }
     // CSV file name: ..._v<version>b<capture>m<mode>env<env>.csv, same fields as the existing files. Click/key files
-    // add -onset-<basis> to the mode field (after -<edge> and -ch<n>), so files of different bases never share a name
-    // and a file states its basis. Sensor files are unchanged (always motion).
-    function h743Filename(run, edge, chan, basis) {
+    // add -<edge> and -onset-<basis> to the mode field, so files of different bases never share a name and a file
+    // states its basis. Sensor files are unchanged (always motion).
+    function h743Filename(run, edge, basis) {
       const d = run.startedAt || new Date(); const pad = (n) => String(n).padStart(2, "0");
-      const base = chan ? h743ModeOf(chan.target) : run.mode;
-      const mode = edge ? `${base}-${edge}${chan && run.channels.length > 1 ? `-ch${chan.ch}` : ""}${basis ? `-onset-${basis}` : ""}` : base;
+      const mode = edge ? `${run.mode}-${edge}${basis ? `-onset-${basis}` : ""}` : run.mode;
       const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
       // capture is "board-host" for board-side timestamps
-      return `${stamp}_timing_interval${run.intervalMs}ms_duration${run.durationMs}ms_count${run.count}_pcStatus${run.pcStatus}_v${run.fw || "0.8"}b${run.capture}m${mode}env${run.env}.csv`;
+      return `${stamp}_timing_interval${run.intervalMs}ms_duration${run.durationMs}ms_count${run.count}_pcStatus${run.pcStatus}_v${run.fw || "0.9"}b${run.capture}m${mode}env${run.env}.csv`;
     }
-    // CSV files of a run: sensor -> one file; click/key -> one per channel, edge and basis. Body: index,latency_us,flag
-    // per row (unchanged columns).
+    // CSV files of a run: sensor -> one file; click/key -> one per edge and basis. Body: index,latency_us,flag per
+    // row (unchanged columns).
     function h743ExportFiles(run, samples) {
       const files = [];
-      const add = (edge, chan, basis, rows) => { if (rows.length) files.push({ name: h743Filename(run, edge, chan, basis), body: rows.map((s) => [s.index, Math.round(s.latencyUs), s.flag ?? 0].join(",")).join("\n") }); };
-      if (run.mode === h743Modes.sensor) { add(null, null, null, samples); return files; }
-      for (const chan of run.channels.length ? run.channels : [null])
-        for (const edge of ["press", "release"]) {
-          const rows = samples.filter((s) => s.edge === edge && (!chan || s.ch === chan.ch));
-          for (const basis of h743BasesIn(rows)) add(edge, chan, basis, h743OfBasis(rows, basis));
-          add(edge, chan, null, rows.filter((s) => !s.basis));
-        }
+      const add = (edge, basis, rows) => { if (rows.length) files.push({ name: h743Filename(run, edge, basis), body: rows.map((s) => [s.index, Math.round(s.latencyUs), s.flag ?? 0].join(",")).join("\n") }); };
+      if (run.mode === h743Modes.sensor) { add(null, null, samples); return files; }
+      for (const edge of ["press", "release"]) {
+        const rows = samples.filter((s) => s.edge === edge);
+        for (const basis of h743BasesIn(rows)) add(edge, basis, h743OfBasis(rows, basis));
+        add(edge, null, rows.filter((s) => !s.basis));
+      }
       return files;
     }
-    // Run plan from the form values: { error } or { lines, run }. lines: CLICKCH per channel, then the run command.
-    // run: the h743Run fields the run will use; the caller commits them only once the board confirmed every CLICKCH.
+    // Run plan from the form values: { error } or { lines, run }. Click/key: CLICKCH, then CLICKRUN; sensor: SOLRUN.
+    // run: the h743Run fields the run will use; the caller commits them only once the board confirmed the CLICKCH.
     function h743Plan(form) {
-      const { kind, interval, duration, count, order, channels } = form;
+      const { kind, interval, duration, count, click } = form;
       if (![interval, duration, count].every(Number.isInteger) || interval <= 0 || duration <= 0 || duration >= interval || count <= 0) return { error: "INTERVAL > DURATION > 0, COUNT ≥ 1 정수로 입력하세요." };
       if (kind === "sensor") {
         if (duration > 498) return { error: "솔레노이드 DURATION은 최대 498 ms입니다." };
-        return { lines: [`SOLRUN ${interval} ${duration} ${count}`], run: { mode: h743Modes.sensor, intervalMs: interval, durationMs: duration, count, channels: [] } };
+        return { lines: [`SOLRUN ${interval} ${duration} ${count}`], run: { mode: h743Modes.sensor, intervalMs: interval, durationMs: duration, count, click: null } };
       }
-      const kinds = new Set(channels.map((c) => h743ModeOf(c.target)));
+      const { target, wiring, onset } = click;
       return {
-        lines: [...channels.map((c) => `CLICKCH ${c.ch} ${c.target} ${c.wiring} ${c.onset}`), `CLICKRUN ${channels.map((c) => c.ch).join(",")} ${interval} ${duration} ${count} ${order}`],
-        run: { mode: kinds.size === 1 ? [...kinds][0] : h743Modes.click, intervalMs: interval, durationMs: duration, count, channels: channels.map(({ ch, target, wiring, onset }) => ({ ch, target, wiring, onset })) },
+        lines: [`CLICKCH ${target} ${wiring} ${onset}`, `CLICKRUN ${interval} ${duration} ${count}`],
+        run: { mode: h743ModeOf(target), intervalMs: interval, durationMs: duration, count, click: { target, wiring, onset } },
       };
     }
-    // Sends every CLICKCH line of the plan through exchange(line) -> the board's reply line, one at a time. Each
-    // reply must be CLICKCH;ch=..;target=..;wiring=..;onset=.. echoing the request. Only then are the plan's run
-    // fields committed to `run`; on any error or mismatch it throws and `run` (channels, mode, timing) is unchanged.
+    // Sends the CLICKCH line of the plan through exchange(line) -> the board's reply line. The reply must be
+    // CLICKCH;target=..;wiring=..;onset=.. echoing the request. Only then are the plan's run fields committed to
+    // `run`; on any error or mismatch it throws and `run` (closer config, mode, timing) is unchanged.
     // Returns the run command (last line) for the caller to send.
     async function h743Configure(run, plan, exchange) {
-      const lines = plan.lines.slice(0, -1);
-      for (const line of lines) {
+      for (const line of plan.lines.slice(0, -1)) {
         const reply = String(await exchange(line)).trim();
-        const [, ch, target, wiring, onset] = line.split(" ");
+        const [, target, wiring, onset] = line.split(" ");
         const f = Object.fromEntries(reply.split(";").slice(1).map((p) => { const i = p.indexOf("="); return i < 0 ? [p, ""] : [p.slice(0, i), p.slice(i + 1)]; }));
-        if (!reply.startsWith("CLICKCH;") || f.ch !== ch || f.target !== target || f.wiring !== wiring || f.onset !== onset) throw new Error(`${line}: ${reply || "응답 없음"}`);
+        if (!reply.startsWith("CLICKCH;") || f.target !== target || f.wiring !== wiring || f.onset !== onset) throw new Error(`${line}: ${reply || "응답 없음"}`);
       }
       Object.assign(run, plan.run);
       return plan.lines[plan.lines.length - 1];
@@ -499,44 +491,31 @@
     const xlatSerialOptions = { baudRate: 1000000, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none" };
     const rabbitSerialOptions = { ...xlatSerialOptions, baudRate: 921600 };
     const rabbitBridgeUrl = "http://127.0.0.1:53941";
-    // itlubs-bench v0.8 board (STM32H743, CONTROL port). Placeholder pid.codes VID/PID, see firmware/h743/src/usbd_desc.c.
+    // itlubs-bench v0.9 board (STM32H743, CONTROL port). Placeholder pid.codes VID/PID, see firmware/h743/src/usbd_desc.c.
     const h743Ids = { vid: 0x1209, pid: 0x0001 };
     // Sensor-jig run parameters (mouse-move-latch). Defaults match the owner's v0.2.43b result file.
     const h743Run = { mode: "mouse-move-latch", intervalMs: 300, durationMs: 150, count: 110, capture: "board-host", fw: "", pcStatus: "NA", env: "NA", startedAt: null };
-    // Closer channels for click/key runs (CLICKCH). target: b<n> = mouse button n, k<usage> = keyboard key usage.
+    // The closer for click/key runs (CLICKCH, J7 "클릭·키 직결"). target: b<n> = mouse button n, k<usage> = keyboard key usage.
     // wiring: how leads A (switch input/signal terminal) and B sit on the switch, see hardware/README.md 4.4.
-    const h743ChNames = ["CLICK", "SENS", "KEY1", "KEY2"];
     const h743Buttons = [["b1", "L · 버튼 1"], ["b2", "R · 버튼 2"], ["b3", "M · 버튼 3"], ["b4", "BACK · 버튼 4"], ["b5", "FWD · 버튼 5"], ["k", "키 (usage)"]];
-    const h743ChDefaults = [{ on: true, target: "b1", key: "4", wiring: "gnd" }, { on: false, target: "b2", key: "4", wiring: "gnd" }, { on: false, target: "k", key: "4", wiring: "matrix" }, { on: false, target: "k", key: "0x2C", wiring: "matrix" }];
-    // channels of the run in progress / last run: [{ ch, target, wiring, onset }] as confirmed by the board (results view, basis, CSV)
-    h743Run.channels = [];
+    // closer config of the run in progress / last run: { target, wiring, onset } as confirmed by the board (basis, CSV)
+    h743Run.click = null;
     function h743BuildChannels() {
       const opts = (list, value) => list.map(([v, label]) => `<option value="${v}"${v === value ? " selected" : ""}>${label}</option>`).join("");
-      $("h743Channels").innerHTML = `<div class="ch-row ch-head"><span>CH</span><span>TARGET</span><span>KEY USAGE</span><span>WIRING</span><span>ONSET</span></div>` + h743ChDefaults.map((c, i) => `<div class="ch-row" id="chRow${i + 1}"><label><input type="checkbox" id="chOn${i + 1}"${c.on ? " checked" : ""}> ${i + 1} ${h743ChNames[i]}</label><select id="chTarget${i + 1}" aria-label="CH${i + 1} target">${opts(h743Buttons, c.target)}</select><input id="chKey${i + 1}" value="${c.key}" maxlength="6" aria-label="CH${i + 1} key usage" placeholder="4 = A"><select id="chWiring${i + 1}" aria-label="CH${i + 1} wiring">${opts([["gnd", "GND 공통 (마우스)"], ["vcc", "VCC 공통"], ["matrix", "매트릭스 (행/열)"]], c.wiring)}</select><select id="chOnset${i + 1}" aria-label="CH${i + 1} onset">${opts([["sense", "SENSE 노드"], ["act", "명령 시각"]], "sense")}</select></div>`).join("");
-      for (let i = 1; i <= 4; i++) ["chOn", "chTarget"].forEach((id) => $(id + i).addEventListener("change", h743SyncChannels));
+      $("h743Channels").innerHTML = `<div class="ch-row ch-head"><span>TARGET</span><span>KEY USAGE</span><span>WIRING</span><span>ONSET</span></div><div class="ch-row"><select id="chTarget" aria-label="target">${opts(h743Buttons, "b1")}</select><input id="chKey" value="4" maxlength="6" aria-label="key usage" placeholder="4 = A"><select id="chWiring" aria-label="wiring">${opts([["gnd", "GND 공통 (마우스)"], ["vcc", "VCC 공통"], ["matrix", "매트릭스 (행/열)"]], "gnd")}</select><select id="chOnset" aria-label="onset">${opts([["sense", "SENSE 노드"], ["act", "명령 시각"]], "sense")}</select></div>`;
+      $("chTarget").addEventListener("change", h743SyncChannels);
       h743SyncChannels();
     }
-    function h743SyncChannels() { for (let i = 1; i <= 4; i++) { $("chRow" + i).classList.toggle("off", !$("chOn" + i).checked); $("chKey" + i).disabled = $("chTarget" + i).value !== "k"; } }
-    // enabled channels -> [{ ch, target, wiring, onset }] or null (toast) when a key usage is invalid
-    function h743ChannelConfig() {
-      const list = [];
-      for (let i = 1; i <= 4; i++) {
-        if (!$("chOn" + i).checked) continue;
-        let target = $("chTarget" + i).value;
-        if (target === "k") { const usage = Number($("chKey" + i).value.trim()); if (!Number.isInteger(usage) || usage < 4 || usage > 255) { showToast(`CH${i}: 키 usage는 4–255입니다 (예: 4 = A, 0x2C = Space).`); return null; } target = `k${usage}`; }
-        list.push({ ch: i, target, wiring: $("chWiring" + i).value, onset: $("chOnset" + i).value });
-      }
-      if (!list.length) { showToast("측정할 채널을 하나 이상 켜세요."); return null; }
-      return list;
+    function h743SyncChannels() { $("chKey").disabled = $("chTarget").value !== "k"; }
+    // closer config from the form -> { target, wiring, onset } or null (toast) when the key usage is invalid
+    function h743ClickConfig() {
+      let target = $("chTarget").value;
+      if (target === "k") { const usage = Number($("chKey").value.trim()); if (!Number.isInteger(usage) || usage < 4 || usage > 255) { showToast("키 usage는 4–255입니다 (예: 4 = A, 0x2C = Space)."); return null; } target = `k${usage}`; }
+      return { target, wiring: $("chWiring").value, onset: $("chOnset").value };
     }
     // board replies to CLICKCH (CLICKCH;... or ERR;cmd=CLICKCH;...), awaited one at a time so the 4-line command queue never overflows
     function h743AwaitReply(prefixes, timeoutMs = 1500) { return new Promise((resolve, reject) => { const waiter = { prefixes, resolve, reject }; waiter.timer = setTimeout(() => { state.h743Waiters = (state.h743Waiters || []).filter((w) => w !== waiter); reject(new Error("보드 응답이 없습니다 (CLICKCH).")); }, timeoutMs); (state.h743Waiters ||= []).push(waiter); }); }
     function h743ResolveWaiter(line) { const list = state.h743Waiters || []; const waiter = list.find((w) => w.prefixes.some((p) => line.startsWith(p))); if (!waiter) return; clearTimeout(waiter.timer); state.h743Waiters = list.filter((w) => w !== waiter); waiter.resolve(line.trim()); }
-    function h743RenderView() {
-      const view = $("h743View"); const multi = state.protocol === "h743" && h743Run.channels.length > 1;
-      const keep = view.value; view.innerHTML = `<option value="all">모든 채널</option>` + h743Run.channels.map((c) => `<option value="${c.ch}">CH${c.ch} · ${c.target}</option>`).join("");
-      view.value = multi && [...view.options].some((o) => o.value === keep) ? keep : "all"; view.hidden = !multi;
-    }
     // DUT seen by the board's USB host (DUT, DUTIF, DUTRATE and STATE lines)
     const h743Dut = { state: "off", vid: "", pid: "", speed: "", binterval: 0, periodUs: 0, poll: "binterval", ifaces: [], meanUs: 0, minUs: 0, maxUs: 0, lost: 0, resync: 0, error: "" };
     function h743Fields(line) { return Object.fromEntries(line.trim().split(";").slice(1).map((field) => { const split = field.indexOf("="); return split < 0 ? [field, ""] : [field.slice(0, split), field.slice(split + 1)]; })); }
@@ -552,7 +531,7 @@
       const ifaces = d.ifaces.map((f) => `IF${f.if} ${f.ep} mps ${f.mps} bInt ${f.binterval} ${f.proto}${f.err ? ` (사용 불가: ${ifErr[f.err] || f.err})` : f.polled === "1" ? "" : " (미사용)"}${f.xy === "1" ? " XY" : ""}${f.buttons === "1" ? " BTN" : ""}${f.keys === "1" ? " KEY" : ""}`).join("\n");
       const errText = { hub: "허브는 지원하지 않습니다", no_usable_iface: "측정할 수 있는 HID 인터페이스가 없습니다" };
       const reason = (d.error || "").split("/")[1] || "";
-      $("dutState").textContent = { off: "HS 포트가 HS HID 모드입니다 (HSMODE HOST 필요).", idle: "DUT 포트에 장치가 없습니다.", enum: "DUT 열거 중…", error: `DUT 오류: ${d.error || "?"}${errText[reason] ? ` (${errText[reason]})` : ""}${ifaces ? `\n${ifaces}` : ""}`, configured: `DUT 연결됨${d.lost ? ` · 리포트 손실 ${d.lost}` : ""}\n${ifaces}` }[d.state] || d.state;
+      $("dutState").textContent = { off: "DUT 호스트가 꺼져 있습니다 (보드를 다시 시작하세요).", idle: "DUT 포트에 장치가 없습니다.", enum: "DUT 열거 중…", error: `DUT 오류: ${d.error || "?"}${errText[reason] ? ` (${errText[reason]})` : ""}${ifaces ? `\n${ifaces}` : ""}`, configured: `DUT 연결됨${d.lost ? ` · 리포트 손실 ${d.lost}` : ""}\n${ifaces}` }[d.state] || d.state;
       if (state.protocol === "h743") $("connectedDevice").textContent = up ? `DUT ${d.vid.toUpperCase()}:${d.pid.toUpperCase()} · ${d.speed.toUpperCase()} · bInterval ${d.binterval} (${d.periodUs} µs) · board-host` : "itlubs-bench H743 · DUT 없음";
       state.device = { ...state.device, vidpid: up ? `${d.vid}:${d.pid}` : "" }; state.deviceSource = "h743";
       if (up && d.periodUs) { state.polling = { ...state.polling, configuredHz: Math.round(1000000 / d.periodUs) }; state.pollingSource = "h743"; }
@@ -588,14 +567,14 @@
         h743RenderDut(); return true;
       }
       if (line.startsWith("DUTPOLL;")) { d.poll = f.mode; h743RenderDut(); return true; }
-      return line.startsWith("HSMODE;") || line.startsWith("RUN;") || line.startsWith("RPTLOG;") || line.startsWith("CLICKCH;");
+      return line.startsWith("RUN;") || line.startsWith("RPTLOG;") || line.startsWith("CLICKCH;");
     }
     // plan for the selected measurement (h743Plan), or null (toast) when the form is invalid. Nothing is committed here.
     function h743Command() {
       const kind = $("h743Mode").value;
-      let channels = [];
-      if (kind !== "sensor") { channels = h743ChannelConfig(); if (!channels) return null; }
-      const plan = h743Plan({ kind, interval: Number($("h743Interval").value), duration: Number($("h743Duration").value), count: Number($("h743Count").value), order: $("h743Order").value, channels });
+      let click = null;
+      if (kind !== "sensor") { click = h743ClickConfig(); if (!click) return null; }
+      const plan = h743Plan({ kind, interval: Number($("h743Interval").value), duration: Number($("h743Duration").value), count: Number($("h743Count").value), click });
       if (plan.error) { showToast(plan.error); return null; }
       if (kind !== "sensor" && h743Dut.state !== "configured") showToast("DUT가 아직 열거되지 않았습니다. 결과는 FLAG 3이 됩니다.");
       return plan;
@@ -636,10 +615,10 @@
       const plan = h743Command(); if (!plan) return;
       let command;
       try {
-        // CLICKCH one line at a time; h743Run (channels, mode, timing) changes only once every CLICKCH is confirmed
+        // CLICKCH first; h743Run (closer config, mode, timing) changes only once the board confirmed it
         command = await h743Configure(h743Run, plan, async (line) => { const reply = h743AwaitReply(["CLICKCH;", "ERR;cmd=CLICKCH"]); await sendCommand(line); return reply; });
-      } catch (error) { setStatus("채널 설정 실패", `${error?.message || "CLICKCH 실패"} · 이전 채널 설정을 유지합니다.`, "error"); showToast(error?.message || "채널 설정에 실패했습니다."); return; }
-      try { h743Run.startedAt = new Date(); state.samples = []; h743RenderView(); render(); await sendCommand(command); setTriggerButton(true); showToast(`${command} 명령을 전송했습니다.`); }
+      } catch (error) { setStatus("클로저 설정 실패", `${error?.message || "CLICKCH 실패"} · 이전 설정을 유지합니다.`, "error"); showToast(error?.message || "클로저 설정에 실패했습니다."); return; }
+      try { h743Run.startedAt = new Date(); state.samples = []; render(); await sendCommand(command); setTriggerButton(true); showToast(`${command} 명령을 전송했습니다.`); }
       catch (error) { showToast(error?.message || "명령 전송에 실패했습니다."); }
     }
     async function toggleTrigger() { if (state.protocol === "h743") { if (state.triggerRunning) await h743Stop(); else await h743Start(); return; } const command = state.triggerRunning ? "STOP" : "START"; try { await sendCommand(command); setTriggerButton(command === "START"); setStatus(command === "START" ? "웹 트리거 실행 중" : "연결됨 · 수신 중", command === "START" ? "XLAT에 START 명령을 보냈습니다." : "웹 트리거를 중지했습니다.", "active"); showToast(`${command} 명령을 전송했습니다.`); } catch (error) { showToast(error?.message || "VCOM 명령 전송에 실패했습니다."); } }
@@ -811,8 +790,8 @@
     // Rows with a non-zero flag (H743: 1 = no onset edge, 2 = no DUT report, 3 = no DUT, 4 = report lost,
     // 5 = target already in that state) carry no latency. They stay in
     // state.samples and in the CSV with their flag, but never enter mean/stdev/median/MAD/effective rates or the chart.
-    // H743 multi-channel runs: the results view (stats, chart, table) shows one channel or all of them
-    function viewSamples() { const view = state.protocol !== "h743" || $("h743View").hidden ? "all" : $("h743View").value; return view === "all" ? state.samples : state.samples.filter((sample) => String(sample.ch) === view); }
+    // the samples the results view (stats, chart, table) works on
+    function viewSamples() { return state.samples; }
     // the onset basis shown: one statistic never mixes bases (h743Bases); null for samples without a basis (XLAT, Rabbit)
     function viewBasis() {
       const bases = h743BasesIn(viewSamples()); const select = $("h743Basis");
@@ -877,21 +856,21 @@
       const chart = $("chart");
       chart.querySelectorAll(".point").forEach((point) => point.remove());
       const visible = valid.slice(-100); const max = Math.max(result?.max ?? 3000, 3000);
-      visible.forEach((sample, index) => { const point = document.createElement("i"); point.className = `point ${sample.edge === "release" ? "release" : ""}`; point.style.left = `${visible.length === 1 ? 50 : 2 + index / (visible.length - 1) * 96}%`; point.style.bottom = `${Math.min(94, 4 + sample.latencyUs / max * 88)}%`; point.title = `${sample.ch ? `CH${sample.ch} ${sample.target} · ` : ""}${sample.edge.toUpperCase()} · ${formatMs(sample.latencyUs)} ms`; chart.appendChild(point); });
+      visible.forEach((sample, index) => { const point = document.createElement("i"); point.className = `point ${sample.edge === "release" ? "release" : ""}`; point.style.left = `${visible.length === 1 ? 50 : 2 + index / (visible.length - 1) * 96}%`; point.style.bottom = `${Math.min(94, 4 + sample.latencyUs / max * 88)}%`; point.title = `${sample.target ? `${sample.target} · ` : ""}${sample.edge.toUpperCase()} · ${formatMs(sample.latencyUs)} ms`; chart.appendChild(point); });
       const rows = $("sampleRows"); rows.innerHTML = "";
       if (!shown.length) { rows.innerHTML = '<tr><td class="empty-row" colspan="3">아직 측정 데이터가 없습니다.</td></tr>'; return; }
-      const pairs = h743PairRows(shown); // strict channel + index pairing, orphans kept and flagged
+      const pairs = h743PairRows(shown); // strict cycle-index pairing, orphans kept and flagged
       const flagText = { 1: "no onset", 2: "no report", 3: "no DUT", 4: "report lost", 5: "already set" };
       const basisTag = (sample) => sample.basis && sample.basis !== "motion" ? ` <small>${h743Bases[sample.basis] || sample.basis}</small>` : "";
       const cell = (sample) => (sample.flag ? `<strong>FLAG ${sample.flag}</strong> (${flagText[sample.flag] || "?"}, 통계 제외)` : `<strong>${formatMs(sample.latencyUs)} ms</strong>`) + basisTag(sample);
-      const multi = h743Run.channels.length > 1 && state.protocol === "h743"; const rowLabel = (pair, n) => { const s = pair.press || pair.release; return `${multi && s?.ch ? `CH${s.ch} ${s.target} · #${s.index}` : (s?.ch ? `#${s.index}` : `#${n}`)}${pair.orphan ? ` <strong>ORPHAN</strong> (${pair.press ? "RELEASE 없음" : "PRESS 없음"})` : ""}`; };
+      const rowLabel = (pair, n) => { const s = pair.press || pair.release; return `${s?.keyed ? `#${s.index}` : `#${n}`}${pair.orphan ? ` <strong>ORPHAN</strong> (${pair.press ? "RELEASE 없음" : "PRESS 없음"})` : ""}`; };
       pairs.slice(-10).reverse().forEach((pair, index) => { const tr = document.createElement("tr"); tr.innerHTML = `<td>${rowLabel(pair, pairs.length - index)}</td><td class="up">${pair.press ? `<span class="edge-badge">PRESS</span>${cell(pair.press)}` : "—"}</td><td class="down">${pair.release ? `<span class="edge-badge">RELEASE</span>${cell(pair.release)}` : "—"}</td>`; rows.appendChild(tr); });
     }
     function addSample(sample) { if (!state.collecting) return; state.samples.push(sample); if (sample.pollingConfiguredHz || sample.pollingSamples) { state.polling = { measuredHz: sample.pollingHz, intervalUs: sample.pollingIntervalUs, configuredHz: sample.pollingConfiguredHz, samples: sample.pollingSamples }; state.pollingSource = sample.source || state.protocol; } render(); }
     function consumeText(text) {
       state.buffer += text;
       const lines = state.buffer.split(/\r\n|\n|\r/); state.buffer = lines.pop() || "";
-      lines.forEach((line) => { if (!line.trim()) return; state.lines += 1; $("rawLine").textContent = line; if (state.protocol === "h743") { h743ResolveWaiter(line); if (line.startsWith("STATE;")) { $("deviceState").textContent = line.trim(); const fw = /fw=itlubs-bench-([^;]+)/.exec(line); if (fw) h743Run.fw = fw[1]; h743StatusLine(line); } else if (h743StatusLine(line)) { /* DUT / DUTIF / DUTRATE / RUN */ } else if (line.startsWith("DONE;")) { if (!state.h743StopTimer) setTriggerButton(false); } else if (line.trim() === "STOPPED") h743StopAcked(); else if (line.startsWith("ERR;")) showToast(line.trim()); else { const parsed = parseH743Line(line, h743Run.channels); if (parsed) addSample(parsed); } return; } if (line.trim().startsWith("STATE;")) applyStateLine(line); else { const parsed = parseXlatLine(line); if (parsed) addSample(parsed); } });
+      lines.forEach((line) => { if (!line.trim()) return; state.lines += 1; $("rawLine").textContent = line; if (state.protocol === "h743") { h743ResolveWaiter(line); if (line.startsWith("STATE;")) { $("deviceState").textContent = line.trim(); const fw = /fw=itlubs-bench-([^;]+)/.exec(line); if (fw) h743Run.fw = fw[1]; h743StatusLine(line); } else if (h743StatusLine(line)) { /* DUT / DUTIF / DUTRATE / RUN */ } else if (line.startsWith("DONE;")) { if (!state.h743StopTimer) setTriggerButton(false); } else if (line.trim() === "STOPPED") h743StopAcked(); else if (line.startsWith("ERR;")) showToast(line.trim()); else { const parsed = parseH743Line(line, h743Run.click); if (parsed) addSample(parsed); } return; } if (line.trim().startsWith("STATE;")) applyStateLine(line); else { const parsed = parseXlatLine(line); if (parsed) addSample(parsed); } });
       $("receiveCounters").textContent = `${state.bytes} bytes / ${state.lines} lines`;
     }
     function consumeRabbitBytes(value) {
@@ -946,7 +925,7 @@
         $("connectBtn").disabled = true; $("disconnectBtn").disabled = false; setTriggerButton(false); $("triggerBtn").disabled = state.protocol === "rabbit"; setRemoteControlsEnabled(state.protocol === "xlat"); setNeonEnabled(state.protocol !== "h743"); $("h743Panel").hidden = state.protocol !== "h743"; syncDbSaveButton();
         setStatus("연결됨 · 수신 중", `${deviceLabel} 데이터를 기다리는 중입니다.`, "active"); showToast(`${deviceLabel} 포트가 연결되었습니다.`);
         if (state.protocol === "rabbit") readRabbitLoop(port);
-        else { readLoop(port); if (state.protocol === "h743") { h743RenderDut(); await sendCommand("HSMODE HOST").catch(() => {}); } sendCommand("STATUS").catch(() => {}); state.statusTimer = setInterval(() => { if (!state.port?.writable?.locked) sendCommand("STATUS").catch(() => {}); }, 1000); }
+        else { readLoop(port); if (state.protocol === "h743") h743RenderDut(); sendCommand("STATUS").catch(() => {}); state.statusTimer = setInterval(() => { if (!state.port?.writable?.locked) sendCommand("STATUS").catch(() => {}); }, 1000); }
       } catch (error) { setStatus("연결 실패", error?.message || "포트가 열리지 않았습니다."); showToast("포트 선택 또는 연결에 실패했습니다."); }
     }
     async function disconnect() { const port = state.port; clearInterval(state.statusTimer); state.statusTimer = null; h743ClearStopWait(); if (state.neon.running && state.protocol === "rabbit-native") await fetch(`${rabbitBridgeUrl}/stop`, { method: "POST" }).catch(() => {}); else if (state.neon.running && state.protocol === "rabbit") await sendRabbitEdge(false).catch(() => {}); else if (state.triggerRunning || state.neon.running) await sendCommand("STOP").catch(() => {}); state.neon.running = false; state.port = null; await state.reader?.cancel().catch(() => {}); await port?.close?.().catch(() => {}); state.reader = null; $("connectBtn").disabled = false; $("disconnectBtn").disabled = true; $("deviceName").textContent = "장치를 선택하세요"; $("deviceId").textContent = "Web Serial 대기 중"; $("connectedDevice").textContent = "연결 기기 대기 중"; setTriggerButton(false); setRemoteControlsEnabled(false); setNeonEnabled(false); $("h743Panel").hidden = true; setStatus("연결 해제", "장치 포트를 다시 선택할 수 있습니다."); }
@@ -1017,9 +996,8 @@
     window.addEventListener("keyup", blockMeasuredKey, true);
     window.addEventListener("keydown", (event) => { if (state.neon.trigger && state.port && !state.neon.running && !event.repeat && (event.target === document.body || event.target === document.documentElement)) runNeonTest(); });
     h743BuildChannels();
-    $("h743View").addEventListener("change", render);
     $("h743Basis").addEventListener("change", render);
-    $("h743Mode").addEventListener("change", (event) => { const sensor = event.target.value === "sensor"; $("h743Channels").hidden = sensor; $("h743ChHint").hidden = sensor; $("h743Order").disabled = sensor; if (!sensor) { $("h743Interval").value = "100"; $("h743Duration").value = "40"; $("h743Count").value = "200"; } else { $("h743Interval").value = "300"; $("h743Duration").value = "150"; $("h743Count").value = "110"; } });
+    $("h743Mode").addEventListener("change", (event) => { const sensor = event.target.value === "sensor"; $("h743Channels").hidden = sensor; $("h743ChHint").hidden = sensor; if (!sensor) { $("h743Interval").value = "100"; $("h743Duration").value = "40"; $("h743Count").value = "200"; } else { $("h743Interval").value = "300"; $("h743Duration").value = "150"; $("h743Count").value = "110"; } });
     $("h743Mode").dispatchEvent(new Event("change"));
     $("h743Poll").addEventListener("change", (event) => { if (state.protocol === "h743" && state.port) sendCommand(`DUTPOLL ${event.target.value}`).catch((error) => showToast(error?.message || "명령 전송에 실패했습니다.")); });
     window.addEventListener("beforeunload", () => { clearInterval(state.statusTimer); state.reader?.cancel().catch(() => {}); });

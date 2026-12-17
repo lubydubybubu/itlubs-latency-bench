@@ -1,6 +1,6 @@
 /**
   ******************************************************************************
-  * @file    stm32h7xx_hal_conf.h (itlubs-bench v0.8, from the CubeH7 template)
+  * @file    stm32h7xx_hal_conf.h (itlubs-bench v0.9, from the CubeH7 template)
   * @author  MCD Application Team
   * @brief   HAL configuration template file.
   *          This file should be copied to the application folder and renamed

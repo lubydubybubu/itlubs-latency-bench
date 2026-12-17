@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Route itlubs-bench.kicad_pcb (v0.8).
+"""Route itlubs-bench.kicad_pcb (v0.9).
 
 1. Hand-placed (scripted) critical routes, locked:
-   - USB HS pairs PHY -> FSUSB42 -> ESD -> HS HID USB-C / DUT USB-A, and the
-     CONTROL FS pair MCU -> ESD -> USB-C: 0.28 mm / 0.17 mm gap (90 ohm diff on
-     L1 over the L2 GND plane), with the USB-C A/B pad jumpers behind the pads.
-   - GND return vias next to every pair via.
-2. Everything else: Freerouting (Specctra DSN/SES round trip), then
-3. ULPI length matching (tune_ulpi.py), GND pours on F.Cu/B.Cu, stitching vias,
-   zone fill.
+   - USB HS pair PHY -> ESD -> DUT USB-A, and the CONTROL FS pair MCU -> ESD -> USB-C:
+     0.28 mm / 0.17 mm gap (90 ohm diff on L1 over the L2 GND plane), with the USB-C A/B
+     pad jumpers behind the pads.
+   - GND return vias next to every pair via; the solenoid 1.0 mm loop.
+   - ULPI: the v0.8 routing (tools/ulpi_v08.json, passed check_ulpi.py) laid back around the
+     MCU / PHY core, which build_pcb.py keeps in its v0.8 relative placement (copy_ulpi()).
+2. Everything else: Freerouting (Specctra DSN/SES round trip).  Then repair_route.py,
+   finish_pcb.py (pours, stitching, silk), review_fixes.py.
 
 usage: python3 tools/route_pcb.py [--prerouted-only] [--freerouting JAR]
 """
@@ -138,60 +139,28 @@ def esd_split(r, ref, dp, dm, x_in, x_out, yc):
 
 def preroute(board):
     r = R(board)
-    # ---------------------------------------------------------------- R1: PHY -> FSUSB42 (polarity swap)
-    dp7, dm8 = r.pad("U8", "7"), r.pad("U8", "8")        # (48.25, 54.94), (48.75, 54.94)
+    # ---------------------------------------------------------------- R1: PHY -> ESD U5 -> DUT USB-A (J6)
+    # USB3300 D+ (pin 7) is west of D- (pin 8) on the pad row facing south; heading east to J6,
+    # D+ must end up north (J6 pin 3 is above pin 2): D+ drops to B.Cu once and crosses under D-
+    dp7, dm8 = r.pad("U8", "7"), r.pad("U8", "8")
     x_dm = dm8[0]
     x_dp = x_dm + 2 * H
     y_join = dp7[1] + 4.31
     v1 = (dp7[0] - 0.65, dp7[1] + 1.61)
     v2 = (v1[0] + 2.15, v1[1] + 2.15)
-    r.poly([dp7, (dp7[0], v1[1] - 0.65), v1], "/USB/PHY_DP")
-    r.via(v1, "/USB/PHY_DP")
-    r.track(v1, v2, "/USB/PHY_DP", layer=pcbnew.B_Cu)
-    r.via(v2, "/USB/PHY_DP")
-    r.poly([v2, (x_dp, v2[1] + (v2[0] - x_dp)), (x_dp, y_join)], "/USB/PHY_DP")
-    r.track(dm8, (x_dm, y_join), "/USB/PHY_DM")
-    u3, u4 = r.pad("U7", "3"), r.pad("U7", "4")
-    yc = (u3[1] + u4[1]) / 2
+    r.poly([dp7, (dp7[0], v1[1] - 0.65), v1], "/USB/DUT_DP")
+    r.via(v1, "/USB/DUT_DP")
+    r.track(v1, v2, "/USB/DUT_DP", layer=pcbnew.B_Cu)
+    r.via(v2, "/USB/DUT_DP")
+    r.poly([v2, (x_dp, v2[1] + (v2[0] - x_dp)), (x_dp, y_join)], "/USB/DUT_DP")
+    r.track(dm8, (x_dm, y_join), "/USB/DUT_DM")
+    yt = r.pad("U5", "2")[1]                 # pair centre at the ESD (and at J6 pins 3 / 2)
     xc = (x_dm + x_dp) / 2
-    x_end = u3[0] - 0.5
-    lp, ln = pair(r, [(xc, y_join), (xc, yc - 1.25), (xc + 1.25, yc), (x_end, yc)],
-                  "/USB/PHY_DP", "/USB/PHY_DM", p_left=True)
-    r.track(lp[-1], u3, "/USB/PHY_DP")
-    r.track(ln[-1], u4, "/USB/PHY_DM")
+    u5c = r.pad("U5", "1")[0] + 1.14
+    x_in = u5c - 3.2
+    pair(r, [(xc, y_join), (xc, yt - 1.25), (xc + 1.25, yt), (x_in, yt)], "/USB/DUT_DP", "/USB/DUT_DM", p_left=True)
     for g in ((v1[0], v1[1] + 1.45), (v2[0] + 0.95, v2[1] - 0.6)):
         r.via(g, "GND")
-
-    # ---------------------------------------------------------------- R2: FSUSB42 HSD1 -> ESD U4 -> HS HID USB-C (J5)
-    p7, p6 = r.pad("U7", "7"), r.pad("U7", "6")
-    yc = (p7[1] + p6[1]) / 2
-    x0 = p7[0] + 0.5
-    r.track(p7, (x0, yc - H), "/USB/HID_DP")
-    r.track(p6, (x0, yc + H), "/USB/HID_DM")
-    u4c = r.pad("U4", "1")[0] + 1.14
-    x_in, x_out = u4c - 3.5, u4c + 3.2
-    r.track((x0, yc - H), (x_in, yc - H), "/USB/HID_DP")
-    r.track((x0, yc + H), (x_in, yc + H), "/USB/HID_DM")
-    esd_split(r, "U4", "/USB/HID_DP", "/USB/HID_DM", x_in, x_out, yc)
-    b6, a7 = r.pad("J5", "B6"), r.pad("J5", "A7")
-    r.track((x_out, yc - H), (b6[0] - 0.8, yc - H), "/USB/HID_DP")
-    r.track((x_out, yc + H), (a7[0] - 0.8, yc + H), "/USB/HID_DM")
-    r.track((b6[0] - 0.8, yc - H), b6, "/USB/HID_DP")
-    r.track((a7[0] - 0.8, yc + H), a7, "/USB/HID_DM")
-    usbc_jumpers(r, "J5", "/USB/HID_DP", "/USB/HID_DM", b6[0] + 1.14, b6[0] + 1.94)
-
-    # ---------------------------------------------------------------- R3: FSUSB42 HSD2 -> ESD U5 -> DUT USB-A (J6)
-    p9, p8 = r.pad("U7", "9"), r.pad("U7", "8")
-    yc = (p9[1] + p8[1]) / 2
-    x0 = p9[0] + 0.5
-    r.track(p9, (x0, yc - H), "/USB/DUT_DP")
-    r.track(p8, (x0, yc + H), "/USB/DUT_DM")
-    xv = 67.05
-    u5c = r.pad("U5", "1")[0] + 1.14
-    yt = (r.pad("U5", "1")[1] + r.pad("U5", "3")[1]) / 2
-    x_in = u5c - 3.2
-    lp, ln = pair(r, [(x0, yc), (xv - 1.3, yc), (xv, yc - 1.3), (xv, yt + 1.5), (xv + 1.5, yt), (x_in, yt)],
-                  "/USB/DUT_DP", "/USB/DUT_DM", p_left=True)
     jp3, jp2 = r.pad("J6", "3"), r.pad("J6", "2")
     x_out = u5c + 2.4
     esd_split(r, "U5", "/USB/DUT_DP", "/USB/DUT_DM", x_in, x_out, yt)
@@ -221,8 +190,8 @@ def preroute(board):
     # ---------------------------------------------------------------- solenoid power loop (1.0 mm, F.Cu)
     S = "/Solenoid driver/"
     WH = 1.0
-    j15, f3a, f3b = r.pad("J15", "1"), r.pad("F3", "1"), r.pad("F3", "2")
-    r.poly([j15, (f3a[0] - 1.5, j15[1]), (f3a[0] - 0.5, f3a[1]), f3a], S + "SOL_VIN", w=WH)
+    # F3 pin 1 is fed from +12V (J1 jack); that trunk is left to the router (HighCurrent, 1.0 mm)
+    f3b = r.pad("F3", "2")
     r.track(f3b, r.pad("D16", "2"), S + "SOL_F", w=WH)
     k16, t17 = r.pad("D16", "1"), r.pad("D17", "1")
     r.track(k16, t17, S + "SOL_12V", w=WH)
@@ -252,15 +221,6 @@ def preroute(board):
     g4, r65 = r.pad("Q1", "4"), r.pad("R65", "1")
     xg = g4[0] + 2.36
     r.poly([g4, (xg, g4[1]), (xg, r65[1]), r65], S + "SOL_GATE", w=0.3)
-
-    # ---------------------------------------------------------------- HS HID USB-C VBUS pads (A4/B9 and B4/A9)
-    for ref, net in (("J5", "/USB/VBUS_HID"),):
-        pa, pb = r.pad(ref, "A4"), r.pad(ref, "B4")
-        x = pa[0] - 1.25
-        for p in (pa, pb):
-            r.track(p, (x, p[1]), net, w=0.3)
-            r.via((x, p[1]), net, size=VIA_F)
-        r.track((x, pa[1]), (x, pb[1]), net, w=0.3, layer=pcbnew.B_Cu)
 
     # ---------------------------------------------------------------- USB3300 exposed pad: GND vias to In1
     fp = board.FindFootprintByReference("U8")
@@ -588,7 +548,7 @@ def anchor_links(board):
     # USB-C CC pull-downs -> connector CC pins (between VBUS and the D+/D- jumpers)
     for fp in board.GetFootprints():
         if fp.GetReference().startswith("R") and any("_CC" in p.GetNetname() for p in fp.Pads()):
-            for j in ("J4", "J5"):
+            for j in ("J4",):
                 if any(p.GetNetname() == q.GetNetname() for p in fp.Pads()
                        for q in board.FindFootprintByReference(j).Pads()):
                     pairs.insert(0, (fp.GetReference(), j))
@@ -709,7 +669,7 @@ def short_links(board, maxlen=5.0, failed=()):
         if pi["net"] and not pi["net"].startswith("unconnected") and pi["smd"]:
             bynet.setdefault(pi["net"], []).append(pi)
     n_added = 0
-    skip = ("/USB/PHY_D", "/USB/HID_D", "/USB/DUT_D", "CTL_D")
+    skip = ("/USB/DUT_D", "CTL_D")
     for net, plist in bynet.items():
         if net.startswith(skip):
             continue
@@ -784,7 +744,7 @@ def freeroute(board, jar, passes, workdir, only=None):
 
 # stage 1: the ULPI bus (with the PHY clock / bias / CPEN nets) and the DUT VBUS, routed while the
 # space between MCU and PHY is still free
-STAGE1 = ("ULPI_", "/USB/ULPI_", "/USB/VBUS_DUT")
+STAGE1 = ("ULPI_RST", "/USB/ULPI_", "/USB/VBUS_DUT")
 # PHY crystal / bias nets are already complete from phy_left(); routing them again in stage 1
 # lays a second, crossing copy over the fixed wires
 STAGE1_SKIP = ("/USB/ULPI_XI", "/USB/ULPI_XO", "/USB/ULPI_RBIAS")
@@ -809,9 +769,43 @@ def freeroute_stage1(board, jar, passes, workdir, prefixes=STAGE1):
     return n
 
 
+def copy_ulpi(board):
+    """Lay the v0.8 ULPI routing (tools/ulpi_v08.json, relative to the U2 origin) back on the
+    board.  build_pcb.py keeps U2, U8 and their decoupling in the v0.8 relative placement, so
+    every segment lands on the same pads as in v0.8 (the run that passed check_ulpi.py)."""
+    import json
+    d = json.load(open(os.path.join(HERE, "ulpi_v08.json")))
+    u = board.FindFootprintByReference("U2").GetPosition()
+    ux, uy = pcbnew.ToMM(u.x), pcbnew.ToMM(u.y)
+    layer = {"F.Cu": pcbnew.F_Cu, "B.Cu": pcbnew.B_Cu}
+    n = 0
+    for net, x0, y0, x1, y1, w, lay in d["segments"]:
+        t = pcbnew.PCB_TRACK(board)
+        t.SetStart(pcbnew.VECTOR2I(mm(ux + x0), mm(uy + y0)))
+        t.SetEnd(pcbnew.VECTOR2I(mm(ux + x1), mm(uy + y1)))
+        t.SetWidth(mm(w))
+        t.SetLayer(layer[lay])
+        t.SetNet(board.FindNet(net))
+        t.SetLocked(True)
+        board.Add(t)
+        n += 1
+    for net, x, y, dia, drill in d["vias"]:
+        v = pcbnew.PCB_VIA(board)
+        v.SetPosition(pcbnew.VECTOR2I(mm(ux + x), mm(uy + y)))
+        v.SetWidth(mm(dia))
+        v.SetDrill(mm(drill))
+        v.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+        v.SetNet(board.FindNet(net))
+        v.SetLocked(True)
+        board.Add(v)
+        n += 1
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prerouted-only", action="store_true")
+    ap.add_argument("--stage1", action="store_true", help="route the PHY nets (VBUS_DUT, CPEN, RST) alone first")
     ap.add_argument("--freerouting", default=os.path.expanduser("~/tools/freerouting-1.9.0.jar"))
     ap.add_argument("--passes", type=int, default=40)
     ap.add_argument("--workdir", default=os.environ.get("TMPDIR", "/tmp"))
@@ -819,6 +813,7 @@ def main():
     board = pcbnew.LoadBoard(PCB)
     n = preroute(board)
     print(f"pre-routed {n} segments")
+    print(f"ULPI (v0.8 routing) items: {copy_ulpi(board)}")
     print(f"escape vias: {escape_vias(board)}")
     na, joined = anchor_links(board)
     print(f"anchored pin links: {na}")
@@ -830,10 +825,11 @@ def main():
     if args.prerouted_only:
         return
     board = pcbnew.LoadBoard(PCB)
-    print(f"stage 1 (ULPI / PHY) items: {freeroute_stage1(board, args.freerouting, args.passes, args.workdir)}")
-    save_board(board, PCB)
-    print(f"duplicate / crossing segments removed: {dedupe_segments(PCB)}")
-    board = pcbnew.LoadBoard(PCB)
+    if args.stage1:
+        print(f"stage 1 (PHY nets) items: {freeroute_stage1(board, args.freerouting, args.passes, args.workdir)}")
+        save_board(board, PCB)
+        print(f"duplicate / crossing segments removed: {dedupe_segments(PCB)}")
+        board = pcbnew.LoadBoard(PCB)
     freeroute(board, args.freerouting, args.passes, args.workdir)
     pcbnew.ZONE_FILLER(board).Fill(board.Zones())
     save_board(board, PCB)

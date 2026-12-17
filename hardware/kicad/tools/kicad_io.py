@@ -6,6 +6,10 @@ byte for byte after every save done by the scripts in this directory."""
 import os
 import re
 
+# Board outline (rev C / v0.9): board-local mm = KiCad mm - (OX, OY); W x H from the top-left corner.
+OX, OY = 100.0, 70.0
+W, H = 84.0, 72.0
+
 
 def save_board(board, path):
     pro = os.path.splitext(path)[0] + ".kicad_pro"

@@ -13,30 +13,31 @@ import pcbnew
 HERE = os.path.dirname(os.path.abspath(__file__))
 KDIR = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from kicad_io import save_board  # noqa: E402
+from kicad_io import H, OX, OY, W, save_board  # noqa: E402
 
 PCB = os.path.join(KDIR, "itlubs-bench.kicad_pcb")
-OX, OY, W, H = 100.0, 70.0, 100.0, 100.0
 mm = pcbnew.FromMM
 tomm = pcbnew.ToMM
 T = pcbnew.ToMM
 
-# Silk labels for connectors and jumpers: ref -> (text, dx, dy, rot) relative to footprint origin.
+# Silk labels for connectors and jumpers: ref -> (text, dx, dy, rot) relative to the footprint
+# origin; "ref/n" -> relative to pad n of that part (pin-by-pin labels).
 LABELS = {
-    "J1": ("12V (EM)", 6.0, 8.5, 0), "J15": ("SOL12V + GND", 12.5, -2.5, 90),
-    "J16": ("SOL OUT +12V SW", 12.5, -2.5, 90), "J14": ("EM OUT  NO GND CLIP", 12.5, -2.5, 90),
-    "J7": ("CLICK  A B", -2.6, -6.6, 0), "J8": ("SENS  A B", -2.6, -6.6, 0),
-    "J9": ("KEY1  A B", -2.6, -6.6, 0), "J10": ("KEY2  A B", -2.6, -6.6, 0),
-    "JP6": ("B=GND", 0.0, -2.2, 0), "JP7": ("B=GND", 0.0, -2.2, 0),
-    "JP8": ("B=GND", 0.0, -2.2, 0), "JP9": ("B=GND", 0.0, -2.2, 0),
-    "J11": ("CONTACT SIG GND", 2.5, 6.6, 0), "J12": ("PC IN SIG GND", 2.5, 6.6, 0),
-    "J13": ("MOTION SIG GND", 1.27, 3.2, 0), "J4": ("CONTROL", -9.0, -6.2, 0), "J5": ("HS HID", -9.0, 6.3, 0),
-    "J6": ("DUT", -3.0, -6.5, 0), "J2": ("SWD", 0.0, -3.8, 0), "J3": ("MARKER", 1.3, -2.2, 0),
-    "J3/1": ("OUT", -2.8, 0.0, 0), "J3/2": ("GND", -2.8, 2.54, 0),
-    "JP1": ("3V3 VSW 5V", 2.5, 2.4, 0), "JP2": ("PU", 0.0, 3.5, 0), "JP3": ("PU", 0.0, 3.5, 0),
-    "JP4": ("SOL<-12V", 1.3, -2.2, 0), "JP5": ("SLOW DECAY", 1.3, 2.4, 0),
+    # pin labels (ref/pad): next to the pin, within 1.2 mm of the spot given; optional 5th = size
+    "J7/1": ("A", 0.0, -5.9, 0, 0.9), "J7/2": ("B", 0.0, -5.9, 0, 0.9),
+    "J8/2": ("SIG", 0.0, -5.9, 0, 0.9), "J8/1": ("GND", 0.0, -5.9, 0, 0.9),
+    "J17/1": ("A", 0.0, 1.9, 0, 0.8), "J17/3": ("MOT", 0.0, 1.9, 0, 0.8), "J17/5": ("SOL", 0.0, 1.9, 0, 0.8),
+    "J17/7": ("MRK", 0.0, 1.9, 0, 0.8),
+    "J13/1": ("MOTION", 0.0, -2.0, 0, 0.8), "J13/2": ("GND", 0.0, 2.0, 0, 0.8),
+    "J3/1": ("OUT", 0.0, -2.0, 0, 0.8), "J3/2": ("GND", 0.0, 2.0, 0, 0.8),
+    # names and jumper legends: near the spot given (searched within 4 mm). Connectors with a
+    # Korean label (KLABELS) carry only the English short name where it adds something.
+    "J16": ("SOL OUT", 8.0, -2.54, 90), "J14": ("EM OUT", 8.0, -2.54, 90),
+    "JP6": ("B=GND", 0.0, -2.6, 0), "TP3": ("GND", 0.0, -2.4, 0),
+    "J2": ("SWD", -2.6, 1.3, 90),
+    "JP1": ("3V3 VSW 5V", 2.54, 2.6, 0), "JP5": ("SLOW", 1.27, 2.6, 0, 0.8),
 }
-TITLE = ("itlubs-bench v0.8", 84.0, 77.0)
+TITLE = ("itlubs-bench v0.9", W / 2, H - 2.0)
 
 # What each user-wired connector is for, in Korean (owner request), next to the English name /
 # pin-polarity label above.  TrueType face (KiCad 9 renders it to outlines in the Gerbers, so the
@@ -45,17 +46,15 @@ TITLE = ("itlubs-bench v0.8", 84.0, 77.0)
 KFONT = "Noto Sans CJK KR"
 KSIZE = 1.2          # mm em size: Hangul glyphs about 1.05 mm tall
 KLABELS = {
-    "J7": "마우스 클릭 직결", "J8": "마우스 버튼2 직결", "J9": "키보드 키1 직결", "J10": "키보드 키2 직결",
-    "J13": "센서 MOTION 9번 / GND 3번", "J11": "스위치 접점 감지 입력", "J12": "외부 기준 입력 (포토다이오드)",
-    "J14": "전자석(EM) 출력", "J15": "솔레노이드 12V 전원", "J16": "솔레노이드 출력",
-    "J3": "마커 출력 (로직 분석기)", "J1": "12V 전원 (EM용)",
-    "J4": "PC 연결 (웹, 전원)", "J5": "PC HID 출력", "J6": "측정 장비(DUT)",
+    "J1": "12V 전원 (솔레노이드·EM, 3A 이상)", "J16": "솔레노이드 출력", "J14": "전자석(EM) 출력",
+    "J7": "클릭·키 직결", "J8": "오실로스코프 (SIG GND)", "J17": "스코프 선택 (점퍼 1개)",
+    "J13": ("센서 입력", 1.0), "J3": ("마커", 1.0), "J4": "PC 연결 (웹, 전원)", "J6": "측정 장비(DUT)",
+    "TP3": ("프로브 GND", 1.0),
 }
 # fixed spots tried first (dx, dy from the footprint origin, F.SilkS, rot 0)
-KPOS = {}
-# front spots the search finds for these sit between two channels and read as the neighbour's
-# label: put them on the back, under their own terminal
-KBACK = {"J8", "J9"}
+KPOS = {"J13": (0.6, 6.3), "J3": (0.0, 6.3), "TP3": (0.0, 3.6)}    # under each header, below its GND pin label
+# labels that go on the back, under their own connector
+KBACK = set()
 
 
 def board_rect(bb):
@@ -196,13 +195,14 @@ def kor_labels(board, taken, pads, courts):
               if p.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH)]
     out = {}
     for ref, s in KLABELS.items():
+        s, ks = (s, KSIZE) if isinstance(s, str) else s
         fp = board.FindFootprintByReference(ref)
         c = courts[ref]
         cx, cy = (c[0] + c[2]) / 2, (c[1] + c[3]) / 2
         t = pcbnew.PCB_TEXT(board)
         t.SetText(s)
         t.SetFont(font)
-        t.SetTextSize(pcbnew.VECTOR2I(mm(KSIZE), mm(KSIZE)))
+        t.SetTextSize(pcbnew.VECTOR2I(mm(ks), mm(ks)))
         t.SetTextThickness(mm(0.15))
         board.Add(t)
 
@@ -215,34 +215,51 @@ def kor_labels(board, taken, pads, courts):
             # the Hangul glyphs themselves stay within one em around the anchor
             r = board_rect(t.GetBoundingBox())
             if rot == 0:
-                return (r[0], y - 0.55 * KSIZE, r[2], y + 0.55 * KSIZE)
-            return (x - 0.55 * KSIZE, r[1], x + 0.55 * KSIZE, r[3])
+                return (r[0], y - 0.55 * ks, r[2], y + 0.55 * ks)
+            return (x - 0.55 * ks, r[1], x + 0.55 * ks, r[3])
 
         def inside(r):
             return r[0] >= 0.5 and r[1] >= 0.5 and r[2] <= W - 0.5 and r[3] <= H - 0.5
 
-        cands = []
-        for d in (0.3, 0.8, 1.4, 2.0, 2.8):
-            for rot in (0, 90):
-                # the text's half extents at this rotation
-                r0 = at(pcbnew.F_SilkS, 0, 0, rot)
-                hw, hh = (r0[2] - r0[0]) / 2, (r0[3] - r0[1]) / 2
-                for sh in (0.0, -0.5, 0.5, -1.0, 1.0):
-                    cands += [(rot, cx + sh * (c[2] - c[0]) / 2, c[1] - d - hh), (rot, cx + sh * (c[2] - c[0]) / 2, c[3] + d + hh),
-                              (rot, c[0] - d - hw, cy + sh * (c[3] - c[1]) / 2), (rot, c[2] + d + hw, cy + sh * (c[3] - c[1]) / 2)]
         done = None
         if ref in KPOS:
             p0 = fp.GetPosition()
-            cands.insert(0, (0, T(p0.x) - OX + KPOS[ref][0], T(p0.y) - OY + KPOS[ref][1]))
-        for rot, x, y in ([] if ref in KBACK else cands):
-            r = at(pcbnew.F_SilkS, x, y, rot)
-            if not inside(r) or any(overlap(r, p, 0.2) for p in pads) or any(overlap(r, q, 0.15) for q in taken):
-                continue
-            if any(overlap(r, cc, 0.1) for cc in courts.values()):
-                continue
-            done = ("F", x, y, rot)
-            taken.append(r)
-            break
+            x, y = T(p0.x) - OX + KPOS[ref][0], T(p0.y) - OY + KPOS[ref][1]
+            r = at(pcbnew.F_SilkS, x, y, 0)
+            if inside(r) and not any(overlap(r, q, 0.2) for q in pads) and not any(overlap(r, q, 0.15) for q in taken) \
+                    and not any(overlap(r, cc, 0.1) for cc in courts.values()):
+                done = ("F", x, y, 0)
+                taken.append(r)
+            else:
+                why = [q for q in pads if overlap(r, q, 0.2)] + [q for q in taken if overlap(r, q, 0.15)] \
+                    + [k for k, cc in courts.items() if overlap(r, cc, 0.1)]
+                print(f"  NOTE: KPOS spot for {ref} not clear ({r}, {why[:3]}), searching")
+        # front: the clear spot nearest to the connector's courtyard (gap between the boxes),
+        # horizontal text preferred, within 10 mm
+        best = None
+        for rot in (0, 90):
+            if done:
+                break
+            r0 = at(pcbnew.F_SilkS, 0, 0, rot)
+            reach = (c[0] - 10, c[1] - 10, c[2] + 10, c[3] + 10)
+            # obstacles anywhere the text can reach from a spot in `reach`
+            ext = (reach[0] + r0[0] - 0.5, reach[1] + r0[1] - 0.5, reach[2] + r0[2] + 0.5, reach[3] + r0[3] + 0.5)
+            obst = [q for q in pads if overlap(q, ext)] + [q for q in taken if overlap(q, ext)]
+            obst_c = [cc for cc in courts.values() if overlap(cc, ext)]
+            for i in range(int((reach[2] - reach[0]) / 0.25) + 1):
+                x = reach[0] + 0.25 * i
+                for j in range(int((reach[3] - reach[1]) / 0.25) + 1):
+                    y = reach[1] + 0.25 * j
+                    r = (r0[0] + x, r0[1] + y, r0[2] + x, r0[3] + y)
+                    gap = max(c[0] - r[2], r[0] - c[2], 0) + max(c[1] - r[3], r[1] - c[3], 0) + (0.6 if rot else 0)
+                    if best and gap >= best[0]:
+                        continue
+                    if not inside(r) or any(overlap(r, q, 0.2) for q in obst) or any(overlap(r, cc, 0.1) for cc in obst_c):
+                        continue
+                    best = (gap, x, y, rot, r)
+        if not done and best and best[0] <= 10:
+            done = ("F", best[1], best[2], best[3])
+            taken.append(best[4])
         if done is None:
             rot0 = 90 if (c[3] - c[1]) > (c[2] - c[0]) else 0
             # the connector's long direction first, at any distance, before turning the text
@@ -282,29 +299,62 @@ def silk(board):
     courts = {fp.GetReference(): board_rect(fp.GetCourtyard(pcbnew.F_CrtYd).BBox())
               for fp in board.GetFootprints() if fp.GetCourtyard(pcbnew.F_CrtYd).OutlineCount()}
 
-    def text(s, x, y, rot, size=1.0):
+    def text(s, x, y, rot, size=1.0, search=0.0):
+        """F.SilkS text at (x, y), or (search > 0) the nearest spot within `search` mm that is
+        clear of pads, courtyards (no label under a part) and other text; None if there is none"""
         t = pcbnew.PCB_TEXT(board)
         t.SetText(s)
         t.SetLayer(pcbnew.F_SilkS)
+        if any("\uac00" <= ch <= "\ud7a3" for ch in s):     # Hangul: the same TrueType face
+            t.SetFont(cjk_font())
         t.SetTextSize(pcbnew.VECTOR2I(mm(size), mm(size)))
         t.SetTextThickness(mm(0.15))
-        t.SetPosition(pcbnew.VECTOR2I(mm(OX + x), mm(OY + y)))
         t.SetTextAngleDegrees(rot)
         board.Add(t)
-        taken.append(board_rect(t.GetBoundingBox()))
+        spots = [(x, y)]
+        k, step = 1, (0.1 if search <= 1.5 else 0.25)
+        while search and k * step <= search:
+            spots += [(x + k * step * math.cos(math.pi * i / 8), y + k * step * math.sin(math.pi * i / 8)) for i in range(16)]
+            k += 1
+        for (qx, qy) in spots:
+            t.SetPosition(pcbnew.VECTOR2I(mm(OX + qx), mm(OY + qy)))
+            # the glyphs: KiCad's box adds the line spacing across the text (0.8 mm text -> 1.46 mm)
+            r = board_rect(t.GetBoundingBox())
+            g = 0.5 * size + 0.15
+            r = (r[0], qy - g, r[2], qy + g) if rot % 180 == 0 else (qx - g, r[1], qx + g, r[3])
+            if not search or (r[0] >= 0.5 and r[1] >= 0.5 and r[2] <= W - 0.5 and r[3] <= H - 0.5
+                              and not any(overlap(r, q, 0.2) for q in pads)
+                              and not any(overlap(r, q, 0.15) for q in taken)
+                              and not any(overlap(r, q, 0.1) for q in courts.values())):
+                taken.append(r)
+                return (qx, qy)
+        board.Remove(t)
+        _KEEP.append(t)
+        return None
 
-    for ref, (s, dx, dy, rot) in LABELS.items():
+    def label_at(ref, dx, dy):
         fp = board.FindFootprintByReference(ref.split("/")[0])
         p = fp.GetPosition()
-        text(s, tomm(p.x) - OX + dx, tomm(p.y) - OY + dy, rot)
-    # title on the back: on the front it sat under the J8 terminal body
+        if "/" in ref:
+            p = [q for q in fp.Pads() if q.GetNumber() == ref.split("/")[1]][0].GetPosition()
+        return tomm(p.x) - OX + dx, tomm(p.y) - OY + dy
+
+    # pin labels first (next to their pins), then the Korean connector labels, then the English
+    # connector names near their preferred spots; nothing goes on a pad, under a part or on text
+    for ref, (s, dx, dy, rot, *size) in LABELS.items():
+        if "/" in ref and text(s, *label_at(ref, dx, dy), rot, *size, search=1.2) is None:
+            raise SystemExit(f"no room for the {ref} pin label {s!r}")
+    for ref, (side, x, y, rot) in sorted(kor_labels(board, taken, pads, courts).items()):
+        print(f"  label {ref}: {side}.SilkS ({x:.1f}, {y:.1f}) rot {rot}")
+    for ref, (s, dx, dy, rot, *size) in LABELS.items():
+        if "/" not in ref and text(s, *label_at(ref, dx, dy), rot, *size, search=4.0) is None:
+            print(f"  NOTE: no clear spot for the {ref} name {s!r} (the Korean label names it)")
+    # board name and revision on the back
     text(TITLE[0], TITLE[1], TITLE[2], 0, 1.2)
     title = [d for d in board.GetDrawings() if d.GetClass() == "PCB_TEXT" and d.GetText() == TITLE[0]][0]
     title.SetLayer(pcbnew.B_SilkS)
     title.SetMirrored(True)
     taken.pop()
-    for ref, (side, x, y, rot) in sorted(kor_labels(board, taken, pads, courts).items()):
-        print(f"  label {ref}: {side}.SilkS ({x:.1f}, {y:.1f}) rot {rot}")
 
     placed = hidden = 0
     for fp in sorted(board.GetFootprints(), key=lambda f: f.GetReference()):
@@ -382,7 +432,7 @@ def main(path=PCB):
 
 def silk_only(path=PCB):
     """labels and reference designators only (pours, stitching and routing untouched): for a
-    board that was edited after the full finish pass (closer_terminals.py)"""
+    board that was edited after the full finish pass"""
     board = pcbnew.LoadBoard(path)
     placed, hidden = silk(board)
     print(f"silk refs placed {placed}, fab-only {hidden}")

@@ -2,14 +2,11 @@
 #include <stdint.h>
 
 enum ev_kind {
-    EV_SENSE,   /* closer node edge (ch 0..3) */
+    EV_SENSE,   /* closer node A edge (SENSE1) */
     EV_MOTION,  /* mouse sensor MOTION line edge (jig) */
-    EV_CONTACT, /* CONTACT input edge */
-    EV_PCIN,    /* PC IN reference edge */
     EV_ACT,     /* closer command edge */
     EV_SOL,     /* solenoid gate command edge (sensor jig) */
     EV_SOLSENSE, /* solenoid drain (SW) edge: level 0 = SW low = drive started */
-    EV_HID,     /* board-generated HID report left the HS port (IN complete) */
 };
 
 struct event {

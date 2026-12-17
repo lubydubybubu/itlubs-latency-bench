@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Post-route fixes from the v0.8 layout review (run after finish_pcb.py, before make_fab.py).
+v0.9: the v0.8 U5 VBUS patch is gone; the EM_OUT1 via row (step 1b) is placed from the pad
+positions instead of fixed coordinates, and step 3 widens the high-current tracks.
 
 1. Via-in-pad: every via whose drill or ring overlaps an SMD pad is moved off the pad
    (dog-bone): the via goes to the nearest clear spot, a short track on the pad's layer joins
    the pad to it, and the tracks that met the via on the other layers follow it.  The USB3300
    (U8) exposed-pad GND vias stay (filled and capped, see README 6.8 and fab/FAB-NOTES.txt);
    tools/check_via_in_pad.py allow-lists exactly those.
-2. USB HS reference: the B.Cu crossover of PHY_DP (polarity swap under PHY_DM) and the HS HID
-   USB-C D+/D- jumpers sit over a GND island on In2 instead of the +3V3 plane, and every HS
-   pair via and every ULPI layer-change via gets a GND return via next to it.
-3. EM_OUT1 / EM_OUT2 (DRV8871, 3.6 A peak): 1.5 mm copper, and EM_OUT1 changes layer through
-   three 0.6/0.3 mm vias north of U24 pin 6 instead of one 0.45 mm via inside the pad.
+1b. EM_OUT1 (DRV8871 U24 pin 6, up to 3.6 A): the router drops one small via in the pin, with no
+   room for a dog-bone between the PGND and VM pins.  The pin leaves north on F.Cu (1.2 mm) to a
+   row of three 0.6/0.3 vias, and the PGND pin 7 -> C50 link moves north of that row.
+2. USB HS reference: the B.Cu crossover of DUT_DP (polarity swap under DUT_DM) sits over a GND
+   island on In2 instead of the +3V3 plane, and every HS pair via and every ULPI layer-change
+   via gets a GND return via next to it.
+3. HighCurrent tracks widened up to 1.0 mm where the clearances allow.
 
 The pass is idempotent: run on an already-fixed board it finds nothing to move and leaves the
 islands / vias it placed before.
@@ -37,8 +41,6 @@ HOLE_TO_HOLE = 0.25          # mm, same as repair_route.py (every drill, same ne
 MARGIN = 0.005               # mm on top of every clearance
 NC_CLR = {"Default": 0.15, "Power": 0.15, "HighCurrent": 0.25, "USB_HS": 0.15, "USB_FS": 0.15,
           "ULPI": 0.15, "Closer": 0.3}
-EM = "/EM driver/"
-W_EM = 1.5
 
 
 def V(x, y):
@@ -252,126 +254,93 @@ def fix_via_in_pad(B):
             failed.add(v.m_Uuid.AsString())
 
 
-def move_points(B, net, moves, tol=0.002):
-    """move every track end / via of `net` at an old point to its new point; returns the
-    changed items (not yet applied) for a clearance check"""
-    code = B.b.FindNet(net).GetNetCode()
-    plan = []
-    for t in B.b.GetTracks():
-        if t.GetNetCode() != code or t.m_Uuid.AsString() in B.dead:
-            continue
-        if t.GetClass() == "PCB_VIA":
-            for a, b2 in moves:
-                if (t.GetPosition() - V(*a)).EuclideanNorm() <= mm(tol):
-                    plan.append((t, "pos", b2))
-            continue
-        for end in ("start", "end"):
-            q = t.GetStart() if end == "start" else t.GetEnd()
-            for a, b2 in moves:
-                if (q - V(*a)).EuclideanNorm() <= mm(tol):
-                    plan.append((t, end, b2))
-    return plan
-
-
-def fix_u5_vbus(B):
-    """U5 (DUT USBLC6) pin 5 VBUS via sits between the DUT pair's 45 deg jogs, touching the
-    pad: slide both jogs 0.2 mm east (lengths and skew unchanged) and move the via off the pad"""
-    b = B.b
-    vb = "/USB/VBUS_DUT"
-    p5 = [p for p in b.FindFootprintByReference("U5").Pads() if p.GetNumber() == "5"][0]
-    via = [t for t in b.GetTracks() if t.GetClass() == "PCB_VIA" and t.GetNetname() == vb
-           and (t.GetPosition() - V(181.837, 118.5)).EuclideanNorm() < mm(0.01)]
-    if not via:
-        print("  U5.5 VBUS via already moved")
-        return
-    d = 0.2
-    plan = move_points(B, "/USB/DUT_DP", [((181.737, 117.55), (181.737 + d, 117.55)),
-                                          ((182.462, 118.275), (182.462 + d, 118.275)),
-                                          ((182.403, 118.275), (182.462 + d, 118.275))])
-    plan += move_points(B, "/USB/DUT_DM", [((181.737, 119.45), (181.737 + d, 119.45)),
-                                           ((182.462, 118.725), (182.462 + d, 118.725)),
-                                           ((182.403, 118.725), (182.462 + d, 118.725))])
-    up, lo = (182.1, 118.5), (182.38, 119.88)
-    plan += move_points(B, vb, [((181.837, 118.5), up), ((182.337, 119.7), lo),
-                                ((182.387, 119.7), lo), ((182.337, 119.0), lo)])
-    if len(plan) != 18:
-        raise SystemExit(f"U5 fix: expected 18 points, found {len(plan)}")
-    for t, end, q in plan:
-        {"pos": t.SetPosition, "start": t.SetStart, "end": t.SetEnd}[end](V(*q))
-    B.cache = None
-    # the old B.Cu dog-leg collapses to one segment up -> lo; drop the zero-length leftovers
-    for t in b.GetTracks():
-        if t.GetClass() != "PCB_VIA" and t.GetNetname() in (vb, "/USB/DUT_DP", "/USB/DUT_DM") \
-                and (t.GetStart() - t.GetEnd()).EuclideanNorm() < mm(0.001):
-            B.kill(t)
-    for t, _e, _q in plan:
-        if t.m_Uuid.AsString() not in B.dead and not B.clear(t):
-            raise SystemExit(f"U5 fix: {t.GetClass()} {t.GetNetname()} not clear: {B.why}")
-    print(f"  U5.5 VBUS via -> {up}, lower VBUS via -> {lo}, DUT pair jogs +{d} mm east")
-
-
-# ---------------------------------------------------------------------- 3. EM outputs
 def fix_em(B):
     b = B.b
-    o1, o2 = b.FindNet(EM + "EM_OUT1"), b.FindNet(EM + "EM_OUT2")
-    u24 = b.FindFootprintByReference("U24")
-    pad = {p.GetNumber(): xy(p.GetPosition()) for p in u24.Pads()}
-    p6, p7, p8 = pad["6"], pad["7"], pad["8"]
-    j14 = {p.GetNumber(): xy(p.GetPosition()) for p in b.FindFootprintByReference("J14").Pads()}
-    vias = [t for t in b.GetTracks() if t.GetClass() == "PCB_VIA" and t.GetNetCode() == o1.GetNetCode()]
+    em1 = b.FindNet("/EM driver/EM_OUT1")
     gnd = b.FindNet("GND")
-    c50 = [xy(p.GetPosition()) for p in b.FindFootprintByReference("C50").Pads() if p.GetNetname() == "GND"][0]
-    if len(vias) >= 3:
-        print("  EM_OUT1 already has", len(vias), "vias")
-        return
-    # old EM_OUT1 path (pad 6 via, B.Cu under pins 7/8) out; EM_OUT2 widened in place
-    for t in list(b.GetTracks()):
-        if t.GetNetCode() == o1.GetNetCode():
-            B.kill(t)
-        elif t.GetNetCode() == o2.GetNetCode() and t.GetClass() != "PCB_VIA":
-            t.SetWidth(mm(W_EM))
-    # PGND pin 7 -> C50 (VM bypass) GND link: moved north of the new EM_OUT1 via row
-    y_g = 142.85
-    for t in list(b.GetTracks()):
-        if t.GetClass() == "PCB_VIA" or t.GetNetCode() != gnd.GetNetCode() or t.GetLayer() != pcbnew.F_Cu \
-                or not t.IsLocked():
-            continue
-        s, e = xy(t.GetStart()), xy(t.GetEnd())
-        if abs(s[1] - e[1]) < 1e-3 and abs(s[1] - 143.825) < 1e-3 and min(s[0], e[0]) <= p7[0] + 1e-3:
-            B.kill(t)              # (pin 7 x, 143.825) -> (C50 x, 143.825)
-        elif abs(s[0] - p7[0]) < 1e-3 and abs(e[0] - p7[0]) < 1e-3 and min(s[1], e[1]) < p7[1]:
-            B.kill(t)              # pin 7 riser
-    add = [B.new_track(p7, (p7[0], y_g), gnd, 0.3, pcbnew.F_Cu),
-           B.new_track((p7[0], y_g), (c50[0], y_g), gnd, 0.3, pcbnew.F_Cu),
-           B.new_track((c50[0], y_g), c50, gnd, 0.3, pcbnew.F_Cu)]
-    # EM_OUT1: pin 6 straight north (1.2 mm between the PGND and VM pins), a 1.5 mm bar
-    # with three 0.6/0.3 vias, then 1.5 mm on B.Cu to J14 pin 1
-    y_v = 144.15
-    # between the PGND riser (x 115.37) and EM_IN1/EM_IN2 on B.Cu (x 118.32): 0.75 mm pitch
+    u24 = b.FindFootprintByReference("U24")
+    pad = {p.GetNumber(): p for p in u24.Pads()}
+    p6, p7 = xy(pad["6"].GetPosition()), xy(pad["7"].GetPosition())
+    bad = [v for v, p in via_pad_overlaps(b) if v.GetNetCode() == em1.GetNetCode()
+           and p.GetParentFootprint().GetReference() == "U24" and p.GetNumber() == "6"]
+    if not bad:
+        print("  EM_OUT1: no via in U24.6")
+        return 0
+    via = bad[0]
+    vc = via.GetPosition()
+    north = -1 if T(pad["6"].GetPosition().y) < T(u24.GetPosition().y) else 1   # away from the body
+    ytop = p6[1] + north * T(pad["6"].GetSize().x) / 2                         # pad's outer end
+    # PGND pin 7 -> C50 GND: the F.Cu link that leaves pin 7 outward, then to the GND via by C50
+    links = [t for t in b.GetTracks() if t.GetClass() != "PCB_VIA" and t.GetNetCode() == gnd.GetNetCode()
+             and t.GetLayer() == pcbnew.F_Cu]
+    chain, at = [], p7
+    for _ in range(6):
+        nxt = [t for t in links if t not in chain and any(math.dist(at, xy(q)) < 0.01 for q in (t.GetStart(), t.GetEnd()))]
+        if not nxt:
+            break
+        t = nxt[0]
+        chain.append(t)
+        s0, e0 = xy(t.GetStart()), xy(t.GetEnd())
+        at = e0 if math.dist(at, s0) < 0.01 else s0
+    gv = [t for t in b.GetTracks() if t.GetClass() == "PCB_VIA" and t.GetNetCode() == gnd.GetNetCode()
+          and math.dist(xy(t.GetPosition()), at) < 0.01]
+    if not chain or not gv:
+        raise SystemExit("EM fix: PGND pin 7 link not found")
+    yg = at[1]
+    yv = yg - north * 0.9                       # via row between the moved PGND link and the pins
     xs = (p6[0] - 0.535, p6[0] + 0.215, p6[0] + 0.965)
-    # (starts at the pad's north end: the 1.0 mm VM track leaves pin 5 at its centre)
-    p6n = (p6[0], p6[1] - 1.1 + 0.3)
-    add.append(B.new_track(p6, p6n, o1, 0.5, pcbnew.F_Cu))
-    add.append(B.new_track(p6n, (p6[0], y_v), o1, 1.2, pcbnew.F_Cu))
-    add.append(B.new_track((xs[0], y_v), (xs[2], y_v), o1, 0.6, pcbnew.F_Cu))
-    add.append(B.new_track((xs[0], y_v), (xs[2], y_v), o1, 0.6, pcbnew.B_Cu))
-    for x in xs:
-        add.append(B.new_via((x, y_v), o1))
-    j1 = j14["1"]
-    y_k = 147.875
-    knee = (xs[0] - (y_k - y_v), y_k)                 # 45 deg down-left from the left via
-    x2 = j1[0] + (j1[1] - y_k)                        # 45 deg into J14 pin 1
-    add.append(B.new_track((xs[0], y_v), knee, o1, W_EM, pcbnew.B_Cu))
-    add.append(B.new_track(knee, (x2, y_k), o1, W_EM, pcbnew.B_Cu))
-    add.append(B.new_track((x2, y_k), j1, o1, W_EM, pcbnew.B_Cu))
-    skip = set()
+    att = [t for t, _ in B.tracks_at(vc, em1.GetNetCode())]
+    bcu = [t for t in att if t.GetLayer() == pcbnew.B_Cu]
+    jn = [xy(t.GetEnd()) if math.dist(xy(t.GetStart()), xy(vc)) < 0.01 else xy(t.GetStart()) for t in bcu]
+    for t in chain + att + [via]:
+        B.kill(t)
+    w_b = max([T(t.GetWidth()) for t in bcu] + [0.9])
+    p6n = (p6[0], ytop - north * 0.3)
+    add = [B.new_track(p7, (p7[0], yg), gnd, 0.2, pcbnew.F_Cu),
+           B.new_track((p7[0], yg), at, gnd, 0.3, pcbnew.F_Cu),
+           B.new_track(p6, p6n, em1, 0.5, pcbnew.F_Cu),
+           # the 1.2 mm riser stops half a via short of the row (its round end would reach the PGND link)
+           B.new_track(p6n, (p6[0], yv - north * 0.3), em1, 1.2, pcbnew.F_Cu),
+           B.new_track((xs[0], yv), (xs[2], yv), em1, 0.6, pcbnew.F_Cu),
+           B.new_track((xs[0], yv), (xs[2], yv), em1, 0.6, pcbnew.B_Cu)]
+    add += [B.new_via((x, yv), em1) for x in xs]
+    add += [B.new_track((xs[0], yv), q, em1, w_b, pcbnew.B_Cu) for q in jn]
     for t in add:
-        if not B.clear(t, skip):
+        if not B.clear(t):
             c = t.GetPosition() if t.GetClass() == "PCB_VIA" else t.GetStart()
             raise SystemExit(f"EM fix: {t.GetClass()} {t.GetNetname()} at {xy(c)} {t.GetLayerName()} not clear: {B.why}")
     for t in add:
         B.add(t)
-    print(f"  EM_OUT1: 3 vias at y {y_v}, {W_EM} mm B.Cu to J14.1; EM_OUT2 {W_EM} mm F.Cu")
+    print(f"  EM_OUT1: in-pad via replaced by 3 x 0.6/0.3 vias at y {yv:.3f}; PGND link moved to y {yg:.3f}")
+    return 0
+
+
+# ---------------------------------------------------------------------- 3. high-current width
+W_HC = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4)
+
+
+def widen_high_current(B):
+    """every HighCurrent track (+12V, solenoid, EM outputs) at the widest of W_HC that keeps its
+    clearances: the anchor links (0.2 mm) and repair-router tracks (0.8 mm) come out narrow"""
+    n = 0
+    for t in list(B.b.GetTracks()):
+        if t.GetClass() != "PCB_TRACK" or t.m_Uuid.AsString() in B.dead \
+                or not t.GetNetClassName().startswith("HighCurrent"):
+            continue
+        w0 = t.GetWidth()
+        for w in W_HC:
+            if mm(w) <= w0:
+                break
+            t.SetWidth(mm(w))
+            if B.clear(t):
+                n += 1
+                break
+            t.SetWidth(w0)
+    B.cache = None
+    left = sorted({(t.GetNetname(), round(T(t.GetWidth()), 2)) for t in B.b.GetTracks()
+                   if t.GetClass() == "PCB_TRACK" and t.GetNetClassName().startswith("HighCurrent")
+                   and T(t.GetWidth()) < 0.8 and t.m_Uuid.AsString() not in B.dead})
+    return n, left
 
 
 # ---------------------------------------------------------------------- 2. HS / ULPI reference
@@ -433,7 +402,7 @@ def fix_reference(B):
     for t in b.GetTracks():
         if t.GetClass() != "PCB_VIA" and t.GetLayer() == pcbnew.B_Cu and t.GetNetClassName() == "USB_HS":
             hs_b.setdefault(t.GetNetname().split("_")[0], []).append((xy(t.GetStart()), xy(t.GetEnd())))
-    # PHY_DP crossover, HID D+ / D- jumpers (one island for the pair)
+    # DUT_DP crossover
     for k, segs in sorted(hs_b.items()):
         gnd_island(B, segs)
     sigvias = [t for t in b.GetTracks() if t.GetClass() == "PCB_VIA" and (
@@ -453,10 +422,12 @@ def fix_reference(B):
 def main(path=PCB):
     board = pcbnew.LoadBoard(path)
     B = Board(board)
-    print("EM outputs")
+    print("high-current widths")
+    nw, left = widen_high_current(B)
+    print(f"  {nw} track(s) widened; still < 0.8 mm: {left}")
+    print("EM_OUT1")
     fix_em(B)
     print("via-in-pad")
-    fix_u5_vbus(B)
     n, bad = fix_via_in_pad(B)
     print(f"  {n} via(s) moved, {bad} without a spot")
     print("USB HS / ULPI reference")

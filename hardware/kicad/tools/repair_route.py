@@ -23,7 +23,7 @@ import pcbnew
 HERE = os.path.dirname(os.path.abspath(__file__))
 KDIR = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from kicad_io import remove_uuids, save_board  # noqa: E402
+from kicad_io import H, OX, OY, W, remove_uuids, save_board  # noqa: E402
 
 PCB = os.path.join(KDIR, "itlubs-bench.kicad_pcb")
 G = 0.05                     # grid (mm)
@@ -33,7 +33,7 @@ PLANE = ("GND", "+3V3")      # In1 / In2 planes: a via anywhere reaches the rest
 VIA_COST = 40                # cells
 EDGE = 0.3
 RIP_COST = 25                # per cell through copper that would have to be ripped up
-BOARD = (100.0, 70.0, 200.0, 170.0)
+BOARD = (OX, OY, OX + W, OY + H)
 NC_CLR = {"Closer": 0.3, "HighCurrent": 0.25}
 HOLE_CLR = 0.25              # JLC hole-to-hole (also same net: two drills must not overlap)
 SLACK = 0.02 + G * 0.75     # on top of every clearance (covers the grid between checked cell centres)

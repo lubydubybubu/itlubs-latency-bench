@@ -16,7 +16,7 @@ void port_sol(int on);             /* solenoid gate command SOL_IN (PE13) */
 void port_em(int in1, int in2);    /* DRV8871 IN1/IN2 (EM OUT H-bridge) */
 void port_marker(int on);          /* MARKER mirror output */
 int port_write(const char *s, uint16_t n); /* CONTROL CDC; 0 = sent */
-void port_stop_board(void);        /* release closers and HID (main.c) */
+void port_stop_board(void);        /* open the closer (main.c) */
 void port_command(char *cmd, char *a1, char *a2, char *a3); /* every other command */
 /* Hardware safety (guard.c on the target): arms the cutoff for the drive
  * that follows: the TIM1 run a SOL/EM drive starts ends `us` microseconds
@@ -31,12 +31,11 @@ void port_guard_pulse(uint32_t us);
 uint64_t tb_now(void);
 void ev_push(const struct event *e);
 int port_dut_ready(void);          /* DUT enumerated and its HID endpoints polled */
-/* Closer channel ch (0-based) on/off; returns the command timestamp (taken
- * with the pin write in one critical section, like the solenoid gate). */
-uint64_t port_closer(int ch, int on);
+/* The closer (CTRL1, J7 "클릭·키 직결") on/off; returns the command timestamp
+ * (taken with the pin write in one critical section, like the solenoid gate). */
+uint64_t port_closer(int on);
 
-/* ---- click/key channels (CLICKCH) ---- */
-#define CTL_NCLOSER 4
+/* ---- click/key channel (CLICKCH): one closer since board v0.9 ---- */
 /* How the closer's leads sit on the DUT switch (A = SENSE node = the
  * switch's input/signal terminal, B = the other terminal):
  *   gnd     B = DUT GND, input pulled up: node low while closed (mouse buttons)
@@ -46,7 +45,7 @@ uint64_t port_closer(int ch, int on);
  *           release cannot be seen on the node, so release onset = command */
 enum { CW_GND = 0, CW_VCC = 1, CW_MATRIX = 2 };
 struct click_cfg {
-    char kind;       /* 'b' button number, 'k' key usage, 0 = channel not set up */
+    char kind;       /* 'b' button number, 'k' key usage, 0 = not set up */
     uint16_t target;
     uint8_t wiring;  /* CW_* */
     uint8_t act;     /* onset = closer command for both edges */

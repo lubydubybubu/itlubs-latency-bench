@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build itlubs-bench.kicad_pcb (v0.8) from the schematic netlist: footprints, nets,
+"""Build itlubs-bench.kicad_pcb (v0.9) from the schematic netlist: footprints, nets,
 placement, stackup, net classes, zones.  Routing is done afterwards (route_pcb.py).
 
 usage: python3 tools/build_pcb.py            (run from hardware/kicad)
@@ -7,7 +7,7 @@ usage: python3 tools/build_pcb.py            (run from hardware/kicad)
 Placement is explicit for every IC, connector and critical passive; the remaining
 passives are put next to the pad they serve by a small greedy placer, so the
 result is deterministic.  Coordinates below are board-local mm (origin = top-left
-corner of the 100 x 100 mm outline, +x right, +y down).
+corner of the W x H outline, kicad_io.py, +x right, +y down).
 """
 import math
 import os
@@ -25,8 +25,7 @@ from parts import lcsc_for  # noqa: E402
 PCB = os.path.join(KDIR, "itlubs-bench.kicad_pcb")
 SCH = os.path.join(KDIR, "itlubs-bench.kicad_sch")
 FPDIR = os.environ.get("KICAD9_FOOTPRINT_DIR", "/usr/share/kicad/footprints")
-OX, OY = 100.0, 70.0          # outline origin (existing outline 100..200 x 70..170)
-W, H = 100.0, 100.0
+from kicad_io import OX, OY, W, H  # noqa: E402  outline origin and size
 
 mm = pcbnew.FromMM
 
@@ -36,75 +35,68 @@ def P(x, y):
 
 
 # ------------------------------------------------------------------ fixed placement
-# ref: (x, y, rot_deg, side)  side 'F' (all parts are top side; bottom is copper only)
-FIXED = {
-    # --- mounting holes (as on the original board: four M3 near the corners)
-    "H1": (4.0, 4.0, 0), "H2": (96.0, 4.0, 0), "H3": (4.0, 96.0, 0), "H4": (96.0, 96.0, 0),
-    # --- left edge: 12 V jack (top-left, as original), SOL12V, SOL OUT, EM OUT
-    "J1": (12.0, 15.0, 270),
-    "J15": (5.2, 42.0, 90),     # SOL12V (+, GND): pin1 y=42, pin2 y=36.92
-    "J16": (5.2, 56.0, 90),     # SOL OUT (+12V, SW)
-    "J14": (5.2, 84.0, 90),     # EM OUT (OUT1, OUT2)
-    # --- right edge: CONTROL (FS), HS HID (USB-C), DUT (USB-A)
-    "J4": (96.35, 31.75, 90),
-    "J5": (96.35, 63.25, 90),
-    "J6": (87.0, 52.0, 90),
-    # --- bottom edge: closer terminals, 2 pins (A = switch input, B = switch GND / other side),
-    # wires leave downwards; pin 1 (A) and pin 2 (B) stay where the v0.8 3-pin blocks had them.
-    # B=GND solder jumpers (open) left of each block, where the old G pin was
-    "J7": (32.7, 94.8, 180), "J8": (49.1, 94.8, 180), "J9": (65.5, 94.8, 180), "J10": (81.9, 94.8, 180),
-    "JP6": (22.3, 92.6, 90), "JP7": (38.7, 92.6, 90), "JP8": (55.1, 92.6, 90), "JP9": (71.5, 92.6, 90),
-    # --- top edge: MOTION (header), CONTACT, PC_IN terminals, wires leave upwards
-    "J13": (40.0, 3.6, 90),
-    "J11": (58.0, 5.2, 0), "J12": (74.0, 5.2, 0),
-    # --- MCU and core
-    "U2": (47.0, 35.0, 0),
-    "Y1": (34.6, 34.8, 90),
-    "J2": (26.0, 7.0, 90),        # SWD 2x5 1.27 mm
-    "SW1": (30.5, 23.3, 0),
-    "J3": (31.0, 13.5, 0),        # MARKER header next to SWD
-    # --- HS USB: PHY below the MCU, mux between PHY and the two HS connectors
-    "U8": (47.0, 52.5, 90),
-    "Y2": (38.4, 51.2, 90),     # XI pad level with U8 pin 28, XO pad above
-    "U7": (62.0, 62.0, 0),
-    "U4": (84.0, 62.75, 0),
-    "U5": (80.0, 48.5, 0),
-    "U6": (80.0, 55.5, 0),
-    "C26": (73.0, 55.0, 90),
-    "U3": (86.0, 31.25, 0),
-    # --- power (from CONTROL VBUS)
-    "F1": (88.0, 22.5, 0),
-    "U1": (78.0, 21.0, 0),
-    "JP1": (64.0, 21.0, 90),
-    "D1": (70.0, 17.5, 0),      # VSW select near the closer supply trunk
-    # --- 12 V input protection (top-left)
-    "F2": (20.0, 5.5, 0),
-    "D2": (21.0, 10.5, 0),
-    "D3": (21.0, 15.5, 0),
-    "C7": (18.5, 24.0, 0),        # 330 uF radial
-    # --- solenoid driver (left, between SOL12V and SOL OUT)
-    "F3": (14.5, 41.0, 0),
-    "D16": (22.0, 41.0, 180),
-    "D17": (29.5, 41.0, 0),
-    "C52": (30.0, 47.6, 270),
-    "D18": (14.5, 46.2, 180),
-    "D19": (21.5, 46.2, 0),
-    "JP5": (19.0, 50.0, 90),
-    "Q1": (13.4, 51.0, 180),
-    "JP4": (31.0, 29.6, 90),
-    "U25": (23.0, 59.0, 0),
-    # --- EM H-bridge (bottom-left)
-    "U24": (16.0, 79.0, 90),
-    "C51": (15.0, 69.0, 0),
-    # --- closers: per channel TMUX / CPC1017N (DNP) / TLV3501 above its terminal
-    "U9": (27.0, 83.5, 0), "U10": (27.0, 77.5, 0), "U11": (25.5, 71.5, 0),
-    "U12": (43.4, 83.5, 0), "U13": (43.4, 77.5, 0), "U14": (41.9, 71.5, 0),
-    "U15": (59.8, 83.5, 0), "U16": (59.8, 77.5, 0), "U17": (58.3, 71.5, 0),
-    "U18": (76.2, 83.5, 0), "U19": (76.2, 77.5, 0), "U20": (74.7, 71.5, 0),
-    # --- top inputs: comparators under their terminals
-    "U21": (60.5, 14.5, 0), "U22": (76.5, 14.5, 0), "U23": (40.0, 13.5, 0),
-    "JP2": (66.0, 13.0, 90), "JP3": (82.0, 13.0, 90),
+# v0.9 (rev C): 84 x 72 mm.  Edges by function:
+#   left    12 V jack (J1), SOL OUT (J16), EM OUT (J14) with the solenoid / EM drivers behind them
+#   right   CONTROL USB-C (J4, to the PC) and DUT USB-A (J6) together
+#   bottom  measurement: CLICK/KEY closer (J7), scope terminal (J8) with its source jumper (J17) and
+#           GND hook (TP3), MOTION (J13) and MARKER (J3) headers
+# The MCU / USB3300 core (CLUSTER) keeps the v0.8 relative placement, moved by CORE_D, so the
+# v0.8 ULPI routing (checked by check_ulpi.py) is reused as is (route_pcb.copy_ulpi()).
+CORE_D = (3.0, -16.0)
+# v0.8 positions (board-local) of the core: MCU, HSE, PHY, its crystal, decoupling, VDDA filter
+CLUSTER = {
+    "U2": (47.0, 35.0, 0), "Y1": (34.6, 34.8, 90), "U8": (47.0, 52.5, 90), "Y2": (38.4, 51.2, 90),
+    "C9": (39.8, 25.3, 180), "C10": (37.35, 33.75, 90), "C11": (41.5, 44.7, 180), "C12": (54.2, 44.7, 0),
+    "C13": (56.7, 27.9, 90), "C14": (37.35, 30.55, 90), "C15": (55.2, 25.05, 0), "C16": (51.7, 45.45, -90),
+    "C17": (58.35, 28.6, 90), "C18": (37.35, 39.85, -90), "C19": (35.7, 39.45, -90), "C20": (34.05, 38.9, -90),
+    "C21": (31.75, 37.55, -90), "C22": (31.8, 33.1, 90),
+    "C29": (38.95, 55.15, -90), "C30": (36.15, 48.15, 180), "C31": (42.15, 57.85, 0), "C32": (51.1, 49.7, 90),
+    "C33": (39.0, 46.75, 90), "C34": (40.75, 59.5, 0), "C35": (40.7, 61.4, 0), "C36": (53.05, 50.45, 90),
+    "C37": (41.65, 47.3, 180), "C38": (40.85, 55.2, -90), "R21": (44.7, 57.3, -90), "R22": (36.45, 46.4, 0),
+    "FB1": (35.6, 42.65, 90),
 }
+# the v0.8 solenoid block (SOL OUT terminal, polyfuse, Schottky, TVS, bulk, clamp, FET, gate
+# buffer) keeps its relative placement too (route_pcb.preroute draws its 1 mm loop from pads)
+SOL_D = (0.0, -18.0)
+SOL_BLOCK = {
+    "J16": (5.2, 56.0, 90), "F3": (14.5, 41.0, 0), "D16": (22.0, 41.0, 180), "D17": (29.5, 41.0, 0),
+    "C52": (30.0, 47.6, 270), "D18": (14.5, 46.2, 180), "D19": (21.7, 46.2, 0), "JP5": (19.0, 50.0, 90),
+    "Q1": (13.4, 51.0, 180), "U25": (23.0, 59.0, 0), "TP1": (19.3, 58.4, 0), "TP2": (24.1, 53.2, 0),
+}
+FIXED = {ref: (x + CORE_D[0], y + CORE_D[1], r) for ref, (x, y, r) in CLUSTER.items()}
+FIXED.update({ref: (x + SOL_D[0], y + SOL_D[1], r) for ref, (x, y, r) in SOL_BLOCK.items()})
+FIXED.update({
+    # --- mounting holes, M3, 3.5 mm in from each corner
+    "H1": (3.5, 3.5, 0), "H2": (W - 3.5, 3.5, 0), "H3": (3.5, H - 3.5, 0), "H4": (W - 3.5, H - 3.5, 0),
+    # --- left edge: 12 V jack and its protection (top), EM OUT driver (bottom); SOL OUT in SOL_BLOCK
+    "J1": (12.0, 14.0, 270),
+    "F2": (19.5, 9.3, 0), "D2": (21.0, 13.4, 0), "D3": (21.0, 17.6, 0),
+    "J14": (5.2, 58.6, 90),     # EM OUT (OUT1, OUT2): pin 1 y = 58.6, pin 2 y = 53.52
+    "U24": (16.5, 57.0, 90), "C51": (16.0, 47.6, 0),
+    # --- right edge: CONTROL USB-C (PC) above DUT USB-A, ESD at each, DUT VBUS switch between
+    "J4": (W - 3.65, 15.75, 90),
+    "U3": (70.5, 15.25, 0),
+    "J6": (W - 13.0, 48.5, 90),     # D+ (pin 3) y 44.0, D- (pin 2) y 46.0: the PHY pair runs east at y 45.0
+    "U5": (64.5, 45.0, 0),
+    "U6": (69.0, 31.0, 0), "C26": (78.0, 28.4, 0),
+    "F1": (74.0, 7.6, 0), "U1": (66.0, 5.0, 0), "JP1": (64.5, 23.5, 90),
+    # --- top strip: SWD and the user button
+    "J2": (44.0, 3.5, 90), "SW1": (37.4, 4.5, 0),   # SW1 next to J2 (NRST): the strip above J1 is its label
+    # --- bottom edge: measurement connectors, wires leave downwards (terminals rot 180: pin 1 right)
+    "J7": (44.0, H - 5.2, 180),     # CLICK/KEY: A (pin 1) x 44, B (pin 2) x 38.92
+    "JP6": (33.6, H - 6.0, 90),     # B=GND solder jumper, left of the B pin
+    "U9": (42.0, 53.6, 0), "U10": (35.4, 50.2, 0), "U11": (48.0, 49.0, 0),
+    "J8": (64.0, H - 5.2, 180),     # SCOPE: GND (pin 1) x 64, SIG (pin 2) x 58.92
+    "TP3": (51.6, H - 6.0, 0),      # GND hook for the probe ground clip, left of the scope terminal
+                                    # (room for its label below; the probe tip goes to J8 SIG)
+    "J17": (52.2, 55.4, 90),        # SCOPE SEL 2 x 4: pins 1/3/5/7 sources (top row), 2/4/6/8 common
+    "U26": (64.4, 52.6, 0),
+    # MOTION and MARKER headers, vertical (signal pin on top), 5.8 mm apart so each Korean name
+    # fits under its own header (finish_pcb KPOS); the MOTION comparator U23 stays beside J13
+    "J13": (75.4, 57.2, 0),         # MOTION header (SIG, GND)
+    "U23": (71.0, 62.8, 0),
+    "J3": (81.2, 57.2, 0),          # MARKER header (OUT, GND)
+})
 
 # explicit decoupling / critical passives: ref -> (anchor_ref, anchor_pad, rot)
 # placed right next to that pad, on the outside of the package.
@@ -121,38 +113,31 @@ ANCHOR = {
     "C32": ("U8", "16", 0),
     "C36": ("U8", "15", 0),
     "C29": ("Y2", "1", 0), "C30": ("Y2", "3", 0),
-    "C28": ("U7", "1", 0),
     "C53": ("C52", "1", 0),
     "C50": ("U24", "5", 0),
     # comparator / switch decoupling
-    "C39": ("U9", "5", 0), "C40": ("U11", "6", 0), "C41": ("U12", "5", 0), "C42": ("U14", "6", 0),
-    "C43": ("U15", "5", 0), "C44": ("U17", "6", 0), "C45": ("U18", "5", 0), "C46": ("U20", "6", 0),
-    "C47": ("U21", "6", 0), "C48": ("U22", "6", 0), "C49": ("U23", "6", 0),
+    "C39": ("U9", "5", 0), "C40": ("U11", "6", 0), "C49": ("U23", "6", 0), "C55": ("U26", "5", 0),
     # regulators, bulk
     "C1": ("U1", "3", 90), "C2": ("U1", "2", 90), "C3": ("U1", "2", 90),
     "C27": ("U6", "5", 0), "C54": ("U25", "5", 0), "C8": ("D3", "1", 0),
-    "C4": ("JP1", "2", 90), "C15": ("U2", "75", 90),
-    # top comparators: input divider (D) and hysteresis (TH) resistors at the pins
-    "R48": ("U21", "1", 90), "R49": ("U21", "1", 90), "R50": ("U21", "3", 90), "R51": ("U21", "3", 90),
-    "R53": ("U22", "1", 90), "R54": ("U22", "1", 90), "R55": ("U22", "3", 90), "R56": ("U22", "3", 90),
-    "R57": ("U23", "1", 90), "R58": ("U23", "3", 90), "R59": ("U23", "3", 90),
+    "C4": ("JP1", "2", 90),
+    # MOTION comparator: series (D) and hysteresis (TH) resistors at the pins; ESD at the header
+    "R57": ("U23", "1", 90), "R58": ("U23", "3", 90), "R59": ("U23", "3", 90), "D15": ("J13", "1", 0),
+    # closer: ESD at the terminal pins
+    "D5": ("J7", "1", 90), "D6": ("J7", "2", 90),
+    # scope port: series resistors at their sources, buffer feedback / output resistor, ESD at J8
+    "R70": ("U9", "1", 0), "R71": ("J13", "1", 0), "R72": ("Q1", "5", 0),
+    "R68": ("Q1", "5", 0), "R74": ("U26", "3", 0), "R75": ("U26", "1", 0), "D21": ("J8", "2", 90),
 
 }
 # USB3300 left side (pins 25..32: 3V3, VDD18, XO, XI, VDDA18, 3V3, 3V3, RBIAS at 0.5 mm): the
 # passives go where route_pcb.phy_left() expects them, clear of the XI / XO / VDDA18 lanes.
 # ref -> (x, y, rot); placed first, with a small search if the spot is taken
-NEAR = {
-    "C37": (41.65, 47.3, 180),   # VDD18 (pin 26): pad 1 on the right, the lane turns up at its x
-    "C38": (40.85, 55.2, 270),   # VDDA18 (pin 29): pad 1 on top
-    "R21": (44.56, 56.9, 270),   # RBIAS (pin 32): straight down from the pin
-    "C31": (42.0, 57.4, 0),      # VDD3.3 (pin 6), 3V3 via
-    "C33": (39.6, 46.6, 90),     # VDD3.3 (pin 25), 3V3 via
-    "C34": (40.6, 58.9, 0),      # VDD3.3 (pins 30/31), 3V3 via
-    "C35": (40.6, 60.9, 0),      # bulk
-}
+# (v0.9: these are in CLUSTER at their v0.8 spots; NEAR stays empty)
+NEAR = {}
 
-# closer channels CH1..CH4: TMUX U9/U12/U15/U18, TLV U11/U14/U17/U20, R23..R46 (6 per channel)
-for _k in range(4):
+# closer channel CH1: TMUX U9, TLV U11, R23..R28
+for _k in range(1):
     _r = 23 + 6 * _k
     _sw, _cmp = f"U{9 + 3 * _k}", f"U{11 + 3 * _k}"
     ANCHOR.update({
@@ -164,17 +149,21 @@ for _k in range(4):
 # rectangles the greedy placer must leave free (board-local x0, y0, x1, y1).
 # KEEPOUT_EARLY also applies to the anchored decoupling caps (USB pair corridors);
 # KEEPOUT_LATE only to the remaining passives (MCU fan-out ring, ULPI channel).
+def _mv(r, d):
+    return (r[0] + d[0], r[1] + d[1], r[2] + d[0], r[3] + d[1])
+
+
 KEEPOUT_EARLY = [
-    (47.2, 54.6, 50.8, 63.3), (50.0, 61.2, 60.0, 63.4),            # PHY -> mux (with polarity swap)
-    (64.0, 61.9, 92.0, 63.7),                                      # mux -> HS HID
-    (64.0, 60.6, 68.0, 62.3), (66.2, 48.0, 67.9, 61.5), (66.2, 47.5, 87.0, 49.6),   # mux -> DUT
-    (55.5, 30.3, 92.0, 32.2),                                      # MCU -> CONTROL (FS)
-    (11.0, 54.9, 23.2, 57.1), (20.6, 48.0, 22.6, 57.1),            # solenoid +12 V trunk to SOL OUT
-    (10.8, 49.6, 13.6, 52.4),                                      # SOL OUT SW -> Q1 drain
+    _mv((47.2, 54.6, 50.8, 63.3), CORE_D),                         # PHY pair down (polarity swap)
+    (51.5, 43.7, W - 12.0, 46.3),                                  # PHY -> ESD U5 -> DUT USB-A, y 45.0
+    _mv((55.5, 30.3, 92.0, 32.2), CORE_D)[:2] + (W - 6.0, 16.2),   # MCU -> ESD U3 -> CONTROL (FS)
+    _mv((11.0, 54.9, 23.2, 57.1), SOL_D), _mv((20.6, 48.0, 22.6, 57.1), SOL_D),   # +12 V trunk to SOL OUT
+    _mv((10.8, 49.6, 13.6, 52.4), SOL_D),                          # SOL OUT SW -> Q1 drain
 ]
 KEEPOUT_LATE = [
-    (36.5, 24.5, 57.5, 45.5),    # MCU + fan-out ring
-    (40.0, 43.0, 56.5, 50.0),    # ULPI channel between MCU and PHY
+    _mv((36.5, 24.5, 57.5, 45.5), CORE_D),    # MCU + fan-out ring
+    _mv((40.0, 43.0, 56.5, 50.0), CORE_D),    # ULPI channel between MCU and PHY
+    _mv((35.0, 45.0, 56.0, 62.5), CORE_D),    # PHY, its crystal and the scripted lanes left of it
 ]
 
 REGION = {}
@@ -210,7 +199,7 @@ NETCLASS_RULES = [
     ("HighCurrent", ["/Power/DC_IN", "/Power/DC_F", "+12V", "/Solenoid driver/SOL_*", "/EM driver/EM_OUT*"]),
     ("Power", ["+5V", "+3V3", "VSW", "VBUS_CTL", "/USB/VBUS_*", "/USB/PHY_VDD*", "/MCU/VDDA",
                "/MCU/VCAP*"]),
-    ("USB_HS", ["/USB/PHY_D*", "/USB/HID_D*", "/USB/DUT_D*"]),
+    ("USB_HS", ["/USB/DUT_D*"]),
     ("USB_FS", ["CTL_D*"]),
     ("ULPI", ["ULPI_D*", "ULPI_CK", "ULPI_STP", "ULPI_DIR", "ULPI_NXT"]),
     ("Closer", ["/Closers/CH*_A", "/Closers/CH*_B", "/Closers/*_EXT"]),
@@ -277,6 +266,10 @@ def main():
     padnet = {k: (v.replace("/", "{slash}") if v.startswith("unconnected-(") else v) for k, v in padnet.items()}
 
     board = pcbnew.LoadBoard(os.path.join(HERE, "pcb_template.kicad_pcb"))   # outline only
+    for d in board.GetDrawings():
+        if d.GetLayer() == pcbnew.Edge_Cuts:
+            d.SetStart(P(0, 0))
+            d.SetEnd(P(W, H))
 
     # nets
     nets = {}
@@ -384,10 +377,14 @@ def main():
         occ.append(b)
 
     for ref, (x, y, rot) in NEAR.items():
+        if ref in placed:
+            continue
         try_place(ref, x, y, [rot], maxr=3.0, step=0.1)
 
     # anchored passives: start just outside the anchor pad, away from the package centre
     for ref, (aref, apad, rot) in ANCHOR.items():
+        if ref in placed:          # CLUSTER parts keep their v0.8 spot
+            continue
         px, py = pad_local(aref, apad)
         a = fps[aref].GetPosition()
         ax, ay = pcbnew.ToMM(a.x) - OX, pcbnew.ToMM(a.y) - OY

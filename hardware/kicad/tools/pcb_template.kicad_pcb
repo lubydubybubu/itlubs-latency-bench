@@ -8,11 +8,11 @@
 	)
 	(paper "A4")
 	(title_block
-		(title "itlubs-bench v0.8 (STM32H743VIT6)")
-		(date "2026-12-16")
-		(rev "0.8")
+		(title "itlubs-bench v0.9 (STM32H743VIT6)")
+		(date "2026-12-17")
+		(rev "0.9")
 		(company "itlubs")
-		(comment 1 "v0.8: empty 4-layer board (F.Cu / GND / PWR / B.Cu), outline only; placement and routing are the next step")
+		(comment 1 "v0.9: empty 4-layer board (F.Cu / GND / PWR / B.Cu); build_pcb.py sets the outline (kicad_io W x H)")
 	)
 	(layers
 		(0 "F.Cu" signal)

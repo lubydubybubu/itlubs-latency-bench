@@ -2,11 +2,11 @@
 """Write the JLCPCB fabrication / assembly package to hardware/kicad/fab/.
 
   fab/gerbers/            Gerber X2 (Protel extensions) + Excellon drill (PTH / NPTH)
-  fab/itlubs-bench-v0.8-gerbers.zip   the above, zipped for upload
+  fab/itlubs-bench-v0.9-gerbers.zip   the above, zipped for upload
   fab/bom-jlcpcb.csv      JLCPCB BOM (Comment, Designator, Footprint, LCSC Part #) - SMT parts
   fab/cpl-jlcpcb.csv      JLCPCB CPL (Designator, Mid X, Mid Y, Layer, Rotation) - SMT parts
   fab/bom-full.csv        every part incl. through-hole (hand-soldered) and DNP
-  fab/itlubs-bench-v0.8.pdf   copper / silk / fab layers, one page per layer
+  fab/itlubs-bench-v0.9.pdf   copper / silk / fab layers, one page per layer
   fab/render-top.png, fab/render-bottom.png   kicad-cli 3D renders
   fab/drc.rpt             DRC report
 
@@ -29,7 +29,7 @@ from parts import lcsc_for  # noqa: E402
 
 PCB = os.path.join(KDIR, "itlubs-bench.kicad_pcb")
 FAB = os.path.join(KDIR, "fab")
-NAME = "itlubs-bench-v0.8"
+NAME = "itlubs-bench-v0.9"
 
 LAYERS = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu", "F.Paste", "B.Paste", "F.Silkscreen", "B.Silkscreen",
           "F.Mask", "B.Mask", "Edge.Cuts"]

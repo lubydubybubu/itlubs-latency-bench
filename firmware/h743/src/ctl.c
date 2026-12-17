@@ -61,16 +61,13 @@ static struct {
     /* sensor jig: drive start */
     int have_sense;
     uint64_t t_cmd, t_sense;
-    /* click/key: channel list and order, current cycle's channel and phase */
-    int ch, closer_on, phase, onset_act;
-    int nch, alt;
-    uint8_t chs[CTL_NCLOSER];
-    uint32_t cycle, total; /* cycles started / count x nch */
+    /* click/key: closer state and phase of the current cycle */
+    int closer_on, phase, onset_act;
     uint64_t t_act;
 } run;
 
-/* Per-channel click/key configuration (CLICKCH), kept across runs. */
-static struct click_cfg cfg[CTL_NCLOSER];
+/* Click/key configuration (CLICKCH), kept across runs. */
+static struct click_cfg cfg;
 
 /* last DUT state seen (all reports, run or not): the condition at window open */
 static struct hid_state dut_last;
@@ -147,24 +144,24 @@ static void sensor_result(void)
 
 static int target_down(const struct hid_state *s)
 {
-    const struct click_cfg *c = &cfg[run.ch];
+    const struct click_cfg *c = &cfg;
     return c->kind == 'k' ? hid_key_down(s, (uint8_t)c->target) : hid_button_down(s, (uint8_t)c->target);
 }
 
 /* Onset of the current window: the closer command (act), or the first SENSE
- * edge of the channel towards the closed (press) / open (release) node level.
+ * edge towards the closed (press) / open (release) node level.
  * matrix: the read line only follows the switch while its scan line is
  * driven, so the release can never be seen on the node: release is act. */
 static int phase_act(void)
 {
-    const struct click_cfg *c = &cfg[run.ch];
+    const struct click_cfg *c = &cfg;
     return c->act || (c->wiring == CW_MATRIX && run.phase == PH_RELEASE);
 }
 /* EV_SENSE level: 1 = node low. gnd and matrix (active-low scan) nodes go
  * low when closed, vcc nodes go high. */
 static uint8_t phase_level(void)
 {
-    int closed_low = cfg[run.ch].wiring != CW_VCC;
+    int closed_low = cfg.wiring != CW_VCC;
     return (uint8_t)(run.phase == PH_PRESS ? closed_low : !closed_low);
 }
 
@@ -175,9 +172,9 @@ static void click_result(void)
     double latency = flag == 0 ? tb_us(r.t_report - r.t_onset) : 0.0;
     double onset = r.have_onset ? tb_us(r.t_onset - run.t_act) : -1.0;
     double total = flag == 0 ? tb_us(r.t_report - run.t_act) : -1.0;
-    out("RES;%lu,%ld,%d;edge=%s;onset=%s;onset_us=%.3f;total_us=%.3f;target=%c%u;ch=%d", (unsigned long)run.index,
+    out("RES;%lu,%ld,%d;edge=%s;onset=%s;onset_us=%.3f;total_us=%.3f;target=%c%u", (unsigned long)run.index,
         (long)(latency + 0.5), flag, run.phase == PH_PRESS ? "press" : "release", run.onset_act ? "act" : "sense",
-        onset, total, cfg[run.ch].kind, cfg[run.ch].target, run.ch + 1);
+        onset, total, cfg.kind, cfg.target);
 }
 
 static void window_open(uint64_t t, int stateful, int cond_now)
@@ -190,7 +187,7 @@ static void window_open(uint64_t t, int stateful, int cond_now)
 static void run_start(uint32_t interval_ms, uint32_t duration_ms, uint32_t count)
 {
     actuators_off(); /* a run restarted mid-pulse must not leave the solenoid on */
-    if (run.closer_on) port_closer(run.ch, 0);
+    if (run.closer_on) port_closer(0);
     memset(&run, 0, sizeof(run));
     run.kind = RUN_SENSOR;
     run.interval = ms_to_ticks(interval_ms);
@@ -205,41 +202,22 @@ static void run_start(uint32_t interval_ms, uint32_t duration_ms, uint32_t count
 
 static const char *const wiring_name[] = {"gnd", "vcc", "matrix"};
 
-/* chs: 0-based channels, each configured (cfg[].kind != 0). alt: one cycle
- * per channel in turn (1,2,1,2,..); else all cycles of the first channel,
- * then the next (seq). count = cycles per channel. */
-static void click_start(const uint8_t *chs, int nch, int alt, uint32_t interval_ms, uint32_t hold_ms, uint32_t count)
+static void click_start(uint32_t interval_ms, uint32_t hold_ms, uint32_t count)
 {
     actuators_off();
-    if (run.closer_on) port_closer(run.ch, 0);
+    if (run.closer_on) port_closer(0);
     memset(&run, 0, sizeof(run));
     run.kind = RUN_CLICK;
-    run.nch = nch;
-    run.alt = alt;
-    memcpy(run.chs, chs, (size_t)nch);
-    run.ch = chs[0];
     run.interval = ms_to_ticks(interval_ms);
     run.duration = ms_to_ticks(hold_ms);
     run.gap = run.interval - run.duration;
     run.count = count;
-    run.total = count * (uint32_t)nch;
     run.next_on = tb_now() + ms_to_ticks(10);
     run.active = 1;
-    char lch[16] = "", ltg[48] = "", lw[40] = "", lo[40] = "";
-    int keys = 0, buttons = 0;
-    for (int i = 0; i < nch; i++) {
-        const struct click_cfg *c = &cfg[chs[i]];
-        const char *sep = i ? "," : "";
-        keys += c->kind == 'k', buttons += c->kind == 'b';
-        snprintf(lch + strlen(lch), sizeof lch - strlen(lch), "%s%d", sep, chs[i] + 1);
-        snprintf(ltg + strlen(ltg), sizeof ltg - strlen(ltg), "%s%c%u", sep, c->kind, c->target);
-        snprintf(lw + strlen(lw), sizeof lw - strlen(lw), "%s%s", sep, wiring_name[c->wiring]);
-        snprintf(lo + strlen(lo), sizeof lo - strlen(lo), "%s%s", sep, c->act ? "act" : "sense");
-    }
-    out("RUN;mode=%s;actuator=closer;ch=%s;order=%s;interval_ms=%lu;duration_ms=%lu;count=%lu;target=%s;wiring=%s;onset=%s;"
+    out("RUN;mode=%s;actuator=closer;interval_ms=%lu;duration_ms=%lu;count=%lu;target=%c%u;wiring=%s;onset=%s;"
         "capture=board-host",
-        keys && buttons ? "mixed" : (keys ? "key" : "click"), lch, alt ? "alt" : "seq", (unsigned long)interval_ms,
-        (unsigned long)hold_ms, (unsigned long)count, ltg, lw, lo);
+        cfg.kind == 'k' ? "key" : "click", (unsigned long)interval_ms, (unsigned long)hold_ms, (unsigned long)count,
+        cfg.kind, cfg.target, wiring_name[cfg.wiring], cfg.act ? "act" : "sense");
 }
 
 /* Click/key run: each cycle closes the closer (press window) for `duration`,
@@ -254,7 +232,7 @@ static void click_poll(uint64_t now)
     if (run.closer_on) {
         if (now < run.off_at) return;
         if (run.waiting) click_result(); /* press window timed out */
-        run.t_act = port_closer(run.ch, 0);
+        run.t_act = port_closer(0);
         run.closer_on = 0;
         run.off_done = run.t_act;
         /* the release window and the next close run from the actual open,
@@ -268,18 +246,14 @@ static void click_poll(uint64_t now)
     }
     if (now < run.next_on) return;
     if (run.waiting) click_result(); /* release window timed out */
-    if (run.cycle >= run.total) {
+    if (run.index >= run.count) {
         run.active = 0;
-        out("DONE;count=%lu;capture=board-host", (unsigned long)run.total);
+        out("DONE;count=%lu;capture=board-host", (unsigned long)run.count);
         return;
     }
-    if (run.cycle > 0 && now < run.off_done + run.gap) return;
-    /* this cycle's channel and its per-channel index (CSV index column) */
-    uint32_t k = run.cycle++;
-    uint32_t slot = run.alt ? k % (uint32_t)run.nch : k / run.count;
-    run.index = run.alt ? k / (uint32_t)run.nch + 1 : k % run.count + 1;
-    run.ch = run.chs[slot];
-    run.t_act = port_closer(run.ch, 1);
+    if (run.index > 0 && now < run.off_done + run.gap) return;
+    run.index++;
+    run.t_act = port_closer(1);
     run.closer_on = 1;
     run.off_at = run.t_act + run.duration; /* from the actual close */
     run.phase = PH_PRESS;
@@ -334,7 +308,7 @@ void ctl_event(const struct event *e)
          * the level of this phase (closed at press, open at release):
          * chatter or a glitch the other way before it does not count, later
          * edges (bounce, matrix scan pulses) are ignored by lm_onset */
-        if (e->kind == EV_SENSE && e->ch == run.ch && !run.onset_act && e->t >= run.t_act &&
+        if (e->kind == EV_SENSE && !run.onset_act && e->t >= run.t_act &&
             e->level == phase_level())
             lm_onset(&run.m, e->t);
     } else if (e->kind == EV_SOLSENSE && e->level == 0 && !run.have_sense && !run.m.have_onset && e->t >= run.t_cmd) {
@@ -374,7 +348,7 @@ static void ctl_stop(void)
 {
     run.active = 0;
     run.waiting = 0;
-    run.closer_on = 0; /* port_stop_board opens every closer */
+    run.closer_on = 0; /* port_stop_board opens the closer */
     actuators_off();
     port_stop_board();
     stop_ack_pending = 1;
@@ -400,25 +374,6 @@ static int click_cfg_parse(struct click_cfg *c, const char *tg, const char *wiri
     return 0;
 }
 
-/* "1" or "1,3,4" -> 0-based channels (no repeats); count, or -1 */
-static int parse_channels(const char *a, uint8_t *chs)
-{
-    int n = 0;
-    unsigned seen = 0;
-    if (!a || !*a) return -1;
-    for (const char *p = a;;) {
-        if (*p < '1' || *p > '0' + CTL_NCLOSER) return -1;
-        int ch = *p - '1';
-        if (seen & (1u << ch)) return -1;
-        seen |= 1u << ch;
-        chs[n++] = (uint8_t)ch;
-        p++;
-        if (!*p) return n;
-        if (*p != ',') return -1;
-        p++;
-    }
-}
-
 static void command(char *s)
 {
     char *cmd = strtok(s, " ");
@@ -426,8 +381,6 @@ static void command(char *s)
     char *a2 = strtok(NULL, " ");
     char *a3 = strtok(NULL, " ");
     char *a4 = strtok(NULL, " ");
-    char *a5 = strtok(NULL, " ");
-    char *a6 = strtok(NULL, " ");
     if (!cmd) return;
     /* EMRUN: alias kept for older web pages; the jig is driven by the solenoid */
     if (!strcmp(cmd, "SOLRUN") || !strcmp(cmd, "EMRUN")) {
@@ -437,45 +390,29 @@ static void command(char *s)
         else
             run_start((uint32_t)iv, (uint32_t)du, (uint32_t)n);
     } else if (!strcmp(cmd, "CLICKCH")) {
-        /* CLICKCH <ch> <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act] */
-        long ch = a1 ? atol(a1) : 0;
+        /* CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act] */
         struct click_cfg c;
-        if (ch < 1 || ch > CTL_NCLOSER || !a2 || (a2 && strcmp(a2, "off") && click_cfg_parse(&c, a2, a3, a4) < 0) || a5) {
+        if (!a1 || (strcmp(a1, "off") && click_cfg_parse(&c, a1, a2, a3) < 0) || a4 || (!strcmp(a1, "off") && a2)) {
             out("ERR;cmd=CLICKCH;reason=args");
         } else if (run.active && run.kind == RUN_CLICK) {
             out("ERR;cmd=CLICKCH;reason=busy");
-        } else if (!strcmp(a2, "off")) {
-            memset(&cfg[ch - 1], 0, sizeof(cfg[0]));
-            out("CLICKCH;ch=%ld;target=off", ch);
+        } else if (!strcmp(a1, "off")) {
+            memset(&cfg, 0, sizeof(cfg));
+            out("CLICKCH;target=off");
         } else {
-            cfg[ch - 1] = c;
-            out("CLICKCH;ch=%ld;target=%c%u;wiring=%s;onset=%s", ch, c.kind, c.target, wiring_name[c.wiring],
+            cfg = c;
+            out("CLICKCH;target=%c%u;wiring=%s;onset=%s", c.kind, c.target, wiring_name[c.wiring],
                 c.act ? "act" : "sense");
         }
     } else if (!strcmp(cmd, "CLICKRUN")) {
-        /* CLICKRUN <ch[,ch..]> <interval_ms> <hold_ms> <count> [alt|seq]   channels set up by CLICKCH
-         * CLICKRUN <ch> <interval_ms> <hold_ms> <count> <b<n>|k<usage>> [act]   one channel, gnd wiring */
-        long iv = a2 ? atol(a2) : 0, du = a3 ? atol(a3) : 0, n = a4 ? atol(a4) : 0;
-        uint8_t chs[CTL_NCLOSER];
-        int nch = parse_channels(a1, chs);
-        int legacy = a5 && (a5[0] == 'b' || a5[0] == 'k');
-        int alt = a5 && !strcmp(a5, "alt");
-        struct click_cfg c;
-        int bad = nch <= 0 || iv <= 0 || iv > 60000 || du <= 0 || du >= iv || n <= 0 || n > 100000;
-        if (legacy) bad = bad || nch != 1 || click_cfg_parse(&c, a5, "gnd", a6) < 0;
-        else bad = bad || (a5 && !alt && strcmp(a5, "seq")) || a6;
-        int unset = -1;
-        if (!bad && !legacy)
-            for (int i = 0; i < nch; i++)
-                if (!cfg[chs[i]].kind) unset = chs[i];
-        if (bad) {
+        /* CLICKRUN <interval_ms> <hold_ms> <count>   target and wiring set up by CLICKCH */
+        long iv = a1 ? atol(a1) : 0, du = a2 ? atol(a2) : 0, n = a3 ? atol(a3) : 0;
+        if (iv <= 0 || iv > 60000 || du <= 0 || du >= iv || n <= 0 || n > 100000 || a4)
             out("ERR;cmd=CLICKRUN;reason=args");
-        } else if (unset >= 0) {
-            out("ERR;cmd=CLICKRUN;reason=unconfigured;ch=%d", unset + 1);
-        } else {
-            if (legacy) cfg[chs[0]] = c;
-            click_start(chs, nch, alt, (uint32_t)iv, (uint32_t)du, (uint32_t)n);
-        }
+        else if (!cfg.kind)
+            out("ERR;cmd=CLICKRUN;reason=unconfigured");
+        else
+            click_start((uint32_t)iv, (uint32_t)du, (uint32_t)n);
     } else if (!strcmp(cmd, "EMOUT")) { /* EM OUT H-bridge, manual (use on the jig unknown) */
         int in1 = a1 && !strcmp(a1, "FWD"), in2 = a1 && !strcmp(a1, "REV");
         if (!in1 && !in2 && !(a1 && !strcmp(a1, "OFF"))) {
@@ -528,7 +465,7 @@ void ctl_commands(void)
 void ctl_reset(void)
 {
     memset(&run, 0, sizeof(run));
-    memset(cfg, 0, sizeof(cfg));
+    memset(&cfg, 0, sizeof(cfg));
     memset(&dut_last, 0, sizeof(dut_last));
     stop_ack_pending = 0;
     rx_dropped_reported = 0;

@@ -393,7 +393,7 @@ int port_write(const char *s, uint16_t n)
 }
 void port_stop_board(void) {}
 int port_dut_ready(void) { return 1; }
-uint64_t port_closer(int ch, int on) { (void)ch, (void)on; return tb_now(); }
+uint64_t port_closer(int on) { (void)on; return tb_now(); }
 void port_command(char *cmd, char *a1, char *a2, char *a3)
 {
     (void)a1, (void)a2, (void)a3;
@@ -437,15 +437,14 @@ static void board_reset(void)
     cdc_fail = 0;
     observe();
 
-    /* main.c gpio_init: actuator pins and closers (PE8/10/12/15) GPIO outputs, low */
-    const int epins[7] = {9, 11, 13, 8, 10, 12, 15};
-    for (int i = 0; i < 7; i++) fake_gpioe.MODER = (fake_gpioe.MODER & ~(3u << (2 * epins[i]))) | (1u << (2 * epins[i]));
+    /* main.c gpio_init: actuator pins and the closer (PE8) GPIO outputs, low */
+    const int epins[4] = {9, 11, 13, 8};
+    for (int i = 0; i < 4; i++) fake_gpioe.MODER = (fake_gpioe.MODER & ~(3u << (2 * epins[i]))) | (1u << (2 * epins[i]));
     fake_gpiod.MODER = (fake_gpiod.MODER & ~(3u << 16)) | (1u << 16);
     /* timebase.c / main.c priorities */
     nv_prio[TIM2_IRQn] = IRQ_PRIO_CAPTURE, nv_en[TIM2_IRQn] = 1;
-    nv_prio[6] = IRQ_PRIO_EXTI, nv_en[6] = 1;   /* EXTI0 */
     nv_prio[40] = IRQ_PRIO_EXTI, nv_en[40] = 1; /* EXTI15_10 */
-    nv_prio[77] = 5, nv_en[77] = 1;             /* OTG_HS */
+    nv_prio[77] = IRQ_PRIO_USBH, nv_en[77] = 1; /* OTG_HS (DUT host) */
     nv_prio[101] = 6, nv_en[101] = 1;           /* OTG_FS */
     cmdq_reset();
     ctl_reset();
@@ -847,23 +846,15 @@ static int g_fuzz(void)
     return 0;
 }
 
-/* NMI and every fault vector: each actuator output and each closer reads
- * low at the pad right after the handler, from any state (closers closed,
+/* NMI and every fault vector: each actuator output and the closer read
+ * low at the pad right after the handler, from any state (closer closed,
  * SOL pulse, EM forward, MARKER on), with interrupts masked or not. STOP
- * opens the closers through main.c; a fault must do it itself. */
+ * opens the closer through main.c; a fault must do it itself. */
 #ifndef OLD_GUARD_API
 static jmp_buf fault_jb;
 void fake_fault_halt(void) { longjmp(fault_jb, 1); }
 
-static int closer_pads(void)
-{
-    int m = 0;
-    for (int i = 0; i < NCLOSER; i++) {
-        int pin = __builtin_ctz(CTRL_PIN[i]);
-        m |= pin_level(&fake_gpioe, pin, 0) << i;
-    }
-    return m;
-}
+static int closer_pads(void) { return pin_level(&fake_gpioe, __builtin_ctz(CTRL_PIN), 0); }
 
 static int g_fault(void)
 {
@@ -876,7 +867,7 @@ static int g_fault(void)
             char what[64];
             snprintf(what, sizeof what, "fault %s state %d", vname[v], st);
             board_reset();
-            for (int i = 0; i < NCLOSER; i++) CTRL_PORT->ODR |= CTRL_PIN[i]; /* every closer closed */
+            CTRL_PORT->ODR |= CTRL_PIN; /* closer closed */
             if (st == 0) {
                 port_marker(1);
             } else if (st == 1) {
@@ -887,7 +878,7 @@ static int g_fault(void)
                 cmd("EMOUT FWD");
             }
             settle();
-            if (closer_pads() != 0xF) fail(what, "closers not closed before the fault (%x)", closer_pads());
+            if (closer_pads() != 1) fail(what, "closer not closed before the fault (%x)", closer_pads());
             if (!any_high()) fail(what, "no actuator output on before the fault");
             isr_dead = 1; /* a fault: no ISR and no main loop from here */
             if (st == 2) __disable_irq();
@@ -896,7 +887,7 @@ static int g_fault(void)
                 fail(what, "handler returned");
             }
             sync();
-            if (closer_pads()) fail(what, "closer(s) still closed after the fault handler: %x", closer_pads());
+            if (closer_pads()) fail(what, "closer still closed after the fault handler: %x", closer_pads());
             if (any_high())
                 fail(what, "output high after the fault handler (IN1=%d IN2=%d SOL=%d MARKER=%d)", lvl[P_EM1], lvl[P_EM2],
                      lvl[P_SOL], lvl[P_MARKER]);
@@ -906,7 +897,7 @@ static int g_fault(void)
             cases++;
         }
     }
-    printf("fault: %d fault entries, every closer open and every actuator pin low at the pad\n", cases);
+    printf("fault: %d fault entries, closer open and every actuator pin low at the pad\n", cases);
     return 0;
 }
 #endif
