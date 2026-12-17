@@ -14,4 +14,7 @@ fp-info-cache
 _autosave-*
 *.lck
 erc-*.rpt
+drc-*.rpt
 .pio/
+# Freerouting writes its own log next to the working directory
+hardware/kicad/logs/

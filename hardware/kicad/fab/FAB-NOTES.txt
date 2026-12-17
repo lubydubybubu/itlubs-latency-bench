@@ -1,0 +1,11 @@
+itlubs-bench v0.8 - fabrication notes (JLCPCB)
+
+Board      100 x 100 mm, 1.6 mm, 4 layers, stackup JLC04161H-7628 (impedance-controlled order:
+           USB HS differential 0.28 / 0.17 mm on L1 over L2 GND, target 90 ohm)
+Finish     lead-free HASL
+Vias       EPOXY FILLED & CAPPED (via-in-pad) - REQUIRED.
+           U8 (USB3300, QFN-32) has 4 GND vias (0.6 / 0.3 mm) inside its exposed pad (pad 33).
+           Open vias there would wick the exposed-pad solder during reflow.  Every other via is
+           outside the SMD pads (tools/check_via_in_pad.py).  JLCPCB applies the option to all vias.
+Min via    0.45 / 0.20 mm (USB-C jumpers, pair layer changes, return vias); standard 0.6 / 0.3 mm
+Assembly   top side only; bom-jlcpcb.csv + cpl-jlcpcb.csv (check rotations in the placement preview)

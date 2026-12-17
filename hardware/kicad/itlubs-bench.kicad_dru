@@ -1,0 +1,20 @@
+(version 1)
+
+# USB pairs: keep the F.Cu / B.Cu GND pour 0.5 mm away so the pair stays a microstrip
+# over the In1 GND plane (90 ohm differential) instead of a coplanar line.
+(rule "USB pair to pour"
+	(condition "(A.NetClass == 'USB_HS' || A.NetClass == 'USB_FS') && B.Type == 'Zone'")
+	(layer outer)
+	(constraint clearance (min 0.5)))
+
+# Direct-wiring closer terminals (A/B nodes of the DUT switch, external inputs): 0.3 mm
+# to everything else (net class), plus 1.0 mm from the 12 V solenoid / EM power nets.
+(rule "Closer to 12 V power"
+	(condition "A.NetClass == 'Closer' && B.NetClass == 'HighCurrent'")
+	(constraint clearance (min 1.0)))
+
+# 12 V power nets keep 0.25 mm to everything (net class) and 0.4 mm to the pours.
+(rule "HighCurrent to pour"
+	(condition "A.NetClass == 'HighCurrent' && B.Type == 'Zone'")
+	(constraint clearance (min 0.4)))
+

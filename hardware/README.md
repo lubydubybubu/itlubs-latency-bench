@@ -16,9 +16,19 @@ hardware/
     closers.kicad_sch        직결 클로저 4채널, CONTACT, PC IN, MOTION 입력
     em.kicad_sch             EM OUT H-브리지 (원래 보드와 같음, 지그에서의 용도 불명 = 선택)
     sol.kicad_sch            센서 지그 솔레노이드: SOL12V 입력, 로우사이드 N-MOSFET, 클램프, 구동 시작 감지
-    itlubs-bench.kicad_pcb   빈 4층 보드 (외곽선만 있음)
+    itlubs-bench.kicad_pcb   4층 PCB (배치, 배선 완료. 6장)
+    itlubs-bench.kicad_dru   추가 DRC 규칙 (USB 쌍-채움, Closer-12 V 간격)
     sym-lib-table, fp-lib-table   KiCad 표준 라이브러리만 참조
     tools/gen_schematic.py   회로도 초기 생성 스크립트
+    tools/build_pcb.py       PCB 배치, 넷 클래스, 스택업 (parts.py: LCSC 품번, pcb_template.kicad_pcb: 외곽선)
+    tools/route_pcb.py       중요 넷 스크립트 배선 + Freerouting 2단계
+    tools/repair_route.py    남은 미연결을 그리드 A* 배선으로 마무리
+    tools/finish_pcb.py      GND 채움, 스티칭 비아, 실크
+    tools/review_fixes.py    레이아웃 리뷰 반영 (패드 밖 비아, USB HS 기준면, EM 출력 경로)
+    tools/check_via_in_pad.py   CI: SMD 패드에 걸친 비아 검사
+    tools/check_ulpi.py      CI: ULPI 길이, USB HS B.Cu 구간 기준면 검사
+    tools/make_fab.py        fab/ 생성 (Gerber, 드릴, JLC BOM/CPL, PDF, 렌더, DRC)
+    fab/                     JLCPCB 제조 파일 (6.6)
 firmware/h743/               STM32CubeH7 HAL + ST USB 디바이스 라이브러리, PlatformIO (pio run)
 web/benchmark/index.html     기존 측정 페이지 + H743 프로토콜 어댑터
 ```
@@ -485,7 +495,7 @@ RX FIFO를 먼저 비우는 이유: HAL은 채널 인터럽트(HCINT)를 RXFLVL�
 - `different_unit_net` 규칙은 프로젝트에서 꺼 두었습니다(KiCad 9.0.9 `kicad-cli`가 PWR_FLAG가 있는 넷에서 이 검사 중 segfault). 다중 유닛 심볼이 없어 놓치는 검사는 없습니다.
 - CI: `kicad-erc` 잡이 `--severity-error --exit-code-violations`로 실행합니다.
 - `tools/gen_schematic.py`는 초기 생성용입니다. GUI에서 편집을 시작하면 다시 생성하지 마세요.
-- PCB 배치와 배선은 다음 단계입니다. `.kicad_pcb`에는 4층 설정과 외곽선만 있습니다.
+- PCB 배치와 배선은 6장에 있습니다.
 
 ### 데이터시트로 확정할 항목
 - TMUX1101: VSW 5 V에서 SEL 입력 임계값(3.3 V 구동), Ron, 누설.
@@ -498,7 +508,149 @@ RX FIFO를 먼저 비우는 이유: HAL은 채널 인터럽트(HCINT)를 RXFLVL�
 
 ---
 
-## 6. 기록: 눈쟁이 벤치마크 v0.6
+## 6. PCB 레이아웃 (v0.8)
+
+> **주문 전 상태.** 아래 파일은 제조사에 올리지 않았고 주문도 하지 않았습니다. 6.7의 확인 항목을 끝낸 뒤 주문하세요.
+
+### 6.1 보드와 커넥터 배치
+
+- **크기 100 × 100 mm, 1.6 mm, 4층**, 모서리 M3 구멍 4개(현행 보드와 같음). 부품은 **윗면에만** 실장합니다(SMT 166개, 스루홀 21개).
+- 현행 보드(`reference photo, not in repo`)의 커넥터 면을 유지했습니다.
+  - 왼쪽 변: 12 V 잭(J1, 위), `SOL12V` 입력(J15), `SOL OUT`(J16), `EM OUT`(J14, 아래).
+  - 오른쪽 변: `CONTROL` USB-C(J4, 위), `DUT` USB-A(J6, 가운데), `HS HID` USB-C(J5, 아래).
+  - 아래 변: 클로저 단자 `CLICK`, `SENS`, `KEY1`, `KEY2`(J7–J10, 각 A/B/G 3핀 5.08 mm).
+  - 위 변: `MOTION`(J13), `CONTACT`(J11), `PC IN`(J12).
+- 현행 보드와 다른 점과 이유:
+  - **CONTACT를 위 변으로 옮김**: 타이밍 입력(MOTION, CONTACT, PC IN)을 한 변에 모아 솔레노이드/EM 12 V 루프(왼쪽 변)에서 떼어 놓았습니다.
+  - **KEY1/KEY2 단자 추가**(v0.8 회로도의 4채널 클로저).
+  - **DUT USB-A를 CONTROL과 HS HID 사이에** 둠: FSUSB42 핀 순서(HSD2가 HSD1보다 위)에서 쌍이 서로 교차하지 않는 유일한 배치입니다.
+  - **EM OUT을 왼쪽 변 아래로**: 12 V 잭과 DRV8871을 같은 변에 두어 고전류 경로를 짧게 했습니다.
+  - **DC 잭은 하나**(v0.8 회로도). SOL12V는 단자 입력이고, `JP4`(SOL<-12V)를 꽂으면 잭에서 공급합니다.
+
+### 6.2 적층 (JLCPCB JLC04161H-7628)
+
+| 층 | 두께 | 용도 |
+|---|---|---|
+| F.Cu | 35 µm (1 oz) | 부품, 신호, USB 차동쌍, GND 채움 |
+| 프리프레그 7628 | 0.2104 mm, εr 4.4 | |
+| In1.Cu | 15.2 µm | **GND 전면** (끊김 없음) |
+| 코어 | 1.065 mm, εr 4.6 | |
+| In2.Cu | 15.2 µm | **+3V3 전면** |
+| 프리프레그 7628 | 0.2104 mm | |
+| B.Cu | 35 µm | 신호, 점퍼, GND 채움 |
+
+마감은 무연 HASL입니다. 스택업은 `.kicad_pcb`의 Board Setup에 들어 있습니다.
+
+**4층 + 한 면 실장을 고른 이유.** 오너는 양면 실장과 2층도 허용했지만, 2층에서는 USB HS 쌍과 ULPI 12가닥 밑에 끊기지 않는 GND 기준면을 둘 수 없습니다(신호와 전원이 같은 두 층을 나눠 써야 함). 2층 1.6 mm에서 90 Ω 차동을 만들려면 선폭이 1 mm 가까이 되어 USB-C/QFN 패드에 들어가지 않습니다. 4층 JLC 표준 스택업은 추가 비용 없이 0.21 mm 프리프레그 위 마이크로스트립을 주므로 그대로 썼습니다. 부품은 위에 모두 들어가서 양면 실장(PCBA 비용 증가)은 쓰지 않았습니다.
+
+### 6.3 넷 클래스와 규칙
+
+| 클래스 | 선폭 | 간격 | 넷 |
+|---|---|---|---|
+| Default | 0.2 | 0.15 | 나머지 |
+| Power | 0.4 | 0.15 | +5V, +3V3, VSW, PHY 1.8 V 등 |
+| HighCurrent | 1.0 | 0.25 | +12V, SOL_*, EM 출력 |
+| USB_HS / USB_FS | 0.28 (쌍 간격 0.17) | 0.15 | PHY/HID/DUT D±, CTL D± |
+| ULPI | 0.2 | 0.15 | ULPI_D0–D7, CK, DIR, NXT, STP, RST |
+| Closer | 0.3 | **0.3** | 클로저 A/B 노드, 외부 입력 |
+
+`itlubs-bench.kicad_dru`의 추가 규칙: USB 쌍과 바깥층 GND 채움 사이 0.5 mm, Closer와 HighCurrent 사이 **1.0 mm**, HighCurrent와 채움 사이 0.4 mm. 제조 규칙은 JLC 4층 기준(최소 선폭/간격 0.127 mm, 비아 0.45/0.2 mm, 외곽까지 0.3 mm)입니다.
+
+### 6.4 중요 넷에서 지킨 것
+
+- **USB HS D+/D− 90 Ω 차동**: L1 마이크로스트립(In1 GND 기준), 선폭 0.28 mm, 간격 0.17 mm. Hammerstad–Jensen + 결합 보정으로 약 90 Ω(솔더마스크 아래에서는 몇 Ω 낮음)입니다. 쌍은 스크립트로 직접 그렸습니다(`route_pcb.py preroute()`): PHY → FSUSB42 → USBLC6 → HS HID USB-C / DUT USB-A, CONTROL은 MCU → USBLC6 → USB-C. 극성이 맞지 않는 곳(PHY → FSUSB42)은 D+를 비아로 한 번 B.Cu로 내려 D− 아래를 건너게 했고, USB-C의 A6/B6, A7/B7은 패드 뒤 작은 비아(0.45/0.2)와 B.Cu 점퍼로 묶었습니다. B.Cu에서 가장 가까운 면은 In2(+3V3)이므로, **PHY_DP 교차 구간(3.0 mm)과 HS HID USB-C 점퍼 밑에는 In2에 GND 섬**(구간 양옆 1 mm, `review_fixes.py`)을 두어 HS 쌍이 어디서나 GND를 기준으로 합니다. 쌍이 층을 바꾸는 비아마다 0.65 mm(HID 점퍼는 0.65–1.53 mm) 안에 GND 복귀 비아가 있고, 이 비아가 In1 GND와 In2 GND 섬을 잇습니다. `tools/check_ulpi.py`가 USB_HS 넷의 B.Cu 구간이 +3V3 면 위를 지나지 않는지 CI에서 검사합니다(리뷰 전 보드에서는 PHY_DP 2.1 mm로 실패). 쌍 근처 바깥층 채움은 0.5 mm 떨어뜨려 코플래너가 되지 않게 했습니다. KiCad는 `DP/DM` 이름을 차동쌍으로 인식하지 못해 차동쌍 DRC는 적용되지 않습니다(기하는 스크립트가 보장).
+- **ULPI**: PHY(U8)를 MCU 바로 아래에 두고, ULPI 넷을 다른 넷보다 먼저 배선해 잠갔습니다(Freerouting 1단계). MCU의 ULPI 핀이 패키지 세 변에 흩어져 있어(STP/DIR/NXT 왼쪽, D0–D6/CK 아래, D7 위) 길이가 7.7–36.6 mm로 벌어집니다.
+
+  | 넷 | 길이 (mm) | CK 대비 (mm / ps) |
+  |---|---|---|
+  | ULPI_CK | 19.9 | 0 |
+  | D0 / D1 / D2 / D3 | 21.0 / 7.7 / 7.7 / 9.4 | +1.1 / −12.2 / −12.2 / −10.5 → +6 / −74 / −74 / −64 |
+  | D4 / D5 / D6 / D7 | 9.4 / 13.5 / 15.7 / 25.9 | −10.5 / −6.4 / −4.2 / +6.0 → −64 / −39 / −25 / +36 |
+  | NXT / STP / DIR | 28.3 / 36.6 / 34.3 | +8.3 / +16.6 / +14.4 → +51 / +101 / +87 |
+
+  사행(미앤더) 맞춤은 하지 않았습니다. 60 MHz(주기 16.7 ns)에서 전체 편차 28.9 mm ≈ 175 ps, CK 대비 최대 +16.6 mm ≈ +101 ps(약 6 ps/mm)로 주기의 1 % 안쪽이고, USB3300 출력 지연과 STM32H7 셋업/홀드 여유(ns 단위)에 비해 작습니다. 사행을 넣으면 MCU-PHY 사이의 좁은 공간에서 다른 신호와 결합이 늘어 득보다 실이 크다고 봤습니다. `tools/check_ulpi.py`가 CI에서 각 선 ≤ 40 mm, 전체 편차 ≤ 32 mm, CK 대비 ≤ ±18 mm를 검사합니다. KiCad 9.0.9는 `.kicad_dru`에 간격 규칙이 함께 있으면 `length`/`skew` 규칙을 적용하지 않아 스크립트로 검사합니다. ULPI_RST는 정적 신호라 제외했습니다. F.Cu 구간은 끊김 없는 In1 GND면을 기준으로 하고, 비아 두 개로 B.Cu를 지나는 구간(CK, D5–D7, NXT, STP, DIR)은 In2 +3V3면을 기준으로 합니다(두 면은 디커플링 커패시터로 묶여 있고, 60 MHz 단일 종단 신호에서는 문제 되지 않는 수준). 층을 바꾸는 비아 12개마다 GND 비아를 붙였습니다: 10개는 1.6 mm 안(대부분 0.7 mm), MCU 쪽 D7 비아는 LQFP 패드 열과 신호선 사이에 자리가 없어 2.45 mm(MCU 몸체 아래), PHY 쪽 STP 비아는 기존 GND 비아까지 2.2 mm입니다.
+- **EM OUT (DRV8871, 최대 3.6 A)**: EM_OUT1/EM_OUT2 모두 1.5 mm입니다. EM_OUT2는 F.Cu로 J14 2번까지 그대로 가고, EM_OUT1은 U24 6번 핀에서 1.2 mm로 위(북쪽)로 빠져 0.6/0.3 mm 비아 3개(0.75 mm 간격)로 B.Cu에 내려간 뒤 1.5 mm로 J14 1번까지 갑니다(전에는 패드 안의 0.45 mm 비아 1개와 0.8 mm 선). PGND(7번) → C50(VM 바이패스) GND 연결은 이 비아 열 위쪽(0.3 mm)으로 옮겼습니다.
+- **패드 밖 비아**: SMD 패드에 걸친 비아는 모두 패드 밖으로 옮기고 짧은 선으로 이었습니다(도그본, `review_fixes.py`: D8/D10/D12 1번, U7 5번, U17 5번, J4 A9/B4, U1 1번, Y1 2번, C18 2번, U3/U5 5번). U3 5번은 이미 있던 같은 넷 비아로 합쳤고, U5 5번(DUT ESD의 VBUS)은 DUT 쌍의 45° 꺾임 두 곳을 0.2 mm 동쪽으로 밀어 자리를 만들었습니다(쌍 길이, 쌍 내 길이 차 변화 없음). 남은 것은 **USB3300(U8) 노출 패드의 GND 비아 4개**뿐이며, 패드가 QFN 핀으로 둘러싸여 패드 밖으로 뺄 곳이 없어 그대로 두고 **비아 메움+캡(via-in-pad) 공정으로 주문**합니다(6.8의 11번, `fab/FAB-NOTES.txt`). `tools/check_via_in_pad.py`가 CI에서 SMD 패드에 걸친 비아를 찾고, 허용 목록은 U8 33번 패드 하나입니다.
+- **크리스털**: HSE 25 MHz(Y1)는 MCU OSC 핀에서 패드 중심 기준 4–6 mm, PHY 24 MHz(Y2)는 XI/XO 핀에서 5–7 mm입니다. 부하 커패시터는 크리스털 패드에 붙였고, 크리스털 아래는 In1 GND면입니다.
+- **디커플링**: VDD 핀마다 100 nF를 그 핀 바로 옆에 두고(배치 스크립트의 `ANCHOR`), 핀 → 커패시터 → 비아(In2 +3V3) 순서로 짧게 연결했습니다. 커패시터 GND 패드는 가장 가까운 비아로 In1에 내립니다. VCAP 2.2 µF와 PHY 1.8 V 4.7 µF도 같은 방식입니다.
+- **솔레노이드/EM 고전류 루프**: 왼쪽 변에 모았습니다. J15 → F3 → D16 → SOL_12V 노드(C52, D17, D19) → J16 → Q1 드레인 → Q1 소스 → GND 비아. 1.0 mm 선이고, 루프 부품 전체가 약 26 × 19 mm 안에 들어갑니다(실제 전류 루프는 그보다 작음). 가장 가까운 타이밍 입력 비교기(U23)까지 약 28 mm, 클로저 채널(U11)까지 약 20 mm 떨어져 있고, Closer 넷과는 DRC 규칙으로 1.0 mm 이상 떨어집니다.
+- **클로저 채널**: 4채널을 아래 변을 따라 16.4 mm 간격으로 같은 모양으로 배치했습니다(단자 → ESD → TMUX1101 / CPC1017(미실장) → 분압 → TLV3501). A/B 노드는 Closer 클래스(0.3 mm 간격)이고, 채널 사이에는 GND 채움과 스티칭 비아가 들어갑니다.
+- **MOTION/SENSE 입력**: 비교기(U21–U23)를 위 변 단자 바로 아래에 두어 입력선이 짧고, 각 입력 옆에 단자의 GND 핀이 있어 복귀 경로가 같은 커넥터로 돌아갑니다. 비교기 히스테리시스 저항은 핀 옆에 고정했습니다.
+- **GND**: In1 전면 + F/B.Cu 남는 곳 GND 채움 + 4 mm 격자 스티칭 비아 154개.
+
+### 6.5 DRC
+
+`kicad-cli pcb drc --severity-all --schematic-parity` (KiCad 9.0.9) 결과: **오류 0, 미연결 0, 회로도 불일치 0**. CI(`kicad-drc` 작업)가 같은 검사를 `--severity-error --exit-code-violations`로 돌려 오류가 하나라도 있으면 실패하고, `tools/check_ulpi.py`로 ULPI 길이와 USB HS 기준면을, `tools/check_via_in_pad.py`로 패드에 걸친 비아를 검사합니다. 보고서 전체는 `fab/drc.rpt`에 있습니다.
+
+남은 경고 85개는 모두 실크 관련이며 아래 이유로 면제했습니다.
+
+| 경고 | 개수 | 이유 |
+|---|---|---|
+| `silk_edge_clearance` | 26 | 판 가장자리에 걸치는 커넥터(USB-C, USB-A, 배럴 잭, 터미널 블록)의 외곽 실크가 판 밖으로 나감. 부품 모양 그대로이고, JLC는 판 밖 실크를 잘라냄 |
+| `silk_overlap` | 48 | 커넥터 옆 기능 라벨과 부품 번호가 부품 외곽선(주로 D18/D19, C7, 단자)에 닿음. 전기적 문제는 없지만, 3D 렌더에서 몇몇 라벨이 부품에 일부 가려짐(아래 6.8의 10번) |
+| `silk_over_copper` | 11 | 커넥터 라벨이 구리 위에 걸침. Gerber를 `--subtract-soldermask`로 내보내 패드 위 실크는 잘려 나감 |
+
+라우팅 과정에서 실제로 고친 것(경고로 남기지 않음): 스크립트 사전 배선끼리 겹치거나 교차하던 같은 넷 선분(Freerouting 정규화가 멈추는 원인), 수리 배선이 기존 비아 위에 비아를 겹쳐 놓던 문제(구멍 간격 0 mm), J2 9번 GND 핀의 열 스포크 부족(솔리드 연결로 변경), DNP/장착 구멍의 BOM 속성과 `NC/TDI` 넷 이름의 회로도 불일치.
+
+### 6.6 제조 파일 (`hardware/kicad/fab/`)
+
+| 파일 | 내용 |
+|---|---|
+| `itlubs-bench-v0.8-gerbers.zip`, `gerbers/` | Gerber X2(4층, 마스크, 실크, 페이스트, 외곽) + Excellon 드릴(PTH/NPTH 분리) |
+| `bom-jlcpcb.csv` | JLCPCB BOM (Comment, Designator, Footprint, LCSC Part #). SMT 부품만 |
+| `cpl-jlcpcb.csv` | JLCPCB CPL (Designator, Mid X/Y, Layer, Rotation). 회전은 JLC 보정 포함 |
+| `bom-full.csv` | 전체 부품(스루홀 수작업, 미실장 포함), MPN과 LCSC 번호 |
+| `itlubs-bench-v0.8.pdf` | 층별 도면 |
+| `render-top.png`, `render-bottom.png` | `kicad-cli pcb render` 3D 렌더 |
+| `drc.rpt` | DRC 보고서 |
+| `FAB-NOTES.txt` | 주문 옵션 메모 (비아 메움+캡, 스택업, 마감) |
+
+다시 만드는 순서(`hardware/kicad`에서, KiCad 9.0, Freerouting 1.9.0 + Java 21):
+
+```
+python3 tools/build_pcb.py        # 회로도 넷리스트 → 부품 배치, 판, 넷 클래스, 스택업
+python3 tools/route_pcb.py --workdir /tmp/fr --freerouting ~/tools/freerouting-1.9.0.jar
+                                  # USB 쌍/고전류/디커플링 스크립트 배선 → Freerouting 2단계
+python3 tools/repair_route.py     # Freerouting이 남긴 미연결을 A* 미로 배선으로 마무리
+python3 tools/finish_pcb.py       # GND 채움, 스티칭 비아, 실크 라벨, 채움 계산
+python3 tools/review_fixes.py     # 리뷰 반영: 패드 밖 비아, In2 GND 섬 + 복귀 비아, EM 출력 1.5 mm / 비아 3개
+python3 tools/make_fab.py         # fab/ 전체
+```
+
+CI의 `kicad-drc` 잡이 `kicad-cli pcb drc --severity-error --schematic-parity --exit-code-violations`로 오류(미연결 포함)가 있으면 실패합니다.
+
+### 6.7 JLCPCB 예상 비용 (5장, 2026-12 기준 추정)
+
+| 항목 | 금액(USD) |
+|---|---|
+| PCB 4층 100×100 mm, 5장, JLC04161H-7628, 무연 HASL | 약 15–30 |
+| PCBA 셋업 + 스텐실 | 약 10–35 |
+| 확장(Extended) 부품 로딩비 24종 × $3 | 약 72 |
+| SMT 부품값 (LCSC 가격, 최소 수량 반영) | 약 197 |
+| SMT 조인트 589개 × 5장 | 약 5 |
+| 비아 메움+캡 (via-in-pad, U8 노출 패드 때문에 필요) | 견적에서 확인 (위 합계에 없음) |
+| 스루홀 부품값 (단자, USB-A, 잭, 헤더, 330 µF; 직접 납땜 또는 JLC THT) | 약 28 |
+| **합계 (배송, 관세 제외)** | **약 330–370** |
+
+부품값의 큰 몫은 STM32H743VIT6($55), TLV3501 7개($49), TMUX1101 4개($46)입니다. TLV3501은 MX3501T23(C5359092), TMUX1101은 TPTMUX1101(C47117642)로 바꾸면 수십 달러 줄지만 데이터시트 확인이 필요합니다.
+
+### 6.8 주문 전에 확인할 것
+
+1. **임피던스** (주문 전 확인으로 남김): JLC 임피던스 계산기에서 JLC04161H-7628, L1 기준 차동 0.28/0.17 mm가 90 Ω ± 10 %인지 확인하고, 주문 시 해당 스택업을 지정하세요. 다르면 `route_pcb.py`의 `W_PAIR`, `GAP`만 바꾸고 다시 생성합니다.
+2. **CPL 회전** (주문 전 확인으로 남김): JLC 주문 화면의 부품 배치 미리보기에서 모든 IC(특히 LQFP-100, QFN-32, MSOP-10, SOT-23-6, HTSOP-8, LFPAK33, SOP-4)와 전해 커패시터, 다이오드 방향을 확인하세요.
+3. **0.2 mm 드릴 비아**: USB-C 점퍼와 차동쌍 비아는 0.45/0.2 mm입니다. 견적의 최소 비아 옵션 비용을 확인하고, 비싸면 0.3 mm로 바꿀 수 있는지 문의하세요.
+4. **재고** (주문 전 확인으로 남김): Q1 BUK9M15-60EX(C550010) 재고가 매우 적습니다(조회 시 11개). TMUX1101(C1852057, 155개), 배럴 잭(C22434582, 277개), 150 µF(C970688, 210개)도 적습니다. 없으면 대체품을 고르세요.
+5. **전해 커패시터**: 150 µF(C26)와 47 µF(C51)는 6.3×5.4 mm 부품을 6.3×7.7 mm 풋프린트에 올립니다(패드 호환). 220 µF/25 V(C52, 솔레노이드, 방사형 D8)는 LCSC 품번이 없어 직접 구해 납땜하고, 330 µF/35 V(C7)는 스루홀입니다.
+6. **크리스털 부하**: Y1(C21/C22 12 pF)과 Y2(C29/C30 18 pF)의 부하 커패시터를 실제 크리스털 CL과 기판 부유 용량에 맞춰 확인하세요.
+7. **스루홀 부품**(단자, USB-A, 잭, 헤더, 330 µF)은 BOM-JLC에 없습니다. 직접 납땜하거나 JLC THT 조립을 따로 고르세요.
+8. **미실장**: CPC1017N(U10, U13, U16, U19)과 220 Ω(R24, R30, R36, R42)은 DNP입니다.
+9. 3D 렌더와 PDF로 커넥터 방향(특히 USB-C 두 개와 단자 블록의 전선 방향)을 한 번 더 보세요.
+10. **실크 라벨**: `CONTACT SIG GND`, `PC IN SIG GND`(JP2/JP3 아래), 세로 `SOL OUT +12V SW`와 `SLOW DECAY`(D18/D19/JP5 근처), `DUT`(J6 아래)가 부품에 일부 가려집니다. 기능 문제가 아니라 v0.8은 **그대로 주문**하고, 저장소 루트 `tech-debt-tracker.md`에 기록했습니다.
+11. **비아 메움+캡(via-in-pad)**: U8(USB3300) 노출 패드 안에 GND 비아 4개(0.6/0.3)가 있습니다. 주문 화면에서 비아 처리를 **Epoxy Filled & Capped**로 고르세요(JLC는 판 전체 비아에 적용, 4층은 추가 비용). 열린 비아로 주문하면 리플로 때 노출 패드 땜납이 비아로 빠져 U8 GND 접합이 약해질 수 있습니다. `fab/FAB-NOTES.txt`에 같은 내용이 있습니다.
+
+---
+
+## 7. 기록: 눈쟁이 벤치마크 v0.6
 
 오너가 이전에 쓰던 보드입니다(제작: 류현오(Horyu) with 눈쟁전자, 사진 두 장으로 판독). Adafruit ItsyBitsy M4 Express(SAMD51, USB FS) 소켓, 12 V 잭 + 330 µF/35 V, DPAK 로우사이드 FET 두 개로 `전자석`/`솔레노이드` 단자 구동, `센서 직결` A/B(6핀 SOP 두 개: 포토MOS로 추정)로 DUT 접점 직결, 교체형 SOT-23 MOSFET 소켓 H1/H2(`클릭`, `움직` 출력으로 추정), 각 채널 제어선을 뺀 2핀 헤더와 D0–D5 헤더, 2층 수작업 납땜 보드였습니다. 측정 프로그램은 Web Serial 웹 페이지였고 PC 쪽 훅 프로그램은 없었습니다.
 
@@ -506,12 +658,12 @@ v0.6의 한계(보드에서 DUT 리포트를 받을 수 없음, 동작 시각을
 
 `bridge/`(TAB Rabbit 브리지)는 레거시입니다.
 
-## 7. 후속 단계 (메모)
+## 8. 후속 단계 (메모)
 
 - **Hall/자석축 키보드 작동점**: 접점이 없어 직결이 불가합니다. 리니어 스테이지로 키를 일정 속도로 누르고, 위치와 첫 리포트 시각을 같은 타이머로 찍어 작동점과 지연을 함께 구합니다.
 - **클릭-투-포톤**: HS HID 모드에서 보드가 클릭 리포트를 보내고(`HID` 이벤트), 모니터에 붙인 포토다이오드를 PC IN으로 받아 PC + 디스플레이 전체 지연을 잽니다. 실제 마우스가 필요 없습니다.
 
-## 8. 오너에게 확인할 사항
+## 9. 오너에게 확인할 사항
 
 1. **현행 보드의 불명 부품**: HS PHY 품번, `MUX4511`처럼 보이는 칩의 정체와 용도, TI 모터 드라이버 품번, `SENS OUT` 단자의 실제 용도를 알려 주세요.
 2. **재작업 내용**: 스루홀 저항 4개가 각각 무엇을 고친 것인지(값과 이유) 기억하시나요? 1.4절의 추정을 확정하거나 바로잡을 수 있습니다.
