@@ -1,0 +1,61 @@
+* 12 V rail, board v0.9 power.kicad_sch + sol.kicad_sch + em.kicad_sch.
+* Adapter (12 V, 3 A class) -> ~1.5 m DC cable -> J1 -> F2 1812L300/24SL -> D2 SS34 -> +12V
+* (C8 100n, D3 SMAJ15A, C50 100n, C51 47u at DRV8871 VM)  +  F3 -> D16 -> SOL_12V (C52 220u) -> solenoid.
+* The DRV8871 + EM load is a current sink on +12V: em=1 chopping at ITRIP (64 kV / 30k = 2.13 A, 25 us
+* slow-decay off time, VM current is zero during the off time); em=2 a 2.0 A DC load (just under
+* ITRIP); em=0 off.  The solenoid FET switches on at tsol, the EM at tem.
+* hot=1: the board is plugged into a live adapter at t=10 us with all capacitors discharged.
+.param lsol=15m rsol=10 em=1 tsol=1m tem=1m hot=0
+.param radp=0.1 lcab=1.2u rcab=0.06 rf2=0.03 rf3=0.1
+.param emon=14u emoff=25u
+.temp 25
+.include models.inc
+
+* ---- adapter: regulated 12 V, output R, output electrolytic
+VADP ADP0 0 12
+RADP ADP0 ADP1 {radp}
+CADP ADP1 CADPE 470u
+RADPE CADPE 0 0.05
+* ---- cable + plug (hot-plug switch closes at 10 us when hot=1)
+SPLUG ADP1 CAB0 PLUGC 0 plugsw
+VPLUG PLUGC 0 PWL(0 {1-hot} 10u {1-hot} 10.01u 1)
+.model plugsw sw(vt=0.5 vh=0.1 ron=5m roff=1e9)
+LCAB CAB0 CAB1 {lcab}
+RCAB CAB1 DC_IN {rcab}
+* ---- J1 -> F2 -> D2 -> +12V
+VIF2 DC_IN F2A 0
+RF2 F2A DC_F {rf2}
+D2 DC_F +12V SS34
+C8 +12V 0 100n
+D3 0 +12V SMAJ15A
+C50 +12V 0 100n
+C51 +12V C51E 47u
+R51E C51E 0 0.5
+* ---- DRV8871 VM draw
+BEM +12V 0 I = (V(+12V) > 6.3 ? 1 : 0) * V(EMCTL)
+VEMC EMCTL 0 PULSE(0 {em > 1.5 ? 2.0 : (em > 0.5 ? 2.13 : 0)} {tem} 100n 100n {em > 1.5 ? 1 : emon} {em > 1.5 ? 2 : emon+emoff})
+* ---- solenoid branch
+VIF3 +12V F3A 0
+RF3 F3A SOL_F {rf3}
+D16 SOL_F SOL_12V SS34
+C52 SOL_12V C52E 220u
+R52E C52E 0 0.2
+C53 SOL_12V 0 100n
+D17 0 SOL_12V SMAJ15A
+LWIRE SOL_12V SL1 0.5u
+RSOL SL1 SL2 {rsol}
+LSOL SL2 SOL_SW {lsol}
+SQ1 SOL_SW 0 QG 0 qsw
+VQG QG 0 PULSE(0 1 {tsol} 50n 50n 1 2)
+.model qsw sw(vt=0.5 vh=0.1 ron=13m roff=1e8)
+DFW SOL_SW SOL_12V SS34
+
+.options reltol=1e-4 abstol=1e-9 vntol=1e-6 method=gear itl4=100
+.control
+set wr_singlescale
+set wr_vecnames
+option numdgt=9
+tran 10n 30m 0 0.5u
+wrdata out.dat v(dc_in) v(+12v) v(sol_12v) i(vif2) i(vif3) v(adp1)
+.endc
+.end

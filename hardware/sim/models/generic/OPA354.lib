@@ -1,0 +1,21 @@
+* Generic OPA354 (behavioural two-pole op amp, written for this repo from datasheet SBOS233 typ values).
+* Not the TI model. Pin order matches the TI model: +IN -IN +V -V OUT
+* GBW 100 MHz (G=+10 spec; unity-gain crossover set ~150 MHz with the second pole), Aol 100 dB,
+* SR ~150 V/us, input 2 pF CM, output swing to ~20 mV of rails, Ro (open loop) ~30 ohm.
+.subckt OPA354 inp inm vp vn out
+Cip inp vn 2p
+Cim inm vn 2p
+Cd inp inm 1p
+* gm 1 mS, unity-gain ~150 MHz (gm/2piC1), slew = 0.16 mA / C1 = 150 V/us
+B1 0 n1 I = 0.16m*tanh(1m*V(inp,inm)/0.16m)
+R1 n1 0 1e8
+C1 n1 0 1.06p
+* second pole ~ 250 MHz
+E2 n2 0 n1 0 1
+R2 n2 n3 1
+C2 n3 0 0.64n
+Bout n4 0 V = max(V(vn)+0.02, min(V(vp)-0.02, V(n3)))
+Ro n4 out 30
+* quiescent current 4.9 mA
+Iq vp vn 4.9m
+.ends OPA354

@@ -1,0 +1,70 @@
+* Solenoid driver, board v0.9 sol.kicad_sch.  +12V -> F3 -> D16 -> SOL_12V (C52, C53, D17)
+* -> J16 coil (TSN0101B: rsol, lsol) -> SOL_SW -> Q1 BUK9M15-60E.  Gate: SOL_IN -> U25 74AHCT1G125
+* (+5 V) -> R64 22R -> SOL_GATE, R65 100k.  Clamp: SOL_SW -> D18 SS34 -> SOL_CLAMP -> D19 SMAJ18A
+* -> SOL_12V; JP5 (SLOW DECAY) shorts D19.  SOL_SENSE: R66 33k / R67 10k + D20 BAT54S.
+* Scope divider R68 10k / R69 1k.  The +12V rail is a stiff source here (rail12.cir covers droop).
+.param lsol=15m rsol=10 jp5=1 rf3=0.1 rdscale=1 vto=1.7 rout=40
+.param ton=1m tdur=20m lloop=10n
+.temp 25
+.include models.inc
+
+V12 V12S 0 12
+RSRC V12S +12V 0.05
+C51 +12V C51E 47u
+R51E C51E 0 0.5
+V3V3 +3V3 0 3.3
+V5V +5V 0 5
+
+* ---- input branch
+RF3 +12V SOL_F {rf3}            ; F3 polyfuse 1812L150/24 (R 40..160 mohm)
+D16 SOL_F SOL_12V SS34
+C52 SOL_12V C52E 220u
+R52E C52E 0 0.2
+C53 SOL_12V 0 100n
+D17 0 SOL_12V SMAJ15A
+
+* ---- solenoid on J16 (+ ~0.5 m leads)
+VISOL SOL_12V SL0 0
+LWIRE SL0 SL1 0.5u
+RSOL SL1 SL2 {rsol}
+LSOL SL2 SOL_SW {lsol}
+CSOL SL0 SOL_SW 100p
+
+* ---- low-side switch, small loop inductance in the source
+VIQ SOL_SW QD 0
+XQ1 QD SOL_GATE QS BUK9M15 params: rdscale={rdscale} vto={vto}
+LS QS 0 {lloop}
+
+* ---- clamp
+D18 SOL_SW SOL_CLAMP SS34
+VITVS SOL_CLAMP TV1 0
+D19 SOL_12V TV1 SMAJ18A          ; pad 1 (cathode) = SOL_CLAMP side
+RJP5 SOL_CLAMP SOL_12V {jp5 > 0.5 ? 0.01 : 1e9}
+
+* ---- gate drive
+VIN SOL_IN_SRC 0 PULSE(0 3.3 {ton} 2n 2n {tdur} 1)
+RIN SOL_IN_SRC SOL_IN 40
+R63 SOL_IN 0 100k
+XU25 SOL_IN SOL_DRV +5V 0 AHCT125 params: rout={rout}
+C54 +5V 0 100n
+R64 SOL_DRV SOL_GATE 22
+R65 SOL_GATE 0 100k
+
+* ---- SOL_SENSE and scope divider
+R66 SOL_SW SOL_SENSE 33k
+R67 SOL_SENSE 0 10k
+DS1 0 SOL_SENSE BAT54
+DS2 SOL_SENSE +3V3 BAT54
+CSENSE SOL_SENSE 0 6p
+R68 SOL_SW SC_SOL_DIV 10k
+R69 SC_SOL_DIV 0 1k
+
+.options reltol=1e-4 abstol=1e-9 vntol=1e-6 method=gear itl4=100
+.control
+set wr_singlescale
+set wr_vecnames
+option numdgt=9
+tran 10n 60m 0 2u
+wrdata out.dat v(sol_in) v(sol_gate) v(sol_sw) v(sol_12v) v(sol_sense) v(sc_sol_div) i(visol) i(viq) i(vitvs) v(sol_clamp)
+.endc
+.end

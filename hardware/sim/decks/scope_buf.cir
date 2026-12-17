@@ -1,0 +1,46 @@
+* Scope buffer U26 OPA354 (+5 V single supply, unity gain), R75 100R -> J8 (D21 ESD9B5.0) -> load.
+* Board v0.9 closers.kicad_sch.  load=0: lumped (ccab coax + cprobe scope/probe input, 1 MOhm);
+* load=1: 1 m 50-ohm coax as a transmission line (5 ns, 100 pF) into cprobe || 1 MOhm.
+* Step source = a selected J17 node through its 220R (R70..R73) with a 1 V -> 2.5 V step, 2 ns edge.
+* An AC voltage source in the feedback path (output -> IN-, IN- is high impedance) gives the loop gain.
+.param ccab=100p cprobe=15p load=0 vlo=1 vhi=2.5 tr=2n
+.temp 25
+.include models.inc
+
+V5V +5V 0 5
+C55 +5V 0 100n
+VSRC SRC 0 PULSE({vlo} {vhi} 20n {tr} {tr} 200n 400n) AC 0
+RSEL SRC SCOPE_A 220
+RJ17 SCOPE_A SCOPE_IN 0.01
+C_J17C SCOPE_IN 0 4p
+R74 SCOPE_IN 0 1Meg
+XU26 SCOPE_IN FB +5V 0 SCOPE_BUF OPA354
+VINJ SCOPE_BUF FB DC 0 AC 1
+R75 SCOPE_BUF SCOPE_OUT 100
+XD21 SCOPE_OUT 0 ESD9B5
+C_J8 SCOPE_OUT 0 2p
+* lumped load
+RLUMP SCOPE_OUT LUMP {load > 0.5 ? 1e12 : 0.01}
+CCAB LUMP 0 {ccab}
+* transmission-line load
+RTL SCOPE_OUT TL0 {load > 0.5 ? 0.01 : 1e12}
+TCOAX TL0 0 TL1 0 Z0=50 TD=5n
+RTLB TL1 0 1e12
+* scope / probe input at the far end (for load=0 it sits on the lumped node)
+RPRB TL1 PRB {load > 0.5 ? 0.01 : 1e12}
+RPRB2 LUMP PRB {load > 0.5 ? 1e12 : 0.01}
+CPROBE PRB 0 {cprobe}
+RSCOPE PRB 0 1Meg
+
+.options reltol=1e-4 abstol=1e-12 vntol=1e-7 method=gear
+.control
+set wr_singlescale
+set wr_vecnames
+option numdgt=9
+ac dec 100 10k 2G
+let tloop = -v(scope_buf)/v(fb)
+wrdata out_ac.dat vdb(tloop) vp(tloop)
+tran 0.05n 400n 0 0.1n
+wrdata out.dat v(src) v(scope_in) v(scope_buf) v(scope_out) v(prb)
+.endc
+.end

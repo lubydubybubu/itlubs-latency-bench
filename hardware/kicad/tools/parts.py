@@ -1,7 +1,8 @@
 """Part numbers for the v0.9 BOM (JLCPCB / LCSC).
 
 LCSC codes were looked up in the JLCPCB parts library on 2026-12-16 (rev C additions
-OPA354AIDBVR, 1812L300/24SLER, PZ254V-12-8P, Keystone 5001 on 2026-12-17) (stock and
+OPA354AIDBVR, 1812L300/24SLER, PZ254V-12-8P, Keystone 5001 on 2026-12-17; 330k
+0603WAF3303T5E, 10M 0603WAF1005T5E and 18R 0402WGF180JTCE on 2026-12-17, hardware/sim changes) (stock and
 basic/extended status change; re-check before ordering).  'smt': True = JLCPCB
 SMT assembly; False = through-hole, hand-soldered by the owner (or JLCPCB THT
 assembly at extra cost).  An empty 'lcsc' means no stocked exact match was found.
@@ -14,6 +15,9 @@ _BY_VALUE = {
     ("10k", "R_0603_1608Metric"): dict(mpn="0603WAF1002T5E", lcsc="C25804"),
     ("100k", "R_0603_1608Metric"): dict(mpn="0603WAF1003T5E", lcsc="C25803"),
     ("1M", "R_0603_1608Metric"): dict(mpn="0603WAF1004T5E", lcsc="C22935"),
+    ("330k", "R_0603_1608Metric"): dict(mpn="0603WAF3303T5E", lcsc="C23137"),
+    ("10M", "R_0603_1608Metric"): dict(mpn="0603WAF1005T5E", lcsc="C7250"),
+    ("18", "R_0402_1005Metric"): dict(mpn="0402WGF180JTCE", lcsc="C25084"),
     ("5.1k", "R_0603_1608Metric"): dict(mpn="0603WAF5101T5E", lcsc="C23186"),
     ("22", "R_0603_1608Metric"): dict(mpn="0603WAF220JT5E", lcsc="C23345"),
     ("100", "R_0603_1608Metric"): dict(mpn="0603WAF1000T5E", lcsc="C22775"),

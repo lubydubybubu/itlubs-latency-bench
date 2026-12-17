@@ -106,6 +106,16 @@ jobs:
         with:
           name: kicad-drc-report
           path: hardware/kicad/drc-*.rpt
+  sim:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ngspice python3-numpy
+      - name: ngspice corner sweeps (closer, MOTION, solenoid, 12 V rail, scope buffer), generic models only
+        working-directory: hardware/sim
+        run: |
+          ngspice -v | head -2
+          python3 run.py --generic --no-plots --check
   secrets:
     runs-on: ubuntu-latest
     # gitleaks-action lists the PR's commits through the API on pull_request events; in a

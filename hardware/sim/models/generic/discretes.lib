@@ -1,0 +1,46 @@
+* Generic discrete models written for this repo from public datasheet parameters.
+* They are not vendor models; each line says what the parameters were fitted to.
+
+* SS34 (3 A 40 V Schottky): Vf ~0.37 V @ 1.2 A, ~0.45 V @ 3 A (Diodes Inc. typ curve), Cj ~250 pF @ 0 V
+.model SS34 D(IS=10u N=1.1 RS=0.04 CJO=250p M=0.5 VJ=0.4 BV=40 IBV=1m TT=0)
+
+* SMAJ15A: VBR 16.7..18.5 V @ 1 mA, VC 24.4 V @ 16.4 A, 400 W 10/1000 us.  Corner by BV.
+* SMAJ18A: VBR 20.0..22.1 V @ 1 mA, VC 29.2 V @ 13.7 A, 400 W 10/1000 us.
+* SMAJ15A / SMAJ18A (no suffix) = mid VBR; _min/_max = datasheet VBR limits.
+* Dynamic resistance from (VC - VBRmax)/IPP.  NBV sharpens the knee.
+.model SMAJ15A_min D(IS=1n N=1.5 RS=0.36 CJO=1.5n BV=16.7 IBV=1m NBV=1.2)
+.model SMAJ15A_max D(IS=1n N=1.5 RS=0.36 CJO=1.5n BV=18.5 IBV=1m NBV=1.2)
+.model SMAJ18A_min D(IS=1n N=1.5 RS=0.52 CJO=1.2n BV=20.0 IBV=1m NBV=1.2)
+.model SMAJ15A D(IS=1n N=1.5 RS=0.36 CJO=1.5n BV=17.6 IBV=1m NBV=1.2)
+.model SMAJ18A D(IS=1n N=1.5 RS=0.52 CJO=1.2n BV=21.0 IBV=1m NBV=1.2)
+.model SMAJ18A_max D(IS=1n N=1.5 RS=0.52 CJO=1.2n BV=22.1 IBV=1m NBV=1.2)
+
+* BAT54 (one diode of BAT54S): Vf 0.32 V @ 1 mA, 0.8 V @ 100 mA, Cj 10 pF
+.model BAT54 D(IS=0.2u N=1.05 RS=2.0 CJO=10p BV=30 IBV=2u)
+
+* ESD9B5.0ST5G (bidirectional, VBR 5.8..7.8 V, C 12.5 pF typ / 15 max)
+.subckt ESD9B5 a k
+Da a m ESDZ
+Db k m ESDZ
+Cp a k 12.5p
+.model ESDZ D(IS=1p N=1 RS=1 CJO=0.1p BV=6.5 IBV=1m)
+.ends ESD9B5
+
+* BUK9M15-60E (60 V logic-level LFPAK33): RDS(on) ~13 mohm @ VGS 5 V (15 max),
+* VGS(th) 1.7 V typ (1.4..2.1), Ciss ~1.3 nF, Crss ~70 pF @ 25 V, Coss ~250 pF, Qg(tot) ~10 nC @ 5 V.
+* rdscale scales the channel+terminal resistance for temperature/limit corners.
+.subckt BUK9M15 d g s params: rdscale=1 vto=1.7
+M1 d g s BUKM
+.model BUKM VDMOS(Vto={vto} Kp=60 Rd={5m*rdscale} Rs={2m*rdscale} Rg=1.5
++ Cgs=1.15n Cgdmax=0.9n Cgdmin=55p A=1.0 Cjo=320p M=0.45 Vj=0.6 Is=5p N=1.05 Rb=8m
++ BV=60 IBV=250u Lambda=0.002 Ksubthres=0.1)
+.ends BUK9M15
+
+* 74AHCT1G125 output stage at 5 V: tpd ~5 ns, ROH/ROL ~40 ohm typ (70 ohm from IOH=-8 mA, VOH=3.94 V min)
+.subckt AHCT125 in out vcc gnd params: rout=40
+Bth c gnd V = V(in,gnd) > 1.5 ? 1 : 0
+Rd c c2 1k
+Cd c2 gnd 4p
+Bo o gnd V = V(vcc,gnd)*(0.5+0.5*tanh((V(c2,gnd)-0.5)*20))
+Ro o out {rout}
+.ends AHCT125

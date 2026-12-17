@@ -298,11 +298,14 @@ MCU_NETS = {
 
 def sense_frontend(sh, sig, out, x, y, divide=True, vth="VTH"):
     """Comparator front end: node below threshold -> out HIGH (TLV3501, 4.5 ns, 1M hysteresis).
-    divide=True: /2 divider (5 V-safe, 200k load) with VTH 0.42 V -> 0.84 V at the node.
+    divide=True: /2 divider (5 V-safe, 660k load) with VTH 0.42 V -> 0.84 V at the node.
+    330k/330k (was 100k/100k): 200k on a 100k DUT pull-up held the idle node at 67 % VDD, under a
+    CMOS VIH of 0.7 VDD (hardware/sim, closer study); 660k keeps it at 87 %, the divider RC adds
+    ~0.3 us of fixed offset.
     divide=False: 1k series only, high impedance (sensor MOTION line), threshold VTHM 0.89 V."""
     if divide:
-        R(sh, "100k", (x, y - 10), sig, f"{out}_D", rot=90)
-        R(sh, "100k", (x + 10, y + 5), f"{out}_D", "GND")
+        R(sh, "330k", (x, y - 10), sig, f"{out}_D", rot=90)
+        R(sh, "330k", (x + 10, y + 5), f"{out}_D", "GND")
     else:
         R(sh, "1k", (x, y - 10), sig, f"{out}_D", rot=90)
     R(sh, "10k", (x, y + 30), vth, f"{out}_TH", rot=90)
@@ -326,7 +329,7 @@ def closer_channel(sh, n, label, x, y):
     sh.part("Diode:ESD9B5.0ST5G", ref("D"), "ESD9B5.0ST5G", (x + 20, y + 25), 90, None, {"1": a, "2": "GND"})
     sh.part("Diode:ESD9B5.0ST5G", ref("D"), "ESD9B5.0ST5G", (x + 32, y + 25), 90, None, {"1": b, "2": "GND"})
     sh.part("Analog_Switch:TMUX1101DBV", ref("U"), "TMUX1101", (x + 60, y - 5), 0, None,
-            {"1": a, "2": b, "4": f"CTRL{n}", "5": "VSW", "3": "GND"})
+            {"1": "CL1_S" if n == 1 else a, "2": b, "4": f"CTRL{n}", "5": "VSW", "3": "GND"})
     C(sh, "100nF", (x + 85, y - 5), "VSW", "GND")
     R(sh, "100k", (x + 50, y + 20), f"CTRL{n}", "GND")
     R(sh, "220 DNP", (x + 60, y + 40), f"CTRL{n}", f"PM{n}_A", rot=90, dnp=True)
@@ -608,7 +611,23 @@ def build():
     # ------------------------------------------------------------ rev C additions (last: keeps every
     # earlier reference and symbol UUID unchanged)
     scope_port(ch, so)
+    closer_limit(ch)
     return sheets
+
+
+def closer_limit(ch):
+    """R76 in series with the closer switch (TMUX1101 S1 -> R76 -> CH1_A).
+
+    Closing on a DUT debounce capacitor (up to 100 nF at 5 V) dumped it through the TMUX1101
+    Ron alone: ~1.9 A peak, over the 300 mA Ipeak rating.  18R holds the peak to 272 mA at a
+    5.25 V DUT rail in the fast corner, and keeps the worst-case press-latency variable error
+    at +4.8 us (< 5 us); 22R would give +5.5 us (hardware/sim, closer study).  SENSE1, the scope
+    tap, the ESD diode and J7 stay on the CH1_A (DUT) side, so the onset is still read at the
+    DUT node.  Added last so every earlier reference and UUID stays unchanged."""
+    ch.text("R76 18R limits the closer current when it shorts a DUT debounce cap (100 nF at 5 V:\n"
+            "272 mA peak vs TMUX1101 Ipeak 300 mA). SENSE1 / scope / ESD stay on the CH1_A (DUT) side.", (115, 32))
+    ch.part("Device:R", ref("R"), "18", (125, 40), 90, "Resistor_SMD:R_0402_1005Metric",
+            {"1": "CL1_S", "2": "CH1_A"})
 
 
 def scope_port(ch, so):
@@ -620,9 +639,10 @@ def scope_port(ch, so):
     on the J8 terminal load U26's output through R75 (100R), not the node.  That matters for
     CH1_A: the DUT switch input is a weak pull-up (MCU internal, ~10-100k) also sensed by the
     comparator, and a probe or a short there (even through 220R) would slow or fake its edges.
-    MOTION_EXT may be open-drain for the same reason.  R74 (1M) keeps the buffer input defined
-    with no jumper fitted (1M on a 100k pull-up is a 10 % DC load only while CH1_A is selected
-    and shifts nothing at the 0.84 V threshold that matters)."""
+    MOTION_EXT may be open-drain for the same reason.  R74 (10M) keeps the buffer input defined
+    with no jumper fitted.  It was 1M: with CH1_A selected that added a 1M load to a 100k DUT
+    pull-up already loaded by the divider (hardware/sim); 10M is ~1 % and the OPA354 bias (pA)
+    still leaves the open input within a mV of GND."""
     so.text("Scope tap of the solenoid drain SW: 10k / 1k (1/11). 12 V -> 1.09 V; fast-decay clamp ~42 V -> 3.8 V,\n"
             "so the tap stays inside the OPA354 input range (+5 V rail); Thevenin 0.9k, ~15 ns with the header.", (180, 250))
     R(so, "10k", (200, 280), "SOL_SW", "SC_SOL_DIV", rot=90)
@@ -640,7 +660,7 @@ def scope_port(ch, so):
             "Connector_PinHeader_2.54mm:PinHeader_2x04_P2.54mm_Vertical",
             {"1": "SCOPE_A", "3": "SCOPE_MOT", "5": "SCOPE_SOL", "7": "SCOPE_MRK",
              "2": "SCOPE_IN", "4": "SCOPE_IN", "6": "SCOPE_IN", "8": "SCOPE_IN"})
-    R(ch, "1M", (370, 225), "SCOPE_IN", "GND")
+    R(ch, "10M", (370, 225), "SCOPE_IN", "GND")
     ch.part("Amplifier_Operational:OPA356xxDBV", ref("U"), "OPA354", (395, 210), 0, None,
             {"+": "SCOPE_IN", "-": "SCOPE_BUF", "~": "SCOPE_BUF", "V+": "+5V", "V-": "GND"})
     C(ch, "100nF", (395, 235), "+5V", "GND")

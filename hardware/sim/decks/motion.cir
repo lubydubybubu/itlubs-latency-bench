@@ -1,0 +1,62 @@
+* Sensor MOTION -> J13 -> R57 1k -> U23 TLV3501 -> MOTION (PA2, TIM2_CH3).  Board v0.9 closers.kicad_sch.
+* The sensor pin (PAW3395/PAW3950 pin 9, active low) is modelled as a driver whose pull-down
+* ramps on over tf (edge starts at 1 us).  od=1: open-drain + weak pull-up rpu; od=0: push-pull.
+.param vio=3.3 tf=50n od=0 rpu=50k rdrv=50
+.param ccab=50p lcab=300n
+.param tpd=4.5n cpar=2p r74=1Meg j17=0
+.temp 25
+.include models.inc
+
+V3V3 +3V3 0 3.3
+V5V +5V 0 5
+VIO VIO 0 {vio}
+* VTHM = 3.3 V * 10k/(27k+10k) = 0.892 V, C6
+R4 +3V3 VTHM 27k
+R5 VTHM 0 10k
+C6 VTHM 0 100n
+
+* ---- sensor output: ramp 0 -> 1 over tf from 1 us
+VRAMP RAMP 0 PWL(0 0 1u 0 {1u+tf} 1)
+* push-pull high side (off when od=1): conductance falls as the pull-down turns on
+BHI VIO PIN I = (1-od)*(V(VIO)-V(PIN))/rdrv*(1-V(RAMP))
+BLO PIN 0 I = V(PIN)/rdrv*V(RAMP)
+RPU VIO PIN {od > 0.5 ? rpu : 1e12}
+CSEN PIN 0 5p
+
+* ---- twisted pair to J13 (~30 cm), pi model
+CCAB1 PIN 0 {ccab/2}
+LCAB PIN CAB1 {lcab}
+RCAB CAB1 MOTION_EXT 0.05
+CCAB2 MOTION_EXT 0 {ccab/2}
+
+* ---- J13 front end
+XD15 MOTION_EXT 0 ESD9B5
+C_J13 MOTION_EXT 0 2p
+R57 MOTION_EXT MOTION_D 1k
+CPAR MOTION_D 0 {cpar}
+R58 VTHM MOTION_TH 10k
+R59 MOTION MOTION_TH 1Meg
+XU23 MOTION_TH MOTION_D 0 +3V3 0 MOTION TLV3501_W params: tpd={tpd}
+CMCU MOTION 0 6p
+
+* ---- scope port: R71 -> J17 3-4 -> SCOPE_IN, R74, U26, R75, J8 (115 pF cable)
+R71 MOTION_EXT SCOPE_MOT 220
+C_J17M SCOPE_MOT 0 1p
+RJ17 SCOPE_MOT SCOPE_IN {j17 > 0.5 ? 0.01 : 1e12}
+C_J17C SCOPE_IN 0 3p
+R74 SCOPE_IN 0 {r74}
+XU26 SCOPE_IN SCOPE_BUF +5V 0 SCOPE_BUF OPA354
+R75 SCOPE_BUF SCOPE_OUT 100
+XD21 SCOPE_OUT 0 ESD9B5
+CCABLE SCOPE_OUT 0 115p
+RSCOPE SCOPE_OUT 0 1Meg
+
+.options reltol=1e-3 abstol=1e-10 vntol=1e-5 method=gear   ; tighter tolerances make the TI TLV3501 model chatter near 0 V
+.control
+set wr_singlescale
+set wr_vecnames
+option numdgt=9
+tran 0.1n 3u 0 0.5n
+wrdata out.dat v(pin) v(motion_ext) v(motion_d) v(motion) v(scope_out)
+.endc
+.end

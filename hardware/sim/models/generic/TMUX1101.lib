@@ -1,0 +1,16 @@
+* Generic TMUX1101 (behavioural, written for this repo from datasheet SCDS410D).
+* Not the TI model (TI's PSpice model is valid only at VDD = 5 V +-2 %).
+* Pin order matches the TI model: S1 D1 SEL1 VDD GND
+* ron: on-resistance (datasheet: 1.8 ohm typ / 4.5 max at 5 V; 3.7 typ / 9.5 max at 3.3 V,
+*      -40..85 C).  ttran: control-to-switch transition time (12 ns typ, 17 ns max).
+* CSOFF 6 pF, CDOFF 10 pF, CON ~17 pF.  SEL threshold 1.1 V (VIH 1.49 / VIL 0.87 at 5 V).
+.subckt TMUX1101 s d sel vdd gnd params: ron=1.8 ttran=12n
+Bsel c gnd V = V(sel,gnd) > 1.1 ? 1 : 0
+Rc c c2 1k
+Cc c2 gnd {ttran/0.693/1k}
+S1 s d c2 gnd swm
+.model swm sw(vt=0.5 vh=0.02 ron={ron} roff=1e11)
+Cs s gnd 6p
+Cdd d gnd 10p
+Iq vdd gnd 3n
+.ends TMUX1101

@@ -1,0 +1,81 @@
+* Closer -> SENSE1 latency.  Board v0.9, hardware/kicad/closers.kicad_sch + power.kicad_sch (VTH).
+* Reference designators are the schematic's.  Parameters below are overwritten by run.py per corner;
+* the defaults run stand-alone (from a directory that holds models.inc, see run.py --deck).
+*
+* edge=0: press (TMUX1101 closes, node falls).  edge=1: release (TMUX1101 opens, node rises).
+.param edge=0
+.param vdut=3.3 vsw=3.3 rpu=47k cdut=10n
+.param ron=3.7 ttran=12n tpd=4.5n cpar=2p
+.param r25=100k r26=100k r74=1Meg j17=0 rser=22
+.param lead_l=100n
+.temp 25
+.include models.inc
+
+* ---- supplies
+V3V3 +3V3 0 3.3
+V5V +5V 0 5
+VVSW VSW_SRC 0 {vsw}
+RJP1 VSW_SRC VSW 0.05            ; JP1 jumper selects 3V3 or 5V
+C39 VSW 0 100n
+* VTH = 3.3 V * 12k/(82k+12k) = 0.421 V, filtered by C5
+R2 +3V3 VTH 82k
+R3 VTH 0 12k
+C5 VTH 0 100n
+
+* ---- MCU GPIO PE8 -> CTRL1 (3.3 V push-pull, ~40 ohm, 2 ns edge), R23 pull-down
+VCTL CTL_SRC 0 PULSE({3.3*edge} {3.3*(1-edge)} 1u 2n 2n 1 2)
+RCTL CTL_SRC CTRL1 40
+R23 CTRL1 0 100k
+
+* ---- closer U9 TMUX1101 between J7 A (CH1_A) and B (CH1_B); D5/D6 ESD
+XU9 CL1_T CH1_B CTRL1 VSW 0 TMUX1101_W params: ron={ron} ttran={ttran}
+VTM CL1_S CL1_T 0                  ; TMUX1101 current probe
+RSER CL1_S CH1_A {rser}            ; R76: limits the DUT debounce-cap discharge (0 = v0.9 rev A)
+XD5 CH1_A 0 ESD9B5
+XD6 CH1_B 0 ESD9B5
+C_J7 CH1_A 0 2p                    ; terminal + trace
+
+* ---- leads to the DUT (twisted pair ~15 cm): 'gnd' wiring, B = DUT GND = board GND via USB
+LLA CH1_A LA1 {lead_l}
+RLA LA1 NODE 0.05
+LLB CH1_B LB1 {lead_l}
+RLB LB1 0 0.05
+
+* ---- DUT switch node: pull-up to DUT logic rail, debounce cap, MCU pin
+VDUT VDUT 0 {vdut}
+RPU VDUT NODE {rpu}
+CDUT NODE NESR {cdut+1f}
+RESR NESR 0 0.02
+CPIN NODE 0 10p
+
+* ---- SENSE1 front end: R25/R26 1/2 divider, U11 TLV3501, R27/R28 hysteresis
+R25 CH1_A SENSE1_D {r25}
+R26 SENSE1_D 0 {r26}
+CPAR SENSE1_D 0 {cpar}             ; pad + trace at IN-
+R27 VTH SENSE1_TH 10k
+R28 SENSE1 SENSE1_TH 1Meg
+XU11 SENSE1_TH SENSE1_D 0 +3V3 0 SENSE1 TLV3501_W params: tpd={tpd}
+CMCU SENSE1 0 6p                   ; PA15 pin + trace
+
+* ---- scope port: R70 -> J17 1-2 (jumper on when j17=1) -> SCOPE_IN, R74, U26 OPA354, R75, J8
+R70 CH1_A SCOPE_A 220
+C_J17A SCOPE_A 0 1p
+RJ17 SCOPE_A SCOPE_IN {j17 > 0.5 ? 0.01 : 1e12}
+C_J17C SCOPE_IN 0 3p               ; four header pins + trace
+R74 SCOPE_IN 0 {r74}
+XU26 SCOPE_IN SCOPE_BUF +5V 0 SCOPE_BUF OPA354
+C55 +5V 0 100n
+R75 SCOPE_BUF SCOPE_OUT 100
+XD21 SCOPE_OUT 0 ESD9B5
+CCABLE SCOPE_OUT 0 115p            ; 1 m coax + scope input
+RSCOPE SCOPE_OUT 0 1Meg
+
+.options reltol=1e-4 abstol=1e-12 vntol=1e-6 method=gear
+.control
+set wr_singlescale
+set wr_vecnames
+option numdgt=9
+tran 0.2n 30u 0 2n
+wrdata out.dat v(ctrl1) v(node) v(sense1_d) v(sense1) v(scope_out) i(lla) i(vtm)
+.endc
+.end

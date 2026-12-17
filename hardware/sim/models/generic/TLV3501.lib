@@ -1,0 +1,26 @@
+* Generic TLV3501 (behavioural, written for this repo from datasheet SBOS321 typ values).
+* Not the TI model. Pin order matches the TI PSpice model: IN+ IN- SHDN V+ V- OUT
+* tpd 4.5 ns typ (20 mV overdrive), 0.5 pF per input to each rail,
+* tr/tf 1.5 ns, rail-to-rail output.  Parameter tpd lets a corner use the slow limit.
+.subckt TLV3501 inp inm shdn vp vn out params: tpd=4.5n
+Cpl inp vn 0.5p
+Cph inp vp 0.5p
+Cnl inm vn 0.5p
+Cnh inm vp 0.5p
+* decision: smooth +-1 mV transition.  The 6 mV internal hysteresis is left out: the board's
+* external 10k/1M network adds ~33 mV and dominates.
+Bcmp a 0 V = (V(vp)-V(vn))*(1+tanh((V(inp)-V(inm))/0.5m))
+* delay: three RC stages (group delay ~ 3*tau) instead of a transmission line, so long
+* simulations are not held to a timestep below the delay
+Rd1 a b1 1k
+Cd1 b1 0 {(tpd-1.6n)/3/1k}
+Bb1 b2s 0 V = V(b1)
+Rd2 b2s b2 1k
+Cd2 b2 0 {(tpd-1.6n)/3/1k}
+Bb2 b3s 0 V = V(b2)
+Rd3 b3s c 1k
+Cd3 c 0 {(tpd-1.6n)/3/1k}
+Bo d 0 V = V(vn) + V(c)/2
+Ro d out 20
+Co out vn 30p
+.ends TLV3501
