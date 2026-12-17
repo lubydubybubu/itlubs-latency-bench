@@ -7,11 +7,17 @@
   const X = window.BenchExport;
   const U = window.BenchUpload;
   const M = window.BenchMockBoard;
+  const PR = window.BenchPollrate;
   const $ = (id) => document.getElementById(id);
   const PAGE = "itlubs-bench web 1.0.0 (web/benchmark)";
   const REPLY_MS = 1500;
   const STOP_MS = 2000;
   const STATUS_EVERY_MS = 2000;
+  // POLLRATE (firmware 0.11.1+): intervals per capture, how long a person gets to move the mouse, how long the
+  // interval dump may take once asked for
+  const POLL_N = 4000;
+  const POLL_WINDOW_MS = 8000;
+  const POLL_DUMP_MS = 5000;
 
   const app = {
     t: null, // transport { kind, send(line), close() }
@@ -19,7 +25,9 @@
     //   link:  off -> connecting -> connected -> disconnecting -> off. Only connect() leaves "off" and only
     //          teardown() leaves "disconnecting" (always to "off"); no board line (DONE, STOPPED, STATE...) can
     //          move it, and while it is not "connected" board lines change nothing but pending waits.
-    //   phase: run phase while connected: idle | configuring | running | stopping | unconfirmed.
+    //   phase: run phase while connected: idle | configuring | running | stopping | unconfirmed | polling.
+    //          polling = a stand-alone POLLRATE capture (no actuator moves; Start stays off, Stop stays on, STOP
+    //          discards the capture on the board).
     // Invariants (board lines are not tied to a run, so none of them may unlock anything by itself):
     //   - Stop is enabled whenever the link is connecting or connected; STOP on an idle board is harmless.
     //   - Disconnect always sends STOP and waits briefly for STOPPED.
@@ -46,6 +54,15 @@
     log: [],
     series: null,
     alerts: new Map(),
+    // Polling-rate ownership: every finished capture is one summary with a seq number, the connection it was
+    // measured on and the DUT's vid/pid. A session owns its own copy (session.polling): a sensor run's capture,
+    // or the live stand-alone result taken when the session starts (or attached once afterwards if the session
+    // has none). Exports read only session.polling. app.poll is the live result of this connection and DUT:
+    // cleared on connect, disconnect, firmware change and DUT change. On screen the newest result wins.
+    conn: 0, // bumped on every connect
+    pollSeq: 0,
+    poll: null, // live: latest finished capture on this connection (stand-alone or sensor run)
+    pollCap: null, // POLLRATE capture in progress { source, col, dut, session, resolve }
   };
 
   // ------------------------------------------------------------ alerts
@@ -198,6 +215,8 @@
       const t = mock ? openMock() : await openSerial();
       if (app.link !== "connecting") return void (await t.close());
       app.t = t;
+      app.conn++;
+      clearLivePoll();
       t.onLine = (line) => onLine(t, line);
       t.onGone = (e) => {
         if (app.t !== t) return;
@@ -292,6 +311,8 @@
     app.waiters = [];
     const t = app.t;
     app.t = null;
+    dropCapture("연결이 끊겨 폴링레이트 덤프를 받지 못했습니다.");
+    clearLivePoll();
     if (app.session && app.session.end === "running") endSession("incomplete");
     app.boardRun = null;
     unconfirmIdle();
@@ -341,10 +362,12 @@
         app.board.drops = m.drops;
         app.board.guardLatched = m.guardLatched;
         if (!app.board.fwCheck || app.board.fwCheck.fw?.raw !== m.fw) {
+          if (app.board.fwCheck) clearLivePoll(); // another firmware answered: nothing measured before is live
           app.board.fwCheck = P.checkFirmware(m.fw);
           alert("fw", app.board.fwCheck.ok ? "" : "error", app.board.fwCheck.ok ? "" : app.board.fwCheck.message);
         }
         Object.assign(app.dut, { state: m.dut, lost: m.dutLost, resync: m.dutResync });
+        if (m.dut !== "configured" || !sameDut(app.poll && app.poll.dut, { vid: m.dutVid, pid: m.dutPid })) clearLivePoll();
         if (m.dut === "configured") Object.assign(app.dut, { vid: m.dutVid, pid: m.dutPid, speed: m.dutSpeed, binterval: m.dutBinterval, periodUs: m.dutPeriodUs });
         else app.dut.rate = null;
         if (!m.guardLatched) alert("guard", "", "");
@@ -361,6 +384,7 @@
         break;
       case "dut":
         app.dut.state = m.state === "detached" ? "idle" : m.state === "attached" ? "enum" : m.state;
+        if (m.state !== "configured" || !sameDut(app.poll && app.poll.dut, m)) clearLivePoll();
         if (m.state === "configured") Object.assign(app.dut, { vid: m.vid, pid: m.pid, speed: m.speed, poll: m.poll || app.dut.poll });
         if (m.state === "error") alert("dut", "error", `DUT 열거 실패: ${m.step} / ${m.reason}`);
         else alert("dut", "", "");
@@ -395,6 +419,10 @@
       case "res":
         onResult(m.sample);
         break;
+      case "prd":
+      case "pollrate":
+        if (app.pollCap && app.pollCap.col.add(m)) finishCapture(app.pollCap);
+        break;
       case "run":
         app.boardRun = true;
         unconfirmIdle();
@@ -409,6 +437,9 @@
           app.boardRun = false;
           endSession("done");
           setPhase("idle");
+          // sensor run with a POLLRATE capture: the board prints it now (held during the run); if it is not
+          // full yet, OFF makes it print what it has
+          if (app.pollCap && app.pollCap.session === s) collectAfterRun(app.pollCap);
         } else {
           logLine(`(DONE;count=${m.count} does not match the current run: ignored)`);
           syncControls();
@@ -417,6 +448,7 @@
         break;
       }
       case "stopped":
+        dropCapture("STOP: 보드가 폴링레이트 캡처를 버렸습니다.");
         unconfirmIdle();
         queryStatus();
         app.boardRun = false;
@@ -444,7 +476,8 @@
   // ------------------------------------------------------------ run
   function formSettings() {
     const n = (id) => Number($(id).value);
-    if (app.mode === "sensor") return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value });
+    if (app.mode === "sensor")
+      return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value, pollN: sensorPollN() });
     let target = $("clickTarget").value;
     if (target === "k") target = `k${$("clickKey").value.trim()}`;
     return P.planClick({ target, wiring: $("clickWiring").value, onset: $("clickOnset").value, intervalMs: n("clickInterval"), holdMs: n("clickHold"), count: n("clickCount"), dutPoll: $("clickPoll").value });
@@ -482,15 +515,25 @@
     // each line is queued, so nothing of the sequence is sent after a STOP
     const alive = () => app.op === op && app.link === "connected" && app.phase === "configuring" && !!app.t;
     setPhase("configuring");
+    dropCapture("새 측정을 시작해 이전 폴링레이트 덤프를 버렸습니다.");
+    let pollCap = null;
+    let pollNote = plan.settings.mode !== "sensor" ? "" : !P.hasPollrate(app.board.fw) ? noPollrateNote() : !plan.settings.pollN ? "센서 측정 중 폴링레이트 기록을 껐습니다." : "";
     try {
       const lines = plan.lines;
       for (const line of lines.slice(0, -1)) {
         const cmd = line.split(" ")[0];
         if (!alive()) return;
-        const reply = await request(line, (m, raw) => (cmd === "DUTPOLL" ? m.type === "dutpoll" : m.type === "clickch") || raw.startsWith(`ERR;cmd=${cmd}`), cmd, op);
+        const isReply = { DUTPOLL: (m) => m.type === "dutpoll", POLLRATE: (m) => m.type === "pollrate" && m.state === "armed", CLICKCH: (m) => m.type === "clickch" }[cmd];
+        const reply = await request(line, (m, raw) => isReply(m) || raw.startsWith(`ERR;cmd=${cmd}`), cmd, op);
         if (!alive()) return;
+        if (reply.type === "err" && cmd === "POLLRATE") {
+          // no polling capture is no reason to refuse the latency run
+          pollNote = `보드가 POLLRATE를 거부했습니다 (${reply.reason}): 실측 폴링레이트 없음.`;
+          continue;
+        }
         if (reply.type === "err") throw new Error(`${line} → ERR ${reply.reason}`);
         if (cmd === "CLICKCH" && !P.clickchMatches(reply, plan.settings)) throw new Error(`${line} → 보드 설정이 다릅니다`);
+        if (cmd === "POLLRATE") pollCap = newCapture("sensor");
       }
       const runLine = lines[lines.length - 1];
       const runCmd = runLine.split(" ")[0];
@@ -507,7 +550,10 @@
         settings: plan.settings,
         samples: [],
         lastIndex: 0,
+        polling: pollNote ? PR.summary({ dut: app.dut, note: pollNote }) : liveForSession(),
+        conn: app.conn,
       };
+      if (pollCap) pollCap.session = app.session;
       app.series = null;
       render();
       if (!alive()) return;
@@ -559,6 +605,120 @@
     render();
   }
 
+  // ------------------------------------------------------------ polling rate (POLLRATE, firmware 0.11.1+)
+  function noPollrateNote(fw = app.board.fw) {
+    return `펌웨어 ${fw ? P.parseFw(fw).version : "?"}에는 POLLRATE가 없어 실측 폴링레이트를 낼 수 없습니다 (0.11.1 이상 필요).`;
+  }
+  function sensorPollN() {
+    return $("solPollrate").checked && P.hasPollrate(app.board.fw) && app.dut.state === "configured" ? POLL_N : 0;
+  }
+  function newCapture(source) {
+    const cap = { source, col: PR.collector(), dut: { ...app.dut, rate: undefined }, session: null, conn: app.conn, measuredAt: new Date().toISOString() };
+    cap.finished = new Promise((resolve) => (cap.resolve = resolve));
+    app.pollCap = cap;
+    return cap;
+  }
+  function finishCapture(cap) {
+    if (app.pollCap !== cap) return;
+    app.pollCap = null;
+    clearTimeout(cap.timer);
+    const sum = PR.summary({ dut: cap.dut, capture: cap.col.result(), source: cap.source === "sensor" ? "sensor-run" : "standalone", measuredAt: cap.measuredAt });
+    sum.dut = { vid: cap.dut.vid, pid: cap.dut.pid };
+    sum.seq = ++app.pollSeq;
+    sum.conn = cap.conn;
+    if (cap.conn === app.conn) app.poll = sum; // newest live result, whatever its source
+    if (cap.session) cap.session.polling = sum; // a sensor run owns its own capture
+    else attachStandalone(sum);
+    cap.resolve(true);
+    render();
+  }
+  const sameDut = (a, b) => !!a && !!b && a.vid === b.vid && a.pid === b.pid;
+  function clearLivePoll() {
+    app.poll = null;
+  }
+  // the live result, if it may go into a session started now on this connection
+  function liveForSession() {
+    const p = app.poll;
+    return p && p.conn === app.conn && P.hasPollrate(app.board.fw) && sameDut(p.dut, app.dut) ? p : null;
+  }
+  // a stand-alone result measured after a session ended fills that session once, if it has no measurement of its own
+  function attachStandalone(sum) {
+    const s = app.session;
+    if (!s || s.end === "running" || s.conn !== sum.conn || (s.polling && s.polling.analysis) || !sameDut(sum.dut, s.dut) || !P.hasPollrate(s.board.fw)) return;
+    s.polling = sum;
+  }
+  // the board discarded the capture (STOP), the link went away or a new run replaced it
+  function dropCapture(note) {
+    const cap = app.pollCap;
+    if (!cap) return;
+    app.pollCap = null;
+    clearTimeout(cap.timer);
+    if (cap.session && !cap.session.polling) cap.session.polling = PR.summary({ dut: cap.dut, note });
+    cap.resolve(false);
+  }
+  // after DONE of a sensor run: OFF (harmless if the dump is already on its way), then wait for it
+  function collectAfterRun(cap) {
+    cap.timer = setTimeout(() => dropCapture("폴링레이트 덤프가 제시간에 오지 않았습니다."), POLL_DUMP_MS);
+    if (!cap.col.done) send("POLLRATE OFF").catch(() => dropCapture("POLLRATE OFF를 보내지 못했습니다."));
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function canPoll() {
+    return canStart() && P.hasPollrate(app.board.fw) && app.dut.state === "configured";
+  }
+
+  // Stand-alone measurement: arm, the person moves the mouse, the board prints the intervals when it has
+  // POLL_N of them; after POLL_WINDOW_MS OFF makes it print what it has. STOP (Stop button) discards it.
+  async function pollStart() {
+    if (!canPoll()) return;
+    alert("poll", "", "");
+    const op = ++app.op;
+    const alive = () => app.op === op && app.link === "connected" && app.phase === "polling" && !!app.t;
+    setPhase("polling");
+    dropCapture("");
+    const cap = newCapture("standalone");
+    try {
+      const reply = await request(`POLLRATE ${POLL_N}`, (m, raw) => (m.type === "pollrate" && m.state === "armed") || raw.startsWith("ERR;cmd=POLLRATE"), "POLLRATE", op);
+      if (!alive()) return;
+      if (reply.type === "err") throw new Error(`POLLRATE → ERR ${reply.reason}`);
+      let got = await Promise.race([cap.finished, sleep(POLL_WINDOW_MS).then(() => null)]);
+      if (!alive()) return;
+      if (got === null) {
+        const off = await request("POLLRATE OFF", (m, raw) => (m.type === "pollrate" && (m.state === "dumping" || m.state === "idle")) || raw.startsWith("ERR;cmd=POLLRATE"), "POLLRATE OFF", op);
+        if (!alive()) return;
+        if (off.type === "err") throw new Error(`POLLRATE OFF → ERR ${off.reason}`);
+        got = await Promise.race([cap.finished, sleep(POLL_DUMP_MS).then(() => null)]);
+        if (!alive()) return;
+        if (got === null) throw new Error("간격 덤프가 제시간에 오지 않았습니다");
+      }
+      if (!got) throw new Error("캡처가 버려졌습니다");
+      setPhase("idle");
+    } catch (e) {
+      if (!alive()) return; // STOP or disconnect owns the state
+      dropCapture("");
+      alert("poll", "error", `폴링레이트 측정 실패: ${e.message}`);
+      setPhase("idle");
+    }
+  }
+
+  const NOT_MEASURED = "아직 실측하지 않았습니다. ‘폴링레이트 측정’을 누르고 마우스를 몇 초 동안 계속 움직이세요.";
+  // what a session exports: only what it owns, never the live state
+  function sessionPolling(s) {
+    if (s.polling) return s.polling;
+    return PR.summary({ dut: s.dut || {}, note: P.hasPollrate(s.board.fw) ? "이 측정 세션에는 폴링레이트 측정값이 없습니다." : noPollrateNote(s.board.fw) });
+  }
+  // what the panel shows: the newest measurement among the live result (this connection) and the session's own
+  // (when the session belongs to this connection, or nothing is connected); else why there is none
+  function pollingShown(s) {
+    const live = app.t && app.poll && app.poll.conn === app.conn ? app.poll : null;
+    const own = s && s.polling && (!app.t || s.conn === app.conn) ? s.polling : null;
+    const measured = [live, own].filter((p) => p && p.analysis).sort((a, b) => (b.seq || 0) - (a.seq || 0));
+    if (measured.length) return measured[0];
+    if (own) return own;
+    if (app.t) return PR.summary({ dut: app.dut, note: !app.board.fw ? "" : !P.hasPollrate(app.board.fw) ? noPollrateNote() : NOT_MEASURED });
+    return s ? sessionPolling(s) : null;
+  }
+
   // ------------------------------------------------------------ export
   function download(name, type, body) {
     const blob = new Blob([body], { type });
@@ -571,8 +731,8 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
   function exportSession(kind) {
-    const s = app.session;
-    if (!s || !s.samples.length) return;
+    if (!app.session || !app.session.samples.length) return;
+    const s = { ...app.session, polling: sessionPolling(app.session) };
     if (kind === "csv") download(X.filename(s, "csv"), "text/csv;charset=utf-8", "﻿" + X.toCsv(s));
     else download(X.filename(s, "json"), "application/json", X.toJson(s));
   }
@@ -592,11 +752,13 @@
     const L = app.link;
     const p = app.phase;
     const connected = L === "connected";
-    const busy = connected && (p === "configuring" || p === "running" || p === "stopping" || p === "unconfirmed");
+    const busy = connected && (p === "configuring" || p === "running" || p === "stopping" || p === "unconfirmed" || p === "polling");
     $("connectBtn").disabled = L !== "off";
     $("useMock").disabled = L !== "off";
     $("disconnectBtn").disabled = !connected;
     $("startBtn").disabled = !canStart();
+    $("pollBtn").disabled = !canPoll();
+    $("pollBtn").title = connected && app.board.fw && !P.hasPollrate(app.board.fw) ? noPollrateNote() : "";
     // Stop: always while connecting or connected (STOP on an idle board is harmless); while disconnecting the
     // disconnect itself sends STOP and nothing is enabled
     $("stopBtn").disabled = !(L === "connected" || L === "connecting");
@@ -616,6 +778,7 @@
           running: "측정 중…",
           stopping: "STOP 보냄, STOPPED 기다리는 중…",
           unconfirmed: "STOP 확인 없음: 보드가 아직 움직일 수 있습니다. 다시 중지하세요.",
+          polling: "폴링레이트 측정 중: 마우스를 계속 움직이세요 (최대 8초)…",
         }[p];
   }
 
@@ -683,14 +846,64 @@
       $("resultMeta").textContent = `${s.deviceName} · ${what} · FW ${s.board.fw}${s.mock ? " · 가상 보드 (실측 아님)" : ""}`;
     } else $("resultMeta").textContent = "아직 측정 결과가 없습니다.";
     const has = !!(s && s.samples.length);
-    const busy = app.phase === "running" || app.phase === "configuring" || app.phase === "stopping" || app.phase === "unconfirmed";
+    const busy = app.phase === "running" || app.phase === "configuring" || app.phase === "stopping" || app.phase === "unconfirmed" || app.phase === "polling";
     $("exportCsv").disabled = !has || busy;
     $("exportJson").disabled = !has || busy;
     $("dbSave").disabled = !U.enabled;
     $("dbSave").title = U.enabled ? "" : U.reason;
     $("dbNote").textContent = U.enabled ? "" : U.reason;
     renderStats(s);
+    renderPoll(s);
     renderTable(s);
+  }
+
+  // Polling rate: headline = 1e6 / mean interval, with the interval std and the rate spread from it; median,
+  // min/max, off-nominal share and the excluded idle gaps as details; the descriptor rate as a small note.
+  function renderPoll(s) {
+    const box = $("pollPanel");
+    box.textContent = "";
+    if (!s && !app.poll && !app.t) return;
+    const p = app.phase === "polling" ? null : pollingShown(s);
+    const a = p && p.analysis && p.analysis.ok ? p.analysis : null;
+    const card = document.createElement("div");
+    card.className = "stat-card poll-card";
+    card.dataset.series = "poll";
+    card.innerHTML = `<h3><i></i><span class="t">폴링레이트 (실측)</span></h3><div class="basis"></div><div class="big"></div><div class="spread"></div><table><tbody></tbody></table><p class="poll-note"></p>`;
+    card.querySelector("i").style.background = getComputedStyle(document.documentElement).getPropertyValue("--ok").trim();
+    const at = p && p.measuredAt ? new Date(p.measuredAt).toLocaleTimeString("ko-KR", { hour12: false }) : "";
+    const src = (p && p.source === "sensor-run" ? "센서 측정 중 (솔레노이드가 센서를 움직인 구간)" : p && p.source === "standalone" ? "단독 측정 (손으로 움직인 구간)" : "") + (at ? ` · ${at}` : "");
+    card.querySelector(".basis").textContent = app.phase === "polling" ? "측정 중: 마우스를 계속 움직이세요…" : a ? `기준: 리포트 간격 평균 (멈춘 구간 제외) · ${src}` : "";
+    const big = card.querySelector(".big");
+    big.dataset.poll = "hz";
+    big.textContent = a ? `${fmt(a.hz, 1)} Hz` : "—";
+    const spread = card.querySelector(".spread");
+    spread.dataset.poll = "spread";
+    spread.textContent = a ? `평균 간격 ${fmt(a.meanUs, 3)} µs · 표준편차 ${fmt(a.stdUs, 3)} µs → ±${fmt(a.hzSpread, 1)} Hz (${fmt(a.hzLow, 0)}–${a.hzHigh === null ? "?" : fmt(a.hzHigh, 0)} Hz)` : "";
+    if (a) {
+      const rows = [
+        ["median", "중앙값 간격", `${fmt(a.medianUs, 3)} µs (${fmt(a.medianHz, 0)} Hz)`],
+        ["minmax", "최소 · 최대 간격", `${fmt(a.minUs, 3)} · ${fmt(a.maxUs, 3)} µs`],
+        ["off", `기준 벗어난 간격 (> ${a.offFactor}× 중앙값)`, `${fmt(100 * a.offNominalShare, 2)} % (${a.offNominal})`],
+        ["used", "사용한 간격", `${a.used}${a.idleGaps ? ` (멈춘 구간 ${a.idleGaps}개 제외, > ${fmt(a.idleThresholdUs / 1000, 1)} ms)` : ""}${p.skipped ? ` · 손실로 건너뜀 ${p.skipped}` : ""}`],
+      ];
+      const tb = card.querySelector("tbody");
+      for (const [key, k, v] of rows) {
+        const tr = document.createElement("tr");
+        tr.dataset.poll = key;
+        tr.innerHTML = "<td></td><td></td>";
+        tr.children[0].textContent = k;
+        tr.children[1].textContent = v;
+        tb.appendChild(tr);
+      }
+    }
+    const notes = [];
+    if (p && p.note) notes.push(p.note);
+    if (p && p.analysis && !p.analysis.ok) notes.push(p.analysis.reason);
+    if (p && p.declaredHz) notes.push(`참고: 디스크립터 선언값 ${fmt(p.declaredHz, 0)} Hz (${p.speed}-speed, bInterval ${p.binterval}). 실제 값이 아닙니다.`);
+    const note = card.querySelector(".poll-note");
+    note.dataset.poll = "note";
+    note.textContent = notes.join(" ");
+    box.appendChild(card);
   }
 
   function renderStats(s) {
@@ -863,6 +1076,7 @@
     $("connectBtn").addEventListener("click", connect);
     $("disconnectBtn").addEventListener("click", disconnect);
     $("startBtn").addEventListener("click", start);
+    $("pollBtn").addEventListener("click", pollStart);
     $("stopBtn").addEventListener("click", stop);
     $("exportCsv").addEventListener("click", () => exportSession("csv"));
     $("exportJson").addEventListener("click", () => exportSession("json"));

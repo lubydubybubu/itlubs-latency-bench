@@ -25,7 +25,7 @@ test("STATUS -> STATE in the firmware format", () => {
   const { lines, send } = rig();
   send("STATUS");
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^STATE;fw=itlubs-bench-0\.11\.0;tb_hz=200000000;ctl=\d+;run=0;drops=0;guard_latched=0;guard_crit_cyc=\d+;dut=configured;dut_vid=[0-9a-f]{4};dut_pid=[0-9a-f]{4};dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0$/);
+  assert.match(lines[0], /^STATE;fw=itlubs-bench-0\.11\.1;tb_hz=200000000;ctl=\d+;run=0;drops=0;guard_latched=0;guard_crit_cyc=\d+;dut=configured;dut_vid=[0-9a-f]{4};dut_pid=[0-9a-f]{4};dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0$/);
   const m = P.parseLine(lines[0]);
   assert.ok(P.checkFirmware(m.fw).ok);
 });

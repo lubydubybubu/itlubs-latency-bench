@@ -4,7 +4,9 @@
  * session = {
  *   page, deviceName, mock, startedAt, finishedAt, end ("done" | "stopped" | "incomplete"),
  *   board: { fw, tbHz }, dut: { state, vid, pid, speed, binterval, periodUs, poll },
- *   settings: planClick / planSensor settings, samples: [parseRes samples + basis]
+ *   settings: planClick / planSensor settings, samples: [parseRes samples + basis],
+ *   polling: BenchPollrate.summary() or null (measured polling rate: from this sensor run's POLLRATE capture or
+ *            the last stand-alone measurement of the same DUT)
  * }
  *
  * CSV: "# key,value" metadata lines, then one header row and one row per RES line, in arrival order.
@@ -57,8 +59,39 @@
       ["end", session.end || ""],
       ["latency", s.mode === "sensor" ? "first HID motion report - MOTION edge (us)" : "first HID report with the target changed - onset (us)"],
     );
+    out.push(...pollingMeta(session.polling));
     if (s.mode !== "sensor")
       out.push(["closer_offset_note", "SENSE edge detection delay ~0.67 us (simulation, range 0.22-5.48 us) NOT subtracted; needs calibration on hardware"]);
+    return out;
+  }
+
+  const r3 = (v) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v * 1000) / 1000 : "");
+  // polling-rate lines: measured rate = 1e6 / mean interval (idle gaps excluded), with the interval std and the
+  // rate spread from it; the descriptor's rate is only a reference
+  function pollingMeta(p) {
+    if (!p) return [["poll_measured_hz", ""], ["poll_note", "not measured"]];
+    const a = p.analysis && p.analysis.ok ? p.analysis : null;
+    const out = [
+      ["poll_measured_hz", a ? r3(a.hz) : ""],
+      ["poll_interval_mean_us", a ? r3(a.meanUs) : ""],
+      ["poll_interval_std_us", a ? r3(a.stdUs) : ""],
+      ["poll_hz_spread", a ? r3(a.hzSpread) : ""],
+      ["poll_hz_range", a ? `${r3(a.hzLow)}-${a.hzHigh === null ? "" : r3(a.hzHigh)}` : ""],
+      ["poll_interval_median_us", a ? r3(a.medianUs) : ""],
+      ["poll_interval_min_us", a ? r3(a.minUs) : ""],
+      ["poll_interval_max_us", a ? r3(a.maxUs) : ""],
+      ["poll_off_nominal_pct", a ? r3(100 * a.offNominalShare) : ""],
+      ["poll_off_nominal_rule", a ? `interval > ${a.offFactor} x median` : ""],
+      ["poll_intervals_used", p.analysis ? p.analysis.used ?? "" : ""],
+      ["poll_idle_gaps_excluded", p.analysis ? p.analysis.idleGaps ?? "" : ""],
+      ["poll_idle_threshold_us", p.analysis ? r3(p.analysis.idleThresholdUs) : ""],
+      ["poll_skipped_lost", p.analysis ? p.skipped || 0 : ""],
+      ["poll_source", p.source || ""],
+      ["poll_measured_at", p.measuredAt || ""],
+      ["poll_declared_hz", p.declaredHz ?? ""],
+    ];
+    const note = p.note || (p.analysis && !p.analysis.ok ? p.analysis.reason : "");
+    if (note) out.push(["poll_note", note]);
     return out;
   }
 
@@ -101,6 +134,7 @@
         settings: session.settings || {},
         board: session.board || {},
         dut: session.dut || {},
+        polling: session.polling || null,
         stats,
         flags,
         samples: session.samples || [],

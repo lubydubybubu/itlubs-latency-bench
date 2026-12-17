@@ -23,6 +23,10 @@
  *                                                  -> edge to the open level -> ... up
  *   DUTPOLL BINTERVAL | FRAME                      poll like a PC (default) or every (micro)frame
  *   RPTLOG ON | OFF                                print every DUT report (debug; CDC may drop lines)
+ *   POLLRATE <n> | OFF                             polling-rate capture: timestamp n (10..4000) consecutive
+ *                                                  reports of the moving interface, then print the
+ *                                                  intervals (pollrate.h); OFF prints what is in; STOP
+ *                                                  discards it
  *   STOP                                           always handled, even if other lines are
  *                                                  queued or dropped; discards every line sent
  *                                                  before it, drives the solenoid, EM OUT and
@@ -36,6 +40,9 @@
  *   DUTIF;if=<n>;ep=;mps=;binterval=;period_us=;proto=;polled=;xy=;buttons=;keys=   per HID interface
  *   DUTRATE;if=<n>;n=<reports>;mean_us=;min_us=;max_us=   measured report interval, once a second
  *   RPT;if=<n>;len=<n>;t_us=<float>;data=<hex>     DUT report (RPTLOG ON)
+ *   POLLRATE;state=<armed|dumping|idle>;n=<n>      POLLRATE replies
+ *   PRD;i=<first index>;d=<ticks>,<ticks>,...      captured report intervals (timer ticks, tb_hz), 20 per line
+ *   POLLRATE;state=done;n=;want=;skipped=;if=;tb_hz=   end of the interval dump
  *   RES;<index>,<latency_us>,<flag>;motion_us=<f>;total_us=<f>;drive=<sense|cmd>;drive_us=<f>
  *   RES;<index>,<latency_us>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>
  *                                                  flags: 0 ok, 1 no onset edge, 2 no report, 3 no DUT,
@@ -60,13 +67,14 @@
 #include "guard.h"
 #include "irq.h"
 #include "loop.h"
+#include "pollrate.h"
 #include "timebase.h"
 #include "usbd_cdc.h"
 #include "usbd_core.h"
 #include "usbd_desc.h"
 #include "usbh.h"
 
-#define FW_VERSION "0.11.0"
+#define FW_VERSION "0.11.1"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 
@@ -123,6 +131,7 @@ static void dut_report(const struct usbh_rpt *r)
     for (int i = 0; i < in->nif; i++) hid_state_merge(&dut_merged, &dut_st[i]);
     struct dut_report rep = {.t = r->t, .gap = r->gap, .motion = d.motion, .dx = d.dx, .dy = d.dy, .state = &dut_merged};
     ctl_report(&rep);
+    pr_report(r->ifc, in->ifc[r->ifc].d.number, r->t, d.motion, r->gap);
 
     /* measured report interval (meaningful while the device keeps reporting,
      * e.g. the mouse is moving: an idle device NAKs and sends nothing) */
@@ -158,6 +167,7 @@ static void dut_poll(uint64_t now)
         memset(&dut_merged, 0, sizeof(dut_merged));
         memset(dut_rate, 0, sizeof(dut_rate));
         ctl_dut_reset();
+        pr_cancel();
     }
     if (usbh_lost() != dut_lost_seen) {
         dut_lost_seen = usbh_lost();
@@ -174,6 +184,7 @@ static void dut_poll(uint64_t now)
             k->n = 0, k->sum = 0, k->min = k->max = 0;
         }
     }
+    pr_poll(ctl_run_active()); /* POLLRATE dump: one line per pass, never during a run */
 }
 
 /* ------------------------------------------------------------ commands
@@ -188,11 +199,11 @@ void port_stop_board(void)
 {
     closer_release_at = 0;
     closer(0);
+    pr_cancel(); /* STOP discards a POLLRATE capture or dump */
 }
 
 void port_command(char *cmd, char *a1, char *a2, char *a3)
 {
-    (void)a2;
     (void)a3;
     if (!strcmp(cmd, "STATUS")) {
         static const char *const dst[] = {"off", "idle", "enum", "configured", "error"};
@@ -233,6 +244,8 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
         } else {
             out("ERR;cmd=DUTPOLL;reason=args");
         }
+    } else if (!strcmp(cmd, "POLLRATE")) {
+        pr_command(a1, a2, port_dut_ready());
     } else if (!strcmp(cmd, "RPTLOG")) {
         rpt_log = a1 && !strcmp(a1, "ON");
         out("RPTLOG;on=%d", rpt_log);

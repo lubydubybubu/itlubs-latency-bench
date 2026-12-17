@@ -14,17 +14,21 @@
 #                  report stamp never early, RX FIFO before XFRC, losses counted,
 #                  one report per DATA packet wherever it lands in the handler
 #                  (interleave, sweep), SET_PROTOCOL(boot) refused
+#   test_pollrate  src/pollrate.c: POLLRATE capture (start at the first motion report, one
+#                  interface, lost reports skipped), interval dump retried while the CDC is
+#                  busy, held while a run is active, OFF, STOP discards
 # Run: make -C firmware/h743/test
 CC ?= cc
 CFLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
 CTL_SRC = ../src/ctl.c ../src/cmdq.c ../src/match.c ../src/hidparse.c ../src/loop.c
 CTL_H = ../include/ctl.h ../include/cmdq.h ../include/events.h ../include/match.h ../include/hidparse.h ../include/loop.h
-test: test_ctl test_guard test_hidparse test_match test_usbh
+test: test_ctl test_guard test_hidparse test_match test_usbh test_pollrate
 	./test_ctl
 	./test_guard
 	./test_hidparse
 	./test_match
 	./test_usbh
+	./test_pollrate
 test_ctl: test_ctl.c $(CTL_SRC) $(CTL_H)
 	$(CC) $(CFLAGS) -DCTL_TEST_HOOKS -I../include -o $@ test_ctl.c $(CTL_SRC)
 GUARD_SRC ?= ../src/guard.c
@@ -37,6 +41,8 @@ test_match: test_match.c ../src/match.c ../include/match.h
 USBH_SRC ?= ../src/usbh.c
 test_usbh: test_usbh.c $(USBH_SRC) ../src/hidparse.c fake/stm32h7xx_hal.h ../include/usbh.h ../include/hidparse.h ../include/irq.h ../include/board.h
 	$(CC) $(CFLAGS) -Ifake -I../include -o $@ test_usbh.c $(USBH_SRC) ../src/hidparse.c
+test_pollrate: test_pollrate.c ../src/pollrate.c ../include/pollrate.h ../include/ctl.h
+	$(CC) $(CFLAGS) -I../include -o $@ test_pollrate.c ../src/pollrate.c
 clean:
-	rm -f test_ctl test_guard test_hidparse test_match test_usbh
+	rm -f test_ctl test_guard test_hidparse test_match test_usbh test_pollrate
 .PHONY: test clean

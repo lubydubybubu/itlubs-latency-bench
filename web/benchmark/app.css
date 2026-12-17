@@ -84,6 +84,9 @@ input:disabled { opacity: 0.5; }
 .stat-card td { padding: 1px 0; }
 .stat-card td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
 .stat-card .big { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.poll-card .spread { font-size: 13px; font-variant-numeric: tabular-nums; margin-bottom: 6px; }
+.poll-card .poll-note { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
+.poll-row { margin-top: 12px; }
 .hist-head { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; flex-wrap: wrap; gap: 8px; }
 .seg { display: flex; gap: 4px; flex-wrap: wrap; }
 .seg button { padding: 3px 10px; font-size: 13px; }

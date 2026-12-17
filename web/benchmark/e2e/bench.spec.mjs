@@ -21,11 +21,11 @@ async function open(page, mockOptions = {}) {
   return errors;
 }
 
-async function connectMock(page) {
+async function connectMock(page, fw = "0.11.1") {
   await page.check("#useMock");
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
-  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.0 · 지원");
+  await expect(page.locator("#infoFw")).toHaveText(`itlubs-bench-${fw} · 지원`);
   await expect(page.locator("#infoDut")).toContainText("준비됨");
 }
 
@@ -76,7 +76,7 @@ test("click/key mode: connect, run, stats, histogram, CSV and JSON export", asyn
   const csv = await download(page, "#exportCsv");
   expect(csv.name).toMatch(/^itlubs-h743_click_.+_virtual\.csv$/);
   expect(csv.text).toContain("# device_name,가상 유선 마우스");
-  expect(csv.text).toContain("# firmware,0.11.0");
+  expect(csv.text).toContain("# firmware,0.11.1");
   expect(csv.text).toContain("# virtual_board,yes");
   expect(csv.text).toContain("# hold_ms,15");
   const rows = csvBody(csv.text);
@@ -205,7 +205,7 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("보드 연결됨");
   await expect(page.locator("#infoLink")).toHaveText("Web Serial · CONTROL CDC");
-  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.0 · 지원");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.1 · 지원");
   const serial = await page.evaluate(() => window.__serial);
   expect(serial.filters).toEqual([{ usbVendorId: 0x1209, usbProductId: 0x0001 }]);
   await page.fill("#deviceName", "serial path");
@@ -444,6 +444,207 @@ test("Stop is enabled in every connected state; unsolicited DONE/STATE never ena
   expect(r.afterState).toEqual({ idleOk: false, start: true, stop: false });
 });
 
+const csvMeta = (text) =>
+  Object.fromEntries(
+    text
+      .replace(/^\uFEFF/, "")
+      .split("\r\n")
+      .filter((l) => l.startsWith("# "))
+      .map((l) => {
+        const i = l.indexOf(",");
+        return [l.slice(2, i), l.slice(i + 1)];
+      }),
+  );
+const r3 = (v) => Math.round(v * 1000) / 1000;
+
+test("stand-alone polling rate (8 kHz virtual mouse): mean-based Hz with std and spread, exported with the next run", async ({ page }) => {
+  const errors = await open(page, { dutSpeed: "high", dutBinterval: 1, dutPeriodUs: 125 });
+  await connectMock(page);
+  const panel = page.locator("#pollPanel");
+  await expect(panel.locator('[data-poll="note"]')).toContainText("아직 실측하지 않았습니다");
+  await expect(panel.locator('[data-poll="hz"]')).toHaveText("—");
+  await expect(page.locator("#pollBtn")).toBeEnabled();
+  await page.click("#pollBtn");
+  await expect(page.locator("#runState")).toContainText("폴링레이트 측정 중");
+  await expect(page.locator("#startBtn")).toBeDisabled();
+  await expect(page.locator("#pollBtn")).toBeDisabled();
+  await expect(page.locator("#stopBtn")).toBeEnabled();
+  await expect(panel.locator('[data-poll="hz"]')).toHaveText(/^7,9\d\d\.\d Hz$/, { timeout: 10_000 });
+  await expect(page.locator("#runState")).toContainText("준비됨");
+  const a = await page.evaluate(() => window.benchApp.poll.analysis);
+  expect(a.ok).toBe(true);
+  expect(a.hz).toBeCloseTo(1e6 / a.meanUs, 9);
+  expect(a.medianHz).toBeGreaterThan(7990);
+  await expect(panel.locator('[data-poll="spread"]')).toContainText(`표준편차 ${a.stdUs.toLocaleString("ko-KR", { minimumFractionDigits: 3, maximumFractionDigits: 3 })} µs`);
+  await expect(panel.locator('[data-poll="spread"]')).toHaveText(/→ ±[\d.,]+ Hz \([\d,]+–[\d,]+ Hz\)$/);
+  await expect(panel.locator('tr[data-poll="median"]')).toContainText("8,000 Hz");
+  await expect(panel.locator('tr[data-poll="off"]')).toContainText("1.5× 중앙값");
+  await expect(panel.locator('[data-poll="note"]')).toHaveText("참고: 디스크립터 선언값 8,000 Hz (high-speed, bInterval 1). 실제 값이 아닙니다.");
+  await expect(panel.locator(".basis")).toContainText("단독 측정");
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent).toContain("POLLRATE 4000");
+  expect(sent).not.toContain("POLLRATE OFF"); // full capture: the board printed it by itself
+
+  // the next latency run exports it
+  await page.fill("#deviceName", "가상 8k 마우스");
+  await page.fill("#clickInterval", "20");
+  await page.fill("#clickHold", "8");
+  await page.fill("#clickCount", "5");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  await expect(panel.locator('[data-poll="hz"]')).toHaveText(/^7,9\d\d\.\d Hz$/);
+  const meta = csvMeta((await download(page, "#exportCsv")).text);
+  expect(Number(meta.poll_measured_hz)).toBe(r3(a.hz));
+  expect(Number(meta.poll_interval_mean_us)).toBe(r3(a.meanUs));
+  expect(Number(meta.poll_interval_std_us)).toBe(r3(a.stdUs));
+  expect(Number(meta.poll_hz_spread)).toBe(r3(a.hzSpread));
+  expect(meta.poll_source).toBe("standalone");
+  expect(meta.poll_declared_hz).toBe("8000");
+  expect(meta.poll_intervals_used).toBe(String(a.used));
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.polling.analysis.hz).toBe(a.hz);
+  expect(json.polling.analysis.stdUs).toBe(a.stdUs);
+  expect(json.polling.intervalsUs.length).toBe(4000);
+  expect(errors).toEqual([]);
+});
+
+test("sensor mode records the polling rate while the solenoid moves the sensor (idle gaps between pushes left out)", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 센서 지그");
+  await page.click("#tabSensor");
+  await expect(page.locator("#solPollrate")).toBeChecked();
+  await page.fill("#solInterval", "40");
+  await page.fill("#solDuration", "15");
+  await page.fill("#solCount", "30");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const panel = page.locator("#pollPanel");
+  await expect(panel.locator('[data-poll="hz"]')).toHaveText(/^9\d\d\.\d Hz$/, { timeout: 10_000 });
+  await expect(panel.locator(".basis")).toContainText("센서 측정 중");
+  await expect(panel.locator('tr[data-poll="used"]')).toContainText("멈춘 구간 29개 제외");
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent.indexOf("POLLRATE 4000")).toBeGreaterThan(-1);
+  expect(sent.indexOf("POLLRATE 4000")).toBeLessThan(sent.indexOf("SOLRUN 40 15 30"));
+  expect(sent.indexOf("POLLRATE OFF")).toBeGreaterThan(sent.indexOf("SOLRUN 40 15 30")); // not full: OFF after DONE
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.polling.source).toBe("sensor-run");
+  expect(json.polling.analysis.ok).toBe(true);
+  expect(json.polling.analysis.idleGaps).toBe(29);
+  expect(json.settings.pollN).toBe(4000);
+  expect(json.meta.poll_measured_hz).toBe(r3(json.polling.analysis.hz));
+  expect(errors).toEqual([]);
+});
+
+test("firmware 0.11.0: still accepted, measured polling rate unavailable (declared value as a note only)", async ({ page }) => {
+  const errors = await open(page, { fw: "0.11.0" });
+  await connectMock(page, "0.11.0");
+  await expect(page.locator("#runState")).toContainText("준비됨");
+  await expect(page.locator("#pollBtn")).toBeDisabled();
+  const panel = page.locator("#pollPanel");
+  await expect(panel.locator('[data-poll="hz"]')).toHaveText("—");
+  await expect(panel.locator('[data-poll="note"]')).toContainText("펌웨어 0.11.0에는 POLLRATE가 없어 실측 폴링레이트를 낼 수 없습니다");
+  await expect(panel.locator('[data-poll="note"]')).toContainText("디스크립터 선언값 1,000 Hz");
+  await page.fill("#deviceName", "구 펌웨어");
+  await page.click("#tabSensor");
+  await page.fill("#solInterval", "40");
+  await page.fill("#solDuration", "15");
+  await page.fill("#solCount", "5");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent.some((l) => l.startsWith("POLLRATE"))).toBe(false);
+  expect(sent).toContain("SOLRUN 40 15 5");
+  const csv = (await download(page, "#exportCsv")).text;
+  const meta = csvMeta(csv);
+  expect(meta.poll_measured_hz).toBe("");
+  expect(meta.poll_note).toContain("펌웨어 0.11.0에는 POLLRATE가 없어");
+  expect(meta.poll_declared_hz).toBe("1000");
+  expect(errors).toEqual([]);
+});
+
+test("STOP during a stand-alone polling capture: STOPPED, capture discarded, Start back", async ({ page }) => {
+  const errors = await open(page, { pollStandaloneMs: 5000 });
+  await connectMock(page);
+  await page.click("#pollBtn");
+  await expect(page.locator("#runState")).toContainText("폴링레이트 측정 중");
+  await page.waitForTimeout(500);
+  await page.click("#stopBtn");
+  await expect(page.locator("#runState")).toContainText("준비됨", { timeout: 5_000 });
+  const r = await page.evaluate(() => ({ pr: window.benchApp.t.board.pr, poll: window.benchApp.poll, cap: window.benchApp.pollCap, sent: window.benchApp.t.board.sent }));
+  expect(r.pr).toBeNull();
+  expect(r.poll).toBeNull();
+  expect(r.cap).toBeNull();
+  expect(r.sent.slice(r.sent.indexOf("STOP"))).not.toContain("POLLRATE OFF");
+  await expect(page.locator("#startBtn")).toBeEnabled();
+  await expect(page.locator("#pollBtn")).toBeEnabled();
+  await page.waitForTimeout(5_500); // the board's capture would have finished by now: nothing arrives
+  await expect(page.locator('#pollPanel [data-poll="hz"]')).toHaveText("—");
+  expect(errors).toEqual([]);
+});
+
+test("reconnect to a 0.11.0 board: the previous polling rate is gone from the panel and from new exports", async ({ page }) => {
+  const errors = await open(page);
+  await connectMock(page);
+  await page.click("#pollBtn");
+  await expect(page.locator('#pollPanel [data-poll="hz"]')).toHaveText(/^9\d\d\.\d Hz$/, { timeout: 10_000 });
+  await page.evaluate(() => (window.__board = window.benchApp.t.board));
+  await page.click("#disconnectBtn");
+  await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
+  await page.evaluate(() => (window.__board.o.fw = "0.11.0")); // same VID/PID, older firmware
+  await page.click("#connectBtn");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.0 · 지원");
+  await expect(page.locator("#pollBtn")).toBeDisabled();
+  const panel = page.locator("#pollPanel");
+  await expect(panel.locator('[data-poll="hz"]')).toHaveText("—");
+  await expect(panel.locator('[data-poll="note"]')).toContainText("펌웨어 0.11.0에는 POLLRATE가 없어");
+  expect(await page.evaluate(() => window.benchApp.poll)).toBeNull();
+  await page.fill("#deviceName", "재연결");
+  await page.click("#tabSensor");
+  await page.fill("#solInterval", "40");
+  await page.fill("#solDuration", "15");
+  await page.fill("#solCount", "5");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  await expect(panel.locator('[data-poll="hz"]')).toHaveText("—");
+  const meta = csvMeta((await download(page, "#exportCsv")).text);
+  expect(meta.poll_measured_hz).toBe("");
+  expect(meta.poll_interval_mean_us).toBe("");
+  expect(meta.poll_note).toContain("0.11.0에는 POLLRATE가 없어");
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.polling.analysis).toBeNull();
+  expect(json.meta.poll_measured_hz).toBe("");
+  expect(errors).toEqual([]);
+});
+
+test("a fresh stand-alone measurement wins on screen over a sensor run's; the saved sensor export stays as it was", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "두 번 측정");
+  await page.click("#tabSensor");
+  await page.fill("#solInterval", "40");
+  await page.fill("#solDuration", "15");
+  await page.fill("#solCount", "30");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const panel = page.locator("#pollPanel");
+  await expect(panel.locator(".basis")).toContainText("센서 측정 중", { timeout: 10_000 });
+  await expect(panel.locator('[data-poll="hz"]')).toHaveText(/^9\d\d\.\d Hz$/);
+  const before = JSON.parse((await download(page, "#exportJson")).text).polling;
+  expect(before.source).toBe("sensor-run");
+  // the mouse is switched to 8 kHz (same device), then measured stand-alone
+  await page.evaluate(() => (window.benchApp.t.board.o.dutPeriodUs = 125));
+  await page.click("#pollBtn");
+  await expect(panel.locator('[data-poll="hz"]')).toHaveText(/^7,9\d\d\.\d Hz$/, { timeout: 10_000 });
+  await expect(panel.locator(".basis")).toContainText("단독 측정");
+  const after = JSON.parse((await download(page, "#exportJson")).text).polling;
+  expect(after).toEqual(before);
+  const meta = csvMeta((await download(page, "#exportCsv")).text);
+  expect(meta.poll_source).toBe("sensor-run");
+  expect(Number(meta.poll_measured_hz)).toBe(r3(before.analysis.hz));
+  expect(errors).toEqual([]);
+});
+
 test("screenshots of both modes with virtual-board data", async ({ page }) => {
   test.skip(!shots, "set SCREENSHOT_DIR to write the screenshots");
   mkdirSync(shots, { recursive: true });
@@ -451,6 +652,8 @@ test("screenshots of both modes with virtual-board data", async ({ page }) => {
   await open(page, { seed: 11 });
   await connectMock(page);
   await page.fill("#deviceName", "가상 보드 예시 (실측 아님)");
+  await page.click("#pollBtn");
+  await expect(page.locator('#pollPanel [data-poll="hz"]')).toHaveText(/Hz$/, { timeout: 10_000 });
   await page.fill("#clickInterval", "30");
   await page.fill("#clickHold", "12");
   await page.fill("#clickCount", "200");
@@ -463,5 +666,7 @@ test("screenshots of both modes with virtual-board data", async ({ page }) => {
   await page.fill("#solCount", "200");
   await page.click("#startBtn");
   await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 30_000 });
+  await expect(page.locator(".poll-card .basis")).toContainText("센서 측정 중", { timeout: 10_000 });
   await page.screenshot({ path: path.join(shots, "sensor-mode.png"), fullPage: true });
+  await page.locator(".poll-card").screenshot({ path: path.join(shots, "polling-rate.png") });
 });

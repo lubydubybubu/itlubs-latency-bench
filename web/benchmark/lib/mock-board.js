@@ -2,10 +2,16 @@
  *
  * It speaks the firmware's line protocol, built from the real format strings (firmware/h743/src/ctl.c,
  * main.c, usbh.c, guard.c; expected lines in test/test_ctl.c), with the firmware's argument checks:
- *   STATUS -> STATE;fw=itlubs-bench-0.11.0;...
+ *   STATUS -> STATE;fw=itlubs-bench-0.11.1;...
  *   CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act] -> CLICKCH;target=..;wiring=..;onset=..  | ERR;cmd=CLICKCH;reason=args|busy
  *   CLICKRUN <interval> <hold> <count> -> RUN;mode=click|key;... ACT/EV lines, RES per edge, DONE  | ERR;cmd=CLICKRUN;reason=args|unconfigured
  *   SOLRUN (EMRUN) <interval> <duration> <count> -> RUN;mode=mouse-move-latch;... SOL/EV lines, RES, DONE  | ERR;cmd=SOLRUN;reason=args
+ *   POLLRATE <n>|OFF (fw 0.11.1+, src/pollrate.c) -> POLLRATE;state=armed;n=..  then PRD;i=..;d=<ticks>,.. lines and
+ *     POLLRATE;state=done;...  | ERR;cmd=POLLRATE;reason=args|nodut  (fw 0.11.0: reason=unknown)
+ *     Report streams: every poll period (DUTPOLL, dutPeriodUs) plus timestamp jitter (pollJitterUs) and an
+ *     occasional poll with nothing to send (pollMissRate: that interval is two periods). A stand-alone capture
+ *     simulates a user moving the mouse in strokes with idle gaps between them; during SOLRUN each solenoid push
+ *     makes one short burst of reports. The dump waits while a run is active, STOP discards the capture.
  *   DUTPOLL FRAME|BINTERVAL, RPTLOG ON|OFF, EMOUT, CLOSE, OPEN, PULSE, STOP -> STOPPED, unknown -> ERR;cmd=X;reason=unknown
  * The latencies are made up (seeded PRNG): this is a protocol double, not a model of any real mouse.
  *
@@ -43,7 +49,7 @@
   class MockBoard {
     constructor(opts = {}) {
       this.o = {
-        fw: "0.11.0",
+        fw: "0.11.1",
         seed: 1,
         dut: "configured", // STATE dut=: off | idle | enum | configured | error
         dutVid: "1209",
@@ -54,6 +60,9 @@
         flagRate: 0.04, // share of windows that time out (flag 2)
         replyDelayMs: {}, // tests: { CLICKCH: 800 } delivers lines with that tag late (already sent, STOP cannot recall them)
         dropReplies: [], // tests: ["RUN"] loses lines with that tag on the way (the board still does the work)
+        pollJitterUs: null, // report timestamp jitter (µs, ~ uniform ±); null = 0.4 % of the period + 0.3 µs
+        pollMissRate: 0.01, // share of polls with nothing new to send (that interval is two periods)
+        pollStandaloneMs: 1200, // stand-alone capture: deliver the dump after at most this long (a test double)
         ...opts,
       };
       this.sched = this.o.scheduler || realScheduler;
@@ -71,6 +80,7 @@
       this.trips = { pulse: 0, max_on: 0 };
       this.guardLatched = 0;
       this.lost = 0;
+      this.pr = null; // POLLRATE capture { state: armed|capture|dump, want, d: ticks[], lastUs, pending }
       this.sent = []; // every line received (tests)
     }
 
@@ -203,6 +213,7 @@
         this.dutPoll = a1 === "FRAME" ? "frame" : "binterval";
         return this.emit(`DUTPOLL;mode=${this.dutPoll}`);
       }
+      if (cmd === "POLLRATE" && this.hasPollrate()) return this.pollrate(a1, a2);
       if (cmd === "RPTLOG") {
         this.rptLog = a1 === "ON";
         return this.emit(`RPTLOG;on=${this.rptLog ? 1 : 0}`);
@@ -225,6 +236,7 @@
     stop() {
       for (const id of this.timers) this.sched.clearTimeout(id);
       this.timers.clear();
+      this.pr = null; // STOP discards a POLLRATE capture or dump
       const r = this.run;
       this.run = null;
       const t = f3(this.tUs(this.sched.now()));
@@ -238,7 +250,97 @@
         if (this.run !== r) return;
         this.run = null;
         this.emit(`DONE;count=${r.count};capture=board-host`);
+        if (this.pr && this.pr.state === "dump") this.prDump(); // held while the run was active
       });
+    }
+
+    // ---- POLLRATE (src/pollrate.c)
+    hasPollrate() {
+      const m = /^(\d+)\.(\d+)\.(\d+)/.exec(this.o.fw);
+      return !!m && Number(m[1]) === 0 && Number(m[2]) === 11 && Number(m[3]) >= 1;
+    }
+    pollrate(a1, a2) {
+      if (a1 === "OFF" && a2 === undefined) {
+        const pr = this.pr;
+        if (pr && (pr.state === "armed" || pr.state === "capture")) {
+          pr.state = "dump";
+          this.emit("POLLRATE;state=dumping");
+          if (!this.run) this.prDump();
+          return;
+        }
+        if (pr && pr.state === "dump" && pr.hold) {
+          pr.hold = false; // the simulated strokes are already in: print them now
+          this.emit("POLLRATE;state=dumping");
+          if (!this.run) this.prDump();
+          return;
+        }
+        return this.emit(`POLLRATE;state=${pr && pr.state === "dump" ? "dumping" : "idle"}`);
+      }
+      const n = a1 !== undefined && /^\d+$/.test(a1) ? parseInt(a1, 10) : NaN;
+      if (!(n >= 10 && n <= 4000) || a2 !== undefined) return this.emit("ERR;cmd=POLLRATE;reason=args");
+      if (!this.dutReady()) return this.emit("ERR;cmd=POLLRATE;reason=nodut");
+      const pr = { state: "armed", want: n, d: [], lastUs: 0 };
+      this.pr = pr;
+      this.emit(`POLLRATE;state=armed;n=${n}`);
+      // nobody started a run a moment later: a person is moving the mouse by hand
+      this.at(this.sched.now() + 300, () => this.pr === pr && pr.state === "armed" && !this.run && this.prUser(pr));
+    }
+    // one report interval (µs) at the current poll period
+    reportIntervalUs() {
+      const p = this.pollPeriodUs();
+      const j = this.o.pollJitterUs ?? p * 0.004 + 0.3;
+      const k = this.rng() < this.o.pollMissRate ? 2 : 1;
+      return k * p + (this.uniform(-j, j) + this.uniform(-j, j)) / 2;
+    }
+    // a report at tUs (board clock) while a capture may be running
+    prAdd(pr, tUs) {
+      if (this.pr !== pr) return;
+      if (pr.state === "armed") {
+        pr.state = "capture";
+        pr.lastUs = tUs;
+        return;
+      }
+      if (pr.state !== "capture") return;
+      pr.d.push(Math.max(1, Math.round((tUs - pr.lastUs) * 200))); // TIM2 ticks, 200 MHz
+      pr.lastUs = tUs;
+      if (pr.d.length >= pr.want) {
+        pr.state = "dump";
+        if (!this.run && !pr.hold) this.prDump();
+      }
+    }
+    // a burst of reports from tUs: one solenoid push moves the sensor for a few ms
+    prBurst(tUs) {
+      const pr = this.pr;
+      if (!pr || (pr.state !== "armed" && pr.state !== "capture") || !this.dutReady()) return;
+      const end = tUs + this.uniform(8000, 20000);
+      for (let t = tUs; t < end && this.pr === pr && pr.state !== "dump"; t += this.reportIntervalUs()) this.prAdd(pr, t);
+    }
+    // stand-alone: strokes of 0.4-1.2 s with 80-400 ms pauses until the capture is full; the dump comes after the
+    // simulated time, capped at pollStandaloneMs so the page tests stay quick
+    prUser(pr) {
+      let t = this.tUs(this.sched.now());
+      const t0 = t;
+      pr.hold = true;
+      while (pr.state !== "dump") {
+        const end = t + this.uniform(400e3, 1200e3);
+        for (; t < end && pr.state !== "dump"; t += this.reportIntervalUs()) this.prAdd(pr, t);
+        t += this.uniform(80e3, 400e3);
+      }
+      // delivered later, as if the strokes took that long
+      const ms = Math.min((t - t0) / 1000, this.o.pollStandaloneMs);
+      this.at(this.sched.now() + ms, () => {
+        if (this.pr !== pr) return;
+        pr.hold = false;
+        if (!this.run) this.prDump();
+      });
+    }
+    prDump() {
+      const pr = this.pr;
+      if (!pr) return;
+      const n = Math.min(pr.d.length, pr.want);
+      for (let i = 0; i < n; i += 20) this.emit(`PRD;i=${i};d=${pr.d.slice(i, Math.min(n, i + 20)).join(",")}`);
+      this.emit(`POLLRATE;state=done;n=${n};want=${pr.want};skipped=0;if=0;tb_hz=200000000`);
+      this.pr = null;
     }
 
     // DUTRATE once a second while a run keeps the DUT reporting
@@ -349,6 +451,7 @@
         if (!timeout && reportUs < cmdUs + iv * 1000) {
           this.at(this.boot + reportUs / 1000, () => {
             if (this.run !== r) return;
+            this.prBurst(reportUs);
             this.emit(`RES;${i},${Math.round(lat)},0;motion_us=${f3(mechUs)};total_us=${f3(reportUs - cmdUs - driveUs)};${tail}`);
             this.at(this.boot + (reportUs + 300) / 1000, () => this.run === r && this.emit(`EV;src=motion;node=high;t_us=${f3(reportUs + 300)}`));
           });

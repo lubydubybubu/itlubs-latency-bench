@@ -1,9 +1,9 @@
 /* itlubs-bench v0.9 serial protocol (firmware/h743, FW 0.11.x), page side.
  *
  * Source of truth: the comment block at the top of firmware/h743/src/main.c, the out() format
- * strings in src/ctl.c, src/main.c, src/usbh.c and src/guard.c, and the expected lines in
- * test/test_ctl.c. Nothing here invents a command: the page sends only
- *   STATUS, CLICKCH, CLICKRUN, SOLRUN, DUTPOLL, STOP
+ * strings in src/ctl.c, src/main.c, src/usbh.c, src/pollrate.c and src/guard.c, and the expected lines in
+ * test/test_ctl.c and test/test_pollrate.c. Nothing here invents a command: the page sends only
+ *   STATUS, CLICKCH, CLICKRUN, SOLRUN, DUTPOLL, POLLRATE (0.11.1+), STOP
  * and every one of them passes checkCommand() (firmware limits) before it is written.
  *
  * Classic script (no modules) so the page also works opened from disk: in the browser it sets
@@ -18,6 +18,8 @@
   // Firmware versions this page understands (STATE;fw=itlubs-bench-<ver>). Same major.minor = same protocol.
   const FW_PREFIX = "itlubs-bench-";
   const FW_SUPPORTED = { major: 0, minor: 11 };
+  // POLLRATE (polling-rate capture, src/pollrate.c) arrived in 0.11.1; 0.11.0 answers ERR;cmd=POLLRATE;reason=unknown
+  const POLLRATE_SINCE_PATCH = 1;
 
   // Firmware limits (src/ctl.h, src/ctl.c command()).
   //   CTL_MAX_ON_MS 500: hardware guard (guard.c) cuts every actuator output after 500 ms on.
@@ -31,6 +33,7 @@
     sensor: { maxDurationMs: 498, maxCount: 100000, minIntervalMs: 1, maxIntervalMs: 60000 },
     click: { maxHoldMs: 498, maxCount: 100000, minIntervalMs: 1, maxIntervalMs: 60000 },
     lineMax: 63, // CMDQ_LINE_MAX 64 incl. the terminator
+    pollrate: { min: 10, max: 4000 }, // PR_MIN, PR_MAX (src/pollrate.h)
   };
 
   // RES flags (src/match.h)
@@ -101,6 +104,12 @@
     return { ok: true, fw, message: `펌웨어 ${fw.version} (지원: ${want})` };
   }
 
+  // Does this (supported) firmware have POLLRATE?
+  function hasPollrate(raw) {
+    const fw = parseFw(raw);
+    return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= POLLRATE_SINCE_PATCH;
+  }
+
   // One RES line -> sample, or null. Two shapes (src/ctl.c sensor_result / click_result):
   //   RES;<i>,<lat>,<flag>;motion_us=<f>;total_us=<f>;drive=<sense|cmd>;drive_us=<f>
   //   RES;<i>,<lat>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>
@@ -168,6 +177,14 @@
         return { type: "dutrate", ifc: f.if || "", n: num(f.n), meanUs: num(f.mean_us), minUs: num(f.min_us), maxUs: num(f.max_us), periodUs: num(f.period_us) };
       case "DUTPOLL":
         return { type: "dutpoll", mode: f.mode || "" };
+      case "POLLRATE":
+        return { type: "pollrate", state: f.state || "", n: num(f.n), want: num(f.want), skipped: num(f.skipped) || 0, ifc: f.if || "", tbHz: num(f.tb_hz) };
+      case "PRD": {
+        // PRD;i=<first index>;d=<ticks>,<ticks>,...
+        const d = String(f.d || "").split(",").filter((v) => /^\d+$/.test(v)).map(Number);
+        const i = num(f.i);
+        return Number.isInteger(i) && d.length ? { type: "prd", i, d } : { type: "other" };
+      }
       case "RPTLOG":
         return { type: "rptlog", on: f.on === "1" };
       case "EV":
@@ -214,18 +231,23 @@
     return { lines, settings: { mode: "click", target, wiring, onset, intervalMs, holdMs, count, dutPoll: dutPoll || "" } };
   }
 
+  // pollN: also arm a POLLRATE capture of pollN intervals before SOLRUN (the solenoid moves the sensor, the
+  // reports stream). Only for 0.11.1+ (hasPollrate) with a DUT; the page leaves it out otherwise.
   function planSensor(p) {
-    const { intervalMs, durationMs, count, dutPoll } = p;
+    const { intervalMs, durationMs, count, dutPoll, pollN } = p;
     const L = LIMITS.sensor;
     if (![intervalMs, durationMs, count].every(isInt)) return { error: "간격, 구동 시간, 횟수는 정수로 입력하세요." };
     if (intervalMs < L.minIntervalMs || intervalMs > L.maxIntervalMs) return { error: `간격은 1–${L.maxIntervalMs} ms입니다.` };
     if (durationMs < 1 || durationMs >= intervalMs) return { error: "솔레노이드 구동 시간은 1 ms 이상, 간격보다 짧아야 합니다." };
     if (durationMs > L.maxDurationMs) return { error: `솔레노이드 구동 시간은 최대 ${L.maxDurationMs} ms입니다 (펌웨어 가드 500 ms − 여유 2 ms).` };
     if (count < 1 || count > L.maxCount) return { error: `횟수는 1–${L.maxCount}입니다.` };
+    if (pollN && (!isInt(pollN) || pollN < LIMITS.pollrate.min || pollN > LIMITS.pollrate.max))
+      return { error: `폴링레이트 간격 수는 ${LIMITS.pollrate.min}–${LIMITS.pollrate.max}입니다.` };
     const lines = [];
     if (dutPoll) lines.push(`DUTPOLL ${dutPoll === "frame" ? "FRAME" : "BINTERVAL"}`);
+    if (pollN) lines.push(`POLLRATE ${pollN}`);
     lines.push(`SOLRUN ${intervalMs} ${durationMs} ${count}`);
-    return { lines, settings: { mode: "sensor", intervalMs, durationMs, count, dutPoll: dutPoll || "" } };
+    return { lines, settings: { mode: "sensor", intervalMs, durationMs, count, dutPoll: dutPoll || "", pollN: pollN || 0 } };
   }
 
   // Last gate before a line goes to the board: only the commands this page uses, within firmware limits.
@@ -242,6 +264,9 @@
         return args.length ? "인자 없는 명령입니다" : "";
       case "DUTPOLL":
         return args.length === 1 && (args[0] === "FRAME" || args[0] === "BINTERVAL") ? "" : "DUTPOLL 인자 오류";
+      case "POLLRATE":
+        if (args.length === 1 && args[0] === "OFF") return "";
+        return args.length === 1 && isInt(ints[0]) && ints[0] >= LIMITS.pollrate.min && ints[0] <= LIMITS.pollrate.max ? "" : "POLLRATE 인자 오류";
       case "CLICKCH":
         if (args.length === 1 && args[0] === "off") return "";
         return args.length === 3 && checkTarget(args[0]) && WIRINGS.includes(args[1]) && ONSETS.includes(args[2]) ? "" : "CLICKCH 인자 오류";
@@ -285,5 +310,5 @@
     motion: "MOTION 엣지 (J13)",
   };
 
-  return { FW_PREFIX, FW_SUPPORTED, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
+  return { FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, hasPollrate, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
 });

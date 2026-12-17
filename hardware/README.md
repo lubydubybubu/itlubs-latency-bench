@@ -286,7 +286,7 @@ HS 배선(ULPI 12가닥 60 MHz, D+/D− 90 Ω)과 연속된 GND면 때문에 PCB
 
 ## 4. 펌웨어와 웹
 
-### 4.1 펌웨어 골격 (`firmware/h743`, 0.11.0)
+### 4.1 펌웨어 골격 (`firmware/h743`, 0.11.1)
 
 STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = stm32cube`)로 작성했습니다. CI의 `h743` 잡이 `pio run`으로 빌드합니다.
 
@@ -301,10 +301,11 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 | `EMOUT` H-브리지 수동 구동 | 구현(용도 불명) |
 | 구동 출력 가드(SOL_IN, EM IN1/IN2 = TIM1 하드웨어 차단, TIM6 펄스 차단, TIM7 최대 ON 500 ms, 차단 래치) | 구현(실보드 검증 전, 아래 4.1.1 벤치 확인 항목) |
 | DUT 호스트 캡처(ULPI 호스트, HID 열거와 디스크립터 해석, bInterval 폴링, OTG_HS 인터럽트 타임스탬프, 4.3) | 구현(실보드 검증 전, 4.3.6) |
+| `POLLRATE` 폴링레이트 캡처(움직이는 인터페이스의 연속 리포트 n개를 TIM2로 찍어 간격을 `PRD` 줄로 출력, `src/pollrate.c`, 0.11.1) | 구현(실보드 검증 전) |
 | `CLICKCH`/`CLICKRUN` 클릭/키 실행(타깃·배선·온셋, 클로저 → 배선 방향의 SENSE 엣지 → 해당 버튼/키 리포트, 누름과 뗌, 4.4) | 구현(실보드 검증 전, 4.4.6) |
 
-명령: `STATUS`, `CLOSE`, `OPEN`, `PULSE <ms>`, `SOLRUN <interval> <duration> <count>`(별칭 `EMRUN`), `CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]`, `CLICKRUN <interval> <hold> <count>`, `EMOUT FWD|REV|OFF`, `DUTPOLL BINTERVAL|FRAME`, `RPTLOG ON|OFF`, `STOP`. (펌웨어 0.11.0. 0.10.0의 채널 인자, `HSMODE`, `HIDMOVE`, `HIDCLICK`은 v0.9 보드에 해당 하드웨어가 없어 뺐습니다.)
-출력: `EV;src=<sense|motion|sol>;node=<low|high>;t_us=`(`sol` = 솔레노이드 SW 노드, low = 구동 중), `ACT;on=;t_us=`, `SOL;n=;on=;t_us=`(게이트 명령), `EMOUT;…`, `DUT;…`, `DUTIF;…`, `DUTRATE;…`, `RPT;…`(`RPTLOG ON`일 때만), `RES;…`, `CLICKCH;…`, `DONE;…`, `STOPPED`, `STATE;…`(`dut=`, `dut_vid`, `dut_pid`, `dut_speed`, `dut_binterval`, `dut_period_us`, `dut_lost`, `dut_resync` 포함), `ERR;…`(가드 동작 시 `ERR;cmd=GUARD;reason=pulse|max_on;trips=<n>`, 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio;irq=<n>`). `STATE;…`에는 `guard_latched`(0이 아니면 구동 거부 중)와 `guard_crit_cyc`(가드가 PRIMASK로 인터럽트를 막은 가장 긴 구간, 400 MHz CPU 사이클)가 붙습니다.
+명령: `STATUS`, `CLOSE`, `OPEN`, `PULSE <ms>`, `SOLRUN <interval> <duration> <count>`(별칭 `EMRUN`), `CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]`, `CLICKRUN <interval> <hold> <count>`, `EMOUT FWD|REV|OFF`, `DUTPOLL BINTERVAL|FRAME`, `RPTLOG ON|OFF`, `POLLRATE <10..4000>|OFF`(0.11.1), `STOP`. (펌웨어 0.11.1. 0.10.0의 채널 인자, `HSMODE`, `HIDMOVE`, `HIDCLICK`은 v0.9 보드에 해당 하드웨어가 없어 뺐습니다.)
+출력: `EV;src=<sense|motion|sol>;node=<low|high>;t_us=`(`sol` = 솔레노이드 SW 노드, low = 구동 중), `ACT;on=;t_us=`, `SOL;n=;on=;t_us=`(게이트 명령), `EMOUT;…`, `DUT;…`, `DUTIF;…`, `DUTRATE;…`, `RPT;…`(`RPTLOG ON`일 때만), `POLLRATE;state=armed|dumping|idle|done;…`, `PRD;i=<첫 인덱스>;d=<틱>,…`(간격, 200 MHz 틱, 줄당 20개, 실행 중에는 미뤘다가 CDC가 받을 때까지 다시 보냄, `STOP`이 버림), `RES;…`, `CLICKCH;…`, `DONE;…`, `STOPPED`, `STATE;…`(`dut=`, `dut_vid`, `dut_pid`, `dut_speed`, `dut_binterval`, `dut_period_us`, `dut_lost`, `dut_resync` 포함), `ERR;…`(가드 동작 시 `ERR;cmd=GUARD;reason=pulse|max_on;trips=<n>`, 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio;irq=<n>`). `STATE;…`에는 `guard_latched`(0이 아니면 구동 거부 중)와 `guard_crit_cyc`(가드가 PRIMASK로 인터럽트를 막은 가장 긴 구간, 400 MHz CPU 사이클)가 붙습니다.
 
 명령 수신: USB 인터럽트가 줄을 4칸 큐에 넣고 메인 루프가 하나씩 처리합니다. `STOP`은 큐를 거치지 않고 인터럽트에서 바로 우선 플래그를 세우므로, 큐가 차 있거나 `STATUS` 등이 처리 대기 중이어도 버려지지 않습니다. 메인 루프는 STOP 확인과 줄 꺼내기를 **한 임계 구역**(`cmdq_next`)에서 하므로, 그 사이에 다른 줄과 STOP이 끼어들 수 없습니다. STOP을 받으면 STOP보다 먼저 받은 줄을 모두 버리고, 상태 플래그와 상관없이 **모든 구동 출력(솔레노이드 게이트, EM OUT IN1/IN2, MARKER)을 무조건 끄고**, 클로저를 연 뒤 `STOPPED`를 보냅니다. 호스트가 읽지 않아 전송이 실패하면 성공할 때까지 다시 보내며, 그동안 STOP 뒤에 온 줄은 실행하지 않습니다. 실행 중에 `SOLRUN`을 다시 받아도 먼저 솔레노이드를 끄고 시작합니다. 큐가 넘쳐 다른 줄을 버리면 `ERR;cmd=RX;reason=overflow;dropped=<n>`을 보냅니다.
 
