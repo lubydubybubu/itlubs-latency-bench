@@ -26,9 +26,11 @@ LABELS = {
     # pin labels (ref/pad): next to the pin, within 1.2 mm of the spot given; optional 5th = size
     "J7/1": ("A", 0.0, -5.9, 0, 0.9), "J7/2": ("B", 0.0, -5.9, 0, 0.9),
     "J8/2": ("SIG", 0.0, -5.9, 0, 0.9), "J8/1": ("GND", 0.0, -5.9, 0, 0.9),
-    "J17/1": ("A", 0.0, 1.9, 0, 0.8), "J17/3": ("MOT", 0.0, 1.9, 0, 0.8), "J17/5": ("SOL", 0.0, 1.9, 0, 0.8),
-    "J17/7": ("MRK", 0.0, 1.9, 0, 0.8),
-    "J13/1": ("MOTION", 0.0, -2.0, 0, 0.8), "J13/2": ("GND", 0.0, 2.0, 0, 0.8),
+    "J17/1": ("A", 0.0, 2.5, 0, 0.8), "J17/3": ("MOT", 0.0, 2.5, 0, 0.8), "J17/5": ("SOL", 0.2, 2.5, 0, 0.8),
+    "J17/7": ("MRK", 0.6, 2.5, 0, 0.8),   # spread right: R4 / R58 sit at x 61.8
+    # J13: sensor pin numbers in the labels; 0.85 mm bold is the smallest TrueType size whose "9"
+    # passes the 0.1 mm stroke check; GND(3번) sits left of its pin so the two clear each other
+    "J13/1": ("MOTION(9번)", 0.0, -5.9, 0, 0.85), "J13/2": ("GND(3번)", -1.5, -5.9, 0, 0.85),
     "J3/1": ("OUT", 0.0, -2.0, 0, 0.8), "J3/2": ("GND", 0.0, 2.0, 0, 0.8),
     # names and jumper legends: near the spot given (searched within 4 mm). Connectors with a
     # Korean label (KLABELS) carry only the English short name where it adds something.
@@ -48,11 +50,13 @@ KSIZE = 1.2          # mm em size: Hangul glyphs about 1.05 mm tall
 KLABELS = {
     "J1": "12V 전원 (솔레노이드·EM, 3A 이상)", "J16": "솔레노이드 출력", "J14": "전자석(EM) 출력",
     "J7": "클릭·키 직결", "J8": "오실로스코프 (SIG GND)", "J17": "스코프 선택 (점퍼 1개)",
-    "J13": ("센서 입력", 1.0), "J3": ("마커", 1.0), "J4": "PC 연결 (웹, 전원)", "J6": "측정 장비(DUT)",
-    "TP3": ("프로브 GND", 1.0),
+    "J13": ("센서 MOTION 직결", 0.95), "J3": ("마커", 1.0), "J4": "PC 연결 (웹, 전원)", "J6": "측정 장비(DUT)",
+    "TP3": ("프로브 GND", 0.9),
 }
-# fixed spots tried first (dx, dy from the footprint origin, F.SilkS, rot 0)
-KPOS = {"J13": (0.6, 6.3), "J3": (0.0, 6.3), "TP3": (0.0, 3.6)}    # under each header, below its GND pin label
+# fixed spots tried first (dx, dy from the footprint origin, F.SilkS, optional rot, default 0)
+KPOS = {"J3": (0.0, 6.3), "TP3": (-0.75, 3.6),     # under the header / hook, below its GND pin label
+        "J13": (4.55, -7.5, 90)}                   # up the gap between the J13 terminal and J3
+
 # labels that go on the back, under their own connector
 KBACK = set()
 
@@ -225,10 +229,11 @@ def kor_labels(board, taken, pads, courts):
         if ref in KPOS:
             p0 = fp.GetPosition()
             x, y = T(p0.x) - OX + KPOS[ref][0], T(p0.y) - OY + KPOS[ref][1]
-            r = at(pcbnew.F_SilkS, x, y, 0)
+            krot = KPOS[ref][2] if len(KPOS[ref]) > 2 else 0
+            r = at(pcbnew.F_SilkS, x, y, krot)
             if inside(r) and not any(overlap(r, q, 0.2) for q in pads) and not any(overlap(r, q, 0.15) for q in taken) \
                     and not any(overlap(r, cc, 0.1) for cc in courts.values()):
-                done = ("F", x, y, 0)
+                done = ("F", x, y, krot)
                 taken.append(r)
             else:
                 why = [q for q in pads if overlap(r, q, 0.2)] + [q for q in taken if overlap(r, q, 0.15)] \
@@ -307,6 +312,7 @@ def silk(board):
         t.SetLayer(pcbnew.F_SilkS)
         if any("\uac00" <= ch <= "\ud7a3" for ch in s):     # Hangul: the same TrueType face
             t.SetFont(cjk_font())
+            t.SetBold(size < 0.9)       # small TrueType text: regular strokes are under the 0.1 mm minimum
         t.SetTextSize(pcbnew.VECTOR2I(mm(size), mm(size)))
         t.SetTextThickness(mm(0.15))
         t.SetTextAngleDegrees(rot)

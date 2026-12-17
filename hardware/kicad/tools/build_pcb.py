@@ -39,7 +39,7 @@ def P(x, y):
 #   left    12 V jack (J1), SOL OUT (J16), EM OUT (J14) with the solenoid / EM drivers behind them
 #   right   CONTROL USB-C (J4, to the PC) and DUT USB-A (J6) together
 #   bottom  measurement: CLICK/KEY closer (J7), scope terminal (J8) with its source jumper (J17) and
-#           GND hook (TP3), MOTION (J13) and MARKER (J3) headers
+#           GND hook (TP3), MOTION terminal (J13), MARKER header (J3)
 # The MCU / USB3300 core (CLUSTER) keeps the v0.8 relative placement, moved by CORE_D, so the
 # v0.8 ULPI routing (checked by check_ulpi.py) is reused as is (route_pcb.copy_ulpi()).
 CORE_D = (3.0, -16.0)
@@ -86,17 +86,30 @@ FIXED.update({
     "J7": (44.0, H - 5.2, 180),     # CLICK/KEY: A (pin 1) x 44, B (pin 2) x 38.92
     "JP6": (33.6, H - 6.0, 90),     # B=GND solder jumper, left of the B pin
     "U9": (42.0, 53.6, 0), "U10": (35.4, 50.2, 0), "U11": (48.0, 49.0, 0),
-    "J8": (64.0, H - 5.2, 180),     # SCOPE: GND (pin 1) x 64, SIG (pin 2) x 58.92
     "TP3": (51.6, H - 6.0, 0),      # GND hook for the probe ground clip, left of the scope terminal
                                     # (room for its label below; the probe tip goes to J8 SIG)
     "J17": (52.2, 55.4, 90),        # SCOPE SEL 2 x 4: pins 1/3/5/7 sources (top row), 2/4/6/8 common
     "U26": (64.4, 52.6, 0),
-    # MOTION and MARKER headers, vertical (signal pin on top), 5.8 mm apart so each Korean name
-    # fits under its own header (finish_pcb KPOS); the MOTION comparator U23 stays beside J13
-    "J13": (75.4, 57.2, 0),         # MOTION header (SIG, GND)
-    "U23": (71.0, 62.8, 0),
-    "J3": (81.2, 57.2, 0),          # MARKER header (OUT, GND)
+    "J3": (81.2, 57.2, 0),          # MARKER header (OUT, GND), vertical, logic analyzer / scope trigger
 })
+# v0.9 (MOTION terminal rework): MOTION (J13) is a KF128-5.08 screw terminal like the click terminal, on the bottom edge
+# between the scope terminal and the H4 hole (J8 moves 1.6 mm left to make room).  The MOTION
+# comparator U23 and its passives sit in two rows above the terminals, under the DUT USB-A; the
+# Korean name runs vertically between J13 and J3 (finish_pcb KPOS).  tools/rework_motion.py
+# applied this to the routed v0.9 board.
+MOTION_GROUP = {
+    "J8": (62.4, H - 5.2, 180),     # SCOPE: GND (pin 1) x 62.4, SIG (pin 2) x 57.32
+    "D21": (59.9, 59.6, 0),         # SCOPE_OUT ESD, between the J8 pin labels
+    "J13": (73.85, H - 5.2, 180),   # MOTION: SIG (pin 1) x 73.85, GND (pin 2) x 68.77
+    "U23": (74.0, 56.0, 180),       # MOTION comparator: inputs (pins 1-3) face J13 / D15
+    "D15": (76.75, 56.0, 90),       # MOTION_EXT ESD
+    # row above the terminal pin labels (y 58.75): hysteresis, threshold, scope tap, decoupling, series
+    "R58": (63.55, 58.75, 0), "R59": (66.65, 58.75, 0), "R71": (69.75, 58.75, 0),
+    "C49": (72.9, 58.75, 0), "R57": (76.0, 58.75, 180),
+    # VTHM divider (+3V3 - 27k - VTHM - 10k - GND, 100 nF) below the scope buffer U26
+    "R4": (63.55, 57.0, 0), "R5": (66.75, 57.0, 0), "C6": (66.6, 55.3, 0),
+}
+FIXED.update(MOTION_GROUP)
 
 # explicit decoupling / critical passives: ref -> (anchor_ref, anchor_pad, rot)
 # placed right next to that pad, on the outside of the package.

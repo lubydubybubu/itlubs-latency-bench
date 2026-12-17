@@ -522,9 +522,9 @@ def build():
         input_channel(ch, "PC_IN", "", 300, 160)
     input_channel(ch, "MOTION", "MOTION: mouse sensor MOTION output (PAW3395-pinout sensors: pin 9 MOTION, pin 3 GND),\n"
                   "active low, 1.8/3.3 V. High impedance (1k series, no divider, no pull-up), threshold 0.89 V,\n"
-                  "TIM2_CH3 hardware capture. Keep the SIG/GND pair short and twisted (2.54 mm header + clip lead).",
-                  300, 60, divide=False, vth="VTHM", pullup=False,
-                  fp="Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical")
+                  "TIM2_CH3 hardware capture. Keep the SIG/GND pair short and twisted (5.08 mm screw terminal,\n"
+                  "same KF128-5.08-2P as the click terminal: sensor pin 9 -> MOTION, pin 3 -> GND).",
+                  300, 60, divide=False, vth="VTHM", pullup=False)
 
     # ------------------------------------------------------------ em
     em = Sheet("EM driver", "em.kicad_sch", "EM OUT H-bridge (as on the original board; use unknown / optional)")

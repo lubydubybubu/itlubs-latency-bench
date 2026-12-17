@@ -95,6 +95,17 @@ def copper(board):
     return out
 
 
+def smd_pads(board):
+    """board-mm boxes of every SMD pad (any net): no via goes in a pad (tools/check_via_in_pad.py)"""
+    out = []
+    for fp in board.GetFootprints():
+        for p in fp.Pads():
+            if p.GetAttribute() == pcbnew.PAD_ATTRIB_SMD:
+                bb = p.GetBoundingBox()
+                out.append((tomm(bb.GetX()), tomm(bb.GetY()), tomm(bb.GetRight()), tomm(bb.GetBottom())))
+    return out
+
+
 def holes(board):
     """[(x, y, drill radius)] of every via and drilled pad, any net, board mm"""
     out = []
@@ -129,7 +140,7 @@ def shape_bbox(s):
 
 
 class Window:
-    def __init__(self, items, net, cls, box, hw, rip=False, drills=()):
+    def __init__(self, items, net, cls, box, hw, rip=False, drills=(), smd=()):
         self.x0, self.y0 = box[0], box[1]
         self.nx = int((box[2] - box[0]) / G) + 1
         self.ny = int((box[3] - box[1]) / G) + 1
@@ -176,6 +187,17 @@ class Window:
             for j in range(j0, j1 + 1):
                 for i in range(i0, i1 + 1):
                     if math.hypot(self.x0 + i * G - hx, self.y0 + j * G - hy) < reach:
+                        self.via_ok[j * self.nx + i] = 0
+        # nor on an SMD pad, own net included (an open via there wicks the joint's solder)
+        vr = VIA[0] / 2 + SLACK
+        for (px0, py0, px1, py1) in smd:
+            i0, i1 = max(0, int((px0 - vr - self.x0) / G)), min(self.nx - 1, int((px1 + vr - self.x0) / G) + 1)
+            j0, j1 = max(0, int((py0 - vr - self.y0) / G)), min(self.ny - 1, int((py1 + vr - self.y0) / G) + 1)
+            for j in range(j0, j1 + 1):
+                y = self.y0 + j * G
+                for i in range(i0, i1 + 1):
+                    x = self.x0 + i * G
+                    if math.hypot(max(px0 - x, 0, x - px1), max(py0 - y, 0, y - py1)) < vr:
                         self.via_ok[j * self.nx + i] = 0
         # board edge
         for L in (FC, BC):
@@ -297,7 +319,7 @@ def ripped(win, pts):
     return out
 
 
-def endpoint(board, uuid, other_pos):
+def endpoint(board, uuid, other_pos, own_pos=None):
     item = board.GetItem(pcbnew.KIID(uuid))
     if item is None:
         return None
@@ -310,6 +332,12 @@ def endpoint(board, uuid, other_pos):
     if cls == "PCB_VIA":
         v = item.GetPosition()
         return (tomm(v.x), tomm(v.y), [FC, BC]), item.GetNetname(), ncname(item)
+    if cls == "ZONE":
+        # a pour island: the point DRC reports on it, on the pour's outer layer
+        lay = [L for L in (FC, BC) if item.IsOnLayer(L)]
+        if own_pos is None or not lay:
+            return None
+        return (own_pos[0], own_pos[1], lay[:1]), item.GetNetname(), ncname(item)
     a, b = item.GetStart(), item.GetEnd()
     pa, pb = (tomm(a.x), tomm(a.y)), (tomm(b.x), tomm(b.y))
     p = min((pa, pb), key=lambda q: math.hypot(q[0] - other_pos[0], q[1] - other_pos[1]))
@@ -429,8 +457,8 @@ def main(path=PCB, passes=16):
         for u in pairs:
             a, b = u["items"][0], u["items"][1]
             pa, pb = (a["pos"]["x"], a["pos"]["y"]), (b["pos"]["x"], b["pos"]["y"])
-            ea = endpoint(board, a["uuid"], pb)
-            eb = endpoint(board, b["uuid"], pa)
+            ea = endpoint(board, a["uuid"], pb, pa)
+            eb = endpoint(board, b["uuid"], pa, pb)
             if not ea or not eb:
                 continue
             if "Pad" in b["description"] and "Pad" not in a["description"]:
@@ -438,11 +466,12 @@ def main(path=PCB, passes=16):
             (s, net, cls), (g, _, _) = ea, eb
             items = copper(board)
             drills = holes(board)
+            smd = smd_pads(board)
             box = (max(BOARD[0], min(s[0], g[0]) - MARGIN), max(BOARD[1], min(s[1], g[1]) - MARGIN),
                    min(BOARD[2], max(s[0], g[0]) + MARGIN), min(BOARD[3], max(s[1], g[1]) + MARGIN))
             routed = False
             for w in width_for(cls):
-                win = Window(items, net, cls, box, w / 2, drills=drills)
+                win = Window(items, net, cls, box, w / 2, drills=drills, smd=smd)
                 goal = (g[0], g[1], "plane") if net in PLANE else g
                 pts = win.route(s, goal)
                 if pts:
@@ -454,7 +483,7 @@ def main(path=PCB, passes=16):
                     break
             if not routed and rip_ok:
                 w = width_for(cls)[-1]
-                win = Window(items, net, cls, box, w / 2, rip=True, drills=drills)
+                win = Window(items, net, cls, box, w / 2, rip=True, drills=drills, smd=smd)
                 goal = (g[0], g[1], "plane") if net in PLANE else g
                 pts = win.route(s, goal)
                 if pts:

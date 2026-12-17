@@ -1,12 +1,20 @@
 ** Drc report for itlubs-bench.kicad_pcb **
-** Created on 2026-12-17T15:26:14+0900 **
+** Created on 2026-12-17T17:43:22+0900 **
 ** Report includes: Errors, Warnings, Exclusions **
 
-** Found 15 DRC violations **
+** Found 17 DRC violations **
 [silk_overlap]: Silkscreen overlap
     Rule: board setup constraints silk; warning
     @(148.9500 mm, 78.9250 mm): Reference field of D4
     @(148.2150 mm, 78.3350 mm): Segment of D4 on F.Silkscreen
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; warning
+    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
+    @(166.1100 mm, 142.1200 mm): Segment of J13 on F.Silkscreen
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; warning
+    @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
+    @(176.5100 mm, 132.0800 mm): Segment of J13 on F.Silkscreen
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
@@ -42,11 +50,11 @@
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
-    @(156.2600 mm, 142.1200 mm): Segment of J8 on F.Silkscreen
+    @(154.6600 mm, 142.1200 mm): Segment of J8 on F.Silkscreen
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
-    @(166.6600 mm, 132.0800 mm): Segment of J8 on F.Silkscreen
+    @(165.0600 mm, 132.0800 mm): Segment of J8 on F.Silkscreen
 [silk_edge_clearance]: Silkscreen clipped by board edge
     Rule: board setup constraints silk; warning
     @(100.0000 mm, 70.0000 mm): Rectangle on Edge.Cuts
