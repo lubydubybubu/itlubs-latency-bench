@@ -1,16 +1,29 @@
 name: ci
-on: [push, pull_request]
+# Linux jobs run on the owner's self-hosted runner (`infra` label, container
+# owner's machine); nothing here uses GitHub-hosted minutes. One run per PR push
+# (pull_request), one per merge (push to main); docs-only changes skip build/test. The secret
+# scan is in secrets.yml, which has no paths filter.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'LICENSE']
+  pull_request:
+    paths-ignore: ['**/*.md', 'LICENSE']
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
   firmware:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, infra]
     strategy:
       matrix:
         patch: [itlubs-1.1.3, xlat-v1.4.0-web-trigger]
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi cmake
+      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi cmake make
       - name: apply ${{ matrix.patch }} on xlat v1.4.0 and build
         run: |
           git clone --branch v1.4.0 --depth 1 https://github.com/teamfinalmouse/xlat.git upstream
@@ -20,7 +33,7 @@ jobs:
           make -j"$(nproc)"
           arm-none-eabi-size xlat.elf
   h743:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, infra]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -35,13 +48,14 @@ jobs:
         working-directory: firmware/h743
         run: pio run
   h743-host-test:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, infra]
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential
       - name: STOP ordering, on-time bounds, guard on simulated H7 registers, HID descriptor parser, latency matcher, click/key matcher (one closer, wiring, chatter, boot/NKRO keys), main-loop drain, USB host capture on a simulated OTG_HS core, POLLRATE capture and dump (host, ASan+UBSan)
         run: make -C firmware/h743/test
   web-test:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, infra]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -52,7 +66,7 @@ jobs:
       - name: legacy page logic (web/benchmark-legacy, unchanged; strict press/release pairing, onset basis, CLICKCH commit-on-confirm, DB Save refuses H743 results)
         run: node --test web/benchmark-legacy/test/
   web-e2e:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, infra]
     defaults:
       run:
         working-directory: web
@@ -79,20 +93,28 @@ jobs:
             web/playwright-report/
             web/test-results/
   bridge:
-    runs-on: windows-latest
+    # Cross-builds the Windows-only WinForms bridge on Linux (EnableWindowsTargeting); the
+    # tests target net9.0 and only cover the platform-independent request policy, so no
+    # Windows runner is needed.
+    runs-on: [self-hosted, infra]
+    env:
+      DOTNET_INSTALL_DIR: /home/runner/.dotnet
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 9.0.x
-      - run: dotnet build bridge/RabbitBridge.csproj -c Release
+      - run: dotnet build bridge/RabbitBridge.csproj -c Release -p:EnableWindowsTargeting=true
       - run: dotnet test bridge-tests/RabbitBridge.Tests.csproj -c Release
   kicad-erc:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, infra]
     steps:
       - uses: actions/checkout@v4
       - name: install KiCad 9
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends software-properties-common gpg-agent
           sudo add-apt-repository -y ppa:kicad/kicad-9.0-releases
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends kicad kicad-symbols kicad-footprints
@@ -112,11 +134,12 @@ jobs:
           name: kicad-erc-report
           path: hardware/kicad/erc-*.rpt
   kicad-drc:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, infra]
     steps:
       - uses: actions/checkout@v4
       - name: install KiCad 9
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends software-properties-common gpg-agent
           sudo add-apt-repository -y ppa:kicad/kicad-9.0-releases
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends kicad kicad-footprints
@@ -142,7 +165,7 @@ jobs:
           name: kicad-drc-report
           path: hardware/kicad/drc-*.rpt
   sim:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, infra]
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ngspice python3-numpy
@@ -151,19 +174,3 @@ jobs:
         run: |
           ngspice -v | head -2
           python3 run.py --generic --no-plots --check
-  secrets:
-    runs-on: ubuntu-latest
-    # gitleaks-action lists the PR's commits through the API on pull_request events; in a
-    # private repo the default read-only token (contents, metadata) cannot read pulls
-    permissions:
-      contents: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # the action's own SARIF upload hit the account artifact quota; leaks still fail the job
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
