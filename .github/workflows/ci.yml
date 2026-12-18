@@ -1,7 +1,8 @@
 name: ci
 # Linux jobs run on the owner's self-hosted runner (`infra` label, container
 # owner's machine); nothing here uses GitHub-hosted minutes. One run per PR push
-# (pull_request), one per merge (push to main); docs-only changes skip CI.
+# (pull_request), one per merge (push to main); docs-only changes skip build/test. The secret scan is in
+# secrets.yml, which has no paths filter.
 on:
   push:
     branches: [main]
@@ -176,19 +177,3 @@ jobs:
         run: |
           ngspice -v | head -2
           python3 run.py --generic --no-plots --check
-  secrets:
-    runs-on: [self-hosted, infra]
-    # gitleaks-action lists the PR's commits through the API on pull_request events; in a
-    # private repo the default read-only token (contents, metadata) cannot read pulls
-    permissions:
-      contents: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # findings are printed in the log; no SARIF artifact (artifact storage quota)
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
