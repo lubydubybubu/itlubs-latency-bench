@@ -65,5 +65,26 @@
     return { start, width, counts };
   }
 
-  return { percentile, summarize, histogram, niceStep };
+  // "실 폴링레이트" (effective polling rate) from latency samples alone. If the device reports on a fixed period T
+  // and the stimulus is asynchronous to it, latency = fixed part + U(0, T), so its std σ = T / √12:
+  //   T_eff = √12 · σ, hz = 1e6 / T_eff.
+  // Cross-check from the spread: for U(0, T) the p1–p99 width is 0.98 T, so rangeHz = 1e6 · 0.98 / (p99 − p1).
+  // Any other jitter (switch debounce, sensor frames, MCU work) adds variance, so hz reads LOW, never high.
+  // values: valid (unflagged) latencies in µs; non-numbers are ignored. Fewer than minCount -> ok false.
+  const SQRT12 = Math.sqrt(12);
+  const EFF_MIN_COUNT = 30;
+  function effectivePolling(values, minCount = EFF_MIN_COUNT) {
+    const st = summarize(values);
+    const out = { ok: false, count: st.count, meanUs: st.mean, stdUs: st.std, tEffUs: null, hz: null, p1Us: null, p99Us: null, rangeUs: null, rangeHz: null, reason: "" };
+    if (st.count < minCount) return { ...out, reason: `표본 부족 (${st.count} < ${minCount})` };
+    if (!(st.std > 0)) return { ...out, reason: "지연 흔들림이 0이라 계산할 수 없습니다" };
+    const v = values.filter((x) => typeof x === "number" && Number.isFinite(x)).sort((a, b) => a - b);
+    const p1 = percentile(v, 0.01);
+    const p99 = percentile(v, 0.99);
+    const tEff = SQRT12 * st.std;
+    const range = p99 - p1;
+    return { ...out, ok: true, tEffUs: tEff, hz: 1e6 / tEff, p1Us: p1, p99Us: p99, rangeUs: range, rangeHz: range > 0 ? (1e6 * 0.98) / range : null };
+  }
+
+  return { percentile, summarize, histogram, niceStep, effectivePolling, EFF_MIN_COUNT };
 });

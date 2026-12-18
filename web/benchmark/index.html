@@ -102,7 +102,7 @@
               <option value="frame">매 (마이크로)프레임</option>
             </select></div>
         </div>
-        <label class="toggle"><input type="checkbox" id="solPollrate" checked> 측정 중 폴링레이트도 기록 (솔레노이드가 움직인 구간의 리포트 간격, 펌웨어 0.11.1 이상)</label>
+        <label class="toggle"><input type="checkbox" id="solPollrate" checked> 측정 중 리포트 간격도 기록 (솔레노이드가 움직인 구간의 리포트 간격, 펌웨어 0.11.1 이상)</label>
       </div>
 
       <div class="note" id="guardNote">
@@ -120,8 +120,8 @@
       <div class="progress"><div class="bar" id="progressBar"></div></div>
       <div class="progress-text" id="progressText">0 / 0</div>
       <div class="row poll-row">
-        <button id="pollBtn" disabled>폴링레이트 측정</button>
-        <span class="hint">버튼을 누르고 마우스를 몇 초 동안 계속 움직이세요. 보드가 리포트 4000개의 간격을 재고, 멈춘 구간은 빼고 계산합니다 (펌웨어 0.11.1 이상).</span>
+        <button id="pollBtn" disabled>리포트 간격 측정</button>
+        <span class="hint">보조 측정: 버튼을 누르고 마우스를 몇 초 동안 계속 움직이세요. 보드가 리포트 4000개의 간격을 재고, 멈춘 구간은 빼고 계산합니다 (펌웨어 0.11.1 이상). 결과의 ‘실 폴링레이트’는 이것과 별개로 지연 측정값에서 계산합니다.</span>
       </div>
     </section>
 

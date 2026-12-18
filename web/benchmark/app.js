@@ -696,12 +696,12 @@
     } catch (e) {
       if (!alive()) return; // STOP or disconnect owns the state
       dropCapture("");
-      alert("poll", "error", `폴링레이트 측정 실패: ${e.message}`);
+      alert("poll", "error", `리포트 간격 측정 실패: ${e.message}`);
       setPhase("idle");
     }
   }
 
-  const NOT_MEASURED = "아직 실측하지 않았습니다. ‘폴링레이트 측정’을 누르고 마우스를 몇 초 동안 계속 움직이세요.";
+  const NOT_MEASURED = "아직 실측하지 않았습니다. ‘리포트 간격 측정’을 누르고 마우스를 몇 초 동안 계속 움직이세요.";
   // what a session exports: only what it owns, never the live state
   function sessionPolling(s) {
     if (s.polling) return s.polling;
@@ -778,7 +778,7 @@
           running: "측정 중…",
           stopping: "STOP 보냄, STOPPED 기다리는 중…",
           unconfirmed: "STOP 확인 없음: 보드가 아직 움직일 수 있습니다. 다시 중지하세요.",
-          polling: "폴링레이트 측정 중: 마우스를 계속 움직이세요 (최대 8초)…",
+          polling: "리포트 간격 측정 중: 마우스를 계속 움직이세요 (최대 8초)…",
         }[p];
   }
 
@@ -816,7 +816,7 @@
     const set = s.settings;
     if (set.mode === "sensor")
       return [
-        { key: "latency", label: "MOTION → HID 리포트 (지연)", color: css.getPropertyValue("--press").trim(), basis: P.BASIS_LABEL.motion, values: v.latency, total: s.samples.length },
+        { key: "latency", label: "MOTION → HID 리포트 (지연)", color: css.getPropertyValue("--press").trim(), basis: P.BASIS_LABEL.motion, values: v.latency, total: s.samples.length, eff: true },
         { key: "motion", label: "솔레노이드 구동 → MOTION", color: css.getPropertyValue("--release").trim(), basis: "구동 시작(SW 엣지 또는 명령) 기준, 참고값", values: v.motion, total: s.samples.length },
       ];
     const basisFor = (edge) => {
@@ -826,8 +826,8 @@
     };
     const n = (edge) => s.samples.filter((x) => x.edge === edge).length;
     return [
-      { key: "press", label: "누름 (press)", color: css.getPropertyValue("--press").trim(), basis: basisFor("press"), values: v.press, total: n("press") },
-      { key: "release", label: "뗌 (release)", color: css.getPropertyValue("--release").trim(), basis: basisFor("release"), values: v.release, total: n("release") },
+      { key: "press", label: "누름 (press)", color: css.getPropertyValue("--press").trim(), basis: basisFor("press"), values: v.press, total: n("press"), eff: true },
+      { key: "release", label: "뗌 (release)", color: css.getPropertyValue("--release").trim(), basis: basisFor("release"), values: v.release, total: n("release"), eff: true },
     ];
   }
 
@@ -868,8 +868,8 @@
     const card = document.createElement("div");
     card.className = "stat-card poll-card";
     card.dataset.series = "poll";
-    card.innerHTML = `<h3><i></i><span class="t">폴링레이트 (실측)</span></h3><div class="basis"></div><div class="big"></div><div class="spread"></div><table><tbody></tbody></table><p class="poll-note"></p>`;
-    card.querySelector("i").style.background = getComputedStyle(document.documentElement).getPropertyValue("--ok").trim();
+    card.innerHTML = `<h3><i></i><span class="t">리포트 간격 측정 (참고)</span></h3><p class="poll-sub" data-poll="sub">결과의 ‘실 폴링레이트’는 지연 표준편차에서 계산한 값입니다. 이 칸은 리포트 간격을 따로 잰 보조값입니다.</p><div class="basis"></div><div class="big"></div><div class="spread"></div><table><tbody></tbody></table><p class="poll-note"></p>`;
+    card.querySelector("i").style.background = getComputedStyle(document.documentElement).getPropertyValue("--muted").trim();
     const at = p && p.measuredAt ? new Date(p.measuredAt).toLocaleTimeString("ko-KR", { hour12: false }) : "";
     const src = (p && p.source === "sensor-run" ? "센서 측정 중 (솔레노이드가 센서를 움직인 구간)" : p && p.source === "standalone" ? "단독 측정 (손으로 움직인 구간)" : "") + (at ? ` · ${at}` : "");
     card.querySelector(".basis").textContent = app.phase === "polling" ? "측정 중: 마우스를 계속 움직이세요…" : a ? `기준: 리포트 간격 평균 (멈춘 구간 제외) · ${src}` : "";
@@ -906,6 +906,26 @@
     box.appendChild(card);
   }
 
+  // 실 폴링레이트: 1e6 / (√12 · σ) from this series' valid latencies, with the mean and std it came from, T_eff, the
+  // p1–p99 range cross-check (small) and the caveat. The headline polling number of a result.
+  const EFF_NOTE = "지연 표준편차로 추정한 값이며, 스위치 디바운스·센서 프레임 등 다른 흔들림이 섞이면 실제보다 낮게 나옴.";
+  function effBlock(e, st) {
+    const box = document.createElement("div");
+    box.className = "eff";
+    box.dataset.eff = "block";
+    box.innerHTML = `<div class="eff-head"><span class="eff-label">실 폴링레이트</span><span class="eff-hz" data-eff="hz"></span></div><div class="eff-detail" data-eff="detail"></div><div class="eff-range" data-eff="range"></div><p class="eff-note" data-eff="note"></p>`;
+    const few = e.count < S.EFF_MIN_COUNT;
+    box.querySelector('[data-eff="hz"]').textContent = e.ok ? `${fmt(e.hz, 1)} Hz` : few ? "표본 부족" : "—";
+    box.querySelector('[data-eff="detail"]').textContent = e.ok
+      ? `평균 ${fmt(st.mean, 1)} µs · 표준편차 ${fmt(e.stdUs, 1)} µs → T_eff = √12·σ = ${fmt(e.tEffUs, 1)} µs`
+      : few
+        ? `유효 표본 ${e.count}개 (${S.EFF_MIN_COUNT}개 이상 필요)`
+        : e.reason;
+    box.querySelector('[data-eff="range"]').textContent = e.ok && e.rangeHz ? `범위 기준 (p1–p99 ${fmt(e.rangeUs, 1)} µs): ${fmt(e.rangeHz, 0)} Hz` : "";
+    box.querySelector('[data-eff="note"]').textContent = EFF_NOTE;
+    return box;
+  }
+
   function renderStats(s) {
     const list = seriesList(s);
     const box = $("stats");
@@ -921,6 +941,7 @@
       card.querySelector(".t").textContent = sr.label;
       card.querySelector(".basis").textContent = `기준: ${sr.basis}`;
       card.querySelector(".big").textContent = st.count ? `${fmt(st.median, 1)} µs` : "—";
+      if (sr.eff) card.querySelector(".big").after(effBlock(S.effectivePolling(sr.values), st));
       const rows = [
         ["개수", st.count ? `${st.count}${excluded ? ` (제외 ${excluded})` : ""}` : `0${excluded ? ` (제외 ${excluded})` : ""}`],
         ["최소", `${fmt(st.min, 1)} µs`],

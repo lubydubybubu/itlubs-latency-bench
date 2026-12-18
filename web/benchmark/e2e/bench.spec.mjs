@@ -465,7 +465,7 @@ test("stand-alone polling rate (8 kHz virtual mouse): mean-based Hz with std and
   await expect(panel.locator('[data-poll="hz"]')).toHaveText("—");
   await expect(page.locator("#pollBtn")).toBeEnabled();
   await page.click("#pollBtn");
-  await expect(page.locator("#runState")).toContainText("폴링레이트 측정 중");
+  await expect(page.locator("#runState")).toContainText("리포트 간격 측정 중");
   await expect(page.locator("#startBtn")).toBeDisabled();
   await expect(page.locator("#pollBtn")).toBeDisabled();
   await expect(page.locator("#stopBtn")).toBeEnabled();
@@ -567,7 +567,7 @@ test("STOP during a stand-alone polling capture: STOPPED, capture discarded, Sta
   const errors = await open(page, { pollStandaloneMs: 5000 });
   await connectMock(page);
   await page.click("#pollBtn");
-  await expect(page.locator("#runState")).toContainText("폴링레이트 측정 중");
+  await expect(page.locator("#runState")).toContainText("리포트 간격 측정 중");
   await page.waitForTimeout(500);
   await page.click("#stopBtn");
   await expect(page.locator("#runState")).toContainText("준비됨", { timeout: 5_000 });
@@ -645,6 +645,80 @@ test("a fresh stand-alone measurement wins on screen over a sensor run's; the sa
   expect(errors).toEqual([]);
 });
 
+const EFF_NOTE = "지연 표준편차로 추정한 값이며, 스위치 디바운스·센서 프레임 등 다른 흔들림이 섞이면 실제보다 낮게 나옴.";
+const koHz = (v) => `${v.toLocaleString("ko-KR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} Hz`;
+
+test("실 폴링레이트 from the click/key latencies (1 kHz virtual mouse): press and release cards, CSV and JSON", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 1k 마우스");
+  await page.fill("#clickInterval", "20");
+  await page.fill("#clickHold", "8");
+  await page.fill("#clickCount", "80");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const samples = await page.evaluate(() => window.benchApp.session.samples);
+  const meta = csvMeta((await download(page, "#exportCsv")).text);
+  for (const edge of ["press", "release"]) {
+    const v = samples.filter((x) => x.edge === edge && x.flag === 0).map((x) => x.latencyUs);
+    const n = v.length;
+    const mean = v.reduce((a, b) => a + b, 0) / n;
+    const std = Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1));
+    const hz = 1e6 / (Math.sqrt(12) * std);
+    expect(hz).toBeGreaterThan(850);
+    expect(hz).toBeLessThan(1150);
+    const eff = page.locator(`.stat-card[data-series="${edge}"] .eff`);
+    await expect(eff.locator('[data-eff="hz"]')).toHaveText(koHz(hz));
+    await expect(eff.locator('[data-eff="detail"]')).toContainText("T_eff = √12·σ");
+    await expect(eff.locator('[data-eff="detail"]')).toContainText(`표준편차 ${std.toLocaleString("ko-KR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} µs`);
+    await expect(eff.locator('[data-eff="range"]')).toHaveText(/^범위 기준 \(p1–p99 [\d,.]+ µs\): [\d,]+ Hz$/);
+    await expect(eff.locator('[data-eff="note"]')).toHaveText(EFF_NOTE);
+    expect(Number(meta[`${edge}_eff_poll_hz`])).toBe(r3(hz));
+    expect(Number(meta[`${edge}_t_eff_us`])).toBeCloseTo(Math.sqrt(12) * std, 2);
+    expect(Number(meta[`${edge}_mean_us`])).toBeCloseTo(mean, 2);
+    expect(Number(meta[`${edge}_eff_poll_range_hz`])).toBeGreaterThan(800);
+  }
+  // the report-interval panel stays, labelled as the secondary measurement
+  await expect(page.locator(".poll-card h3")).toHaveText("리포트 간격 측정 (참고)");
+  await expect(page.locator("#pollBtn")).toHaveText("리포트 간격 측정");
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.stats.press.effPolling.ok).toBe(true);
+  expect(json.stats.press.effPolling.hz).toBeCloseTo(1e6 / (Math.sqrt(12) * json.stats.press.std), 6);
+  expect(errors).toEqual([]);
+});
+
+test("실 폴링레이트 from the sensor latencies (8 kHz virtual mouse); too few samples -> 표본 부족", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0, dutSpeed: "high", dutBinterval: 1, dutPeriodUs: 125 });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 8k 센서");
+  await page.click("#tabSensor");
+  await page.uncheck("#solPollrate");
+  await page.fill("#solInterval", "20");
+  await page.fill("#solDuration", "8");
+  await page.fill("#solCount", "100");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const card = page.locator('.stat-card[data-series="latency"]');
+  await expect(card.locator('[data-eff="hz"]')).toHaveText(/^[78],\d{3}\.\d Hz$/);
+  await expect(card.locator('[data-eff="note"]')).toHaveText(EFF_NOTE);
+  await expect(page.locator('.stat-card[data-series="motion"] .eff')).toHaveCount(0);
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  const e = json.stats.latency.effPolling;
+  expect(e.count).toBe(100);
+  expect(e.hz).toBeGreaterThan(7200);
+  expect(e.hz).toBeLessThan(8800);
+  await expect(card.locator('[data-eff="hz"]')).toHaveText(koHz(e.hz));
+  expect(json.meta.latency_eff_poll_hz).toBe(r3(e.hz));
+  expect(json.meta.latency_t_eff_us).toBe(r3(e.tEffUs));
+
+  await page.fill("#solCount", "10");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("10 / 10 회", { timeout: 15_000 });
+  await expect(card.locator('[data-eff="hz"]')).toHaveText("표본 부족");
+  await expect(card.locator('[data-eff="detail"]')).toHaveText("유효 표본 10개 (30개 이상 필요)");
+  expect(errors).toEqual([]);
+});
+
 test("screenshots of both modes with virtual-board data", async ({ page }) => {
   test.skip(!shots, "set SCREENSHOT_DIR to write the screenshots");
   mkdirSync(shots, { recursive: true });
@@ -669,4 +743,5 @@ test("screenshots of both modes with virtual-board data", async ({ page }) => {
   await expect(page.locator(".poll-card .basis")).toContainText("센서 측정 중", { timeout: 10_000 });
   await page.screenshot({ path: path.join(shots, "sensor-mode.png"), fullPage: true });
   await page.locator(".poll-card").screenshot({ path: path.join(shots, "polling-rate.png") });
+  await page.locator('.stat-card[data-series="latency"]').screenshot({ path: path.join(shots, "eff-polling.png") });
 });
