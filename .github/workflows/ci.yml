@@ -47,7 +47,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: v0.9 page units (protocol parsing against the firmware's formats, run plans and send gate within the 500 ms guard, stats, histogram, polling-rate analysis, CSV/JSON export, disabled DB adapter, virtual board)
+      - name: v0.9 page units (protocol parsing against the firmware's formats, run plans and send gate within the 500 ms guard, stats, histogram, latency-derived 실 폴링레이트, polling-rate analysis, CSV/JSON export, disabled DB adapter, virtual board)
         run: node --test web/benchmark/test/
       - name: legacy page logic (web/benchmark-legacy, unchanged; strict press/release pairing, onset basis, CLICKCH commit-on-confirm, DB Save refuses H743 results)
         run: node --test web/benchmark-legacy/test/
@@ -65,11 +65,14 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - name: v0.9 page end to end on the virtual board (click/key and sensor - connect, run, stats, export; guard limits, STOP, firmware check, Web Serial path)
+      - name: v0.9 page end to end on the virtual board (click/key and sensor - connect, run, stats, 실 폴링레이트, export; guard limits, STOP, firmware check, Web Serial path)
         run: SCREENSHOT_DIR=screenshots-ci npx playwright test
       - uses: actions/upload-artifact@v4
         if: always()
+        # artifact storage is an account-wide quota: a full quota must not fail the job
+        continue-on-error: true
         with:
+          retention-days: 3
           name: web-e2e
           path: |
             web/screenshots-ci/
@@ -102,7 +105,10 @@ jobs:
           kicad-cli sch erc --severity-error --exit-code-violations -o erc-errors.rpt itlubs-bench.kicad_sch
       - uses: actions/upload-artifact@v4
         if: always()
+        # artifact storage is an account-wide quota: a full quota must not fail the job
+        continue-on-error: true
         with:
+          retention-days: 3
           name: kicad-erc-report
           path: hardware/kicad/erc-*.rpt
   kicad-drc:
@@ -129,7 +135,10 @@ jobs:
         run: python3 tools/check_via_in_pad.py
       - uses: actions/upload-artifact@v4
         if: always()
+        # artifact storage is an account-wide quota: a full quota must not fail the job
+        continue-on-error: true
         with:
+          retention-days: 3
           name: kicad-drc-report
           path: hardware/kicad/drc-*.rpt
   sim:
@@ -156,3 +165,5 @@ jobs:
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # the action's own SARIF upload hit the account artifact quota; leaks still fail the job
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false

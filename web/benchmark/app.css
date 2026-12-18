@@ -84,6 +84,16 @@ input:disabled { opacity: 0.5; }
 .stat-card td { padding: 1px 0; }
 .stat-card td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
 .stat-card .big { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.stat-card .eff { margin: 8px 0 8px; padding: 8px 10px; border-radius: 6px; background: color-mix(in srgb, var(--ok) 10%, transparent); border-left: 3px solid var(--ok); }
+.stat-card .eff-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.stat-card .eff-label { font-size: 13px; font-weight: 600; }
+.stat-card .eff-hz { font-size: 22px; font-weight: 700; color: var(--ok); font-variant-numeric: tabular-nums; }
+.stat-card .eff-detail { font-size: 13px; font-variant-numeric: tabular-nums; }
+.stat-card .eff-range { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.stat-card .eff-note { font-size: 12px; color: var(--muted); margin: 4px 0 0; }
+.poll-card { opacity: 0.92; }
+.poll-card .big { font-size: 16px; }
+.poll-card .poll-sub { font-size: 12px; color: var(--muted); margin: 0 0 4px; }
 .poll-card .spread { font-size: 13px; font-variant-numeric: tabular-nums; margin-bottom: 6px; }
 .poll-card .poll-note { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
 .poll-row { margin-top: 12px; }

@@ -62,6 +62,7 @@
         dropReplies: [], // tests: ["RUN"] loses lines with that tag on the way (the board still does the work)
         pollJitterUs: null, // report timestamp jitter (µs, ~ uniform ±); null = 0.4 % of the period + 0.3 µs
         pollMissRate: 0.01, // share of polls with nothing new to send (that interval is two periods)
+        latencyJitterUs: 4, // extra MCU jitter on top of the U(0, poll period) wait (µs, uniform 0..x)
         pollStandaloneMs: 1200, // stand-alone capture: deliver the dump after at most this long (a test double)
         ...opts,
       };
@@ -356,9 +357,11 @@
       this.at(this.sched.now() + 1000, tick);
     }
 
-    // latency of a DUT report after an onset: MCU work + wait for the next poll
+    // latency of a DUT report after an onset: MCU work + wait for the next poll. The wait is U(0, period) of the
+    // configured DUT polling (DUTPOLL: bInterval or every (micro)frame), so the page's latency-derived
+    // 실 폴링레이트 (sqrt(12) * std) comes out near that rate; latencyJitterUs is the small extra MCU jitter.
     reportDelayUs(extra = 0) {
-      return 180 + extra + this.uniform(0, this.pollPeriodUs()) + this.uniform(0, 40);
+      return 180 + extra + this.uniform(0, this.pollPeriodUs()) + this.uniform(0, this.o.latencyJitterUs);
     }
 
     startClick(iv, du, n) {

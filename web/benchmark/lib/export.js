@@ -10,7 +10,9 @@
  * }
  *
  * CSV: "# key,value" metadata lines, then one header row and one row per RES line, in arrival order.
- * A flagged row (flag != 0) has an empty latency_us: the firmware's 0 there is a placeholder, not a value. */
+ * A flagged row (flag != 0) has an empty latency_us: the firmware's 0 there is a placeholder, not a value.
+ * Per latency series (press / release, sensor latency) the metadata and JSON stats also carry the latency-derived
+ * 실 폴링레이트 (BenchStats.effectivePolling): <series>_mean_us, _std_us, _t_eff_us, _eff_poll_hz, _eff_poll_range_hz. */
 (function (root, factory) {
   const deps = typeof module === "object" && module.exports ? { stats: require("./stats.js"), protocol: require("./protocol.js") } : { stats: root.BenchStats, protocol: root.BenchProtocol };
   const api = factory(deps.stats, deps.protocol);
@@ -59,9 +61,35 @@
       ["end", session.end || ""],
       ["latency", s.mode === "sensor" ? "first HID motion report - MOTION edge (us)" : "first HID report with the target changed - onset (us)"],
     );
+    out.push(...effPollingMeta(session));
     out.push(...pollingMeta(session.polling));
     if (s.mode !== "sensor")
       out.push(["closer_offset_note", "SENSE edge detection delay ~0.67 us (simulation, range 0.22-5.48 us) NOT subtracted; needs calibration on hardware"]);
+    return out;
+  }
+
+  // series that carry a 실 폴링레이트 (latency-derived): click -> press, release; sensor -> latency (not motion)
+  const EFF_SERIES = { click: ["press", "release"], sensor: ["latency"] };
+  function effPolling(session) {
+    const series = seriesOf(session);
+    const keys = EFF_SERIES[(session.settings || {}).mode === "sensor" ? "sensor" : "click"];
+    return Object.fromEntries(keys.map((k) => [k, Stats.effectivePolling(series[k] || [])]));
+  }
+
+  // per series: mean, std, T_eff = sqrt(12) * std, eff_poll_hz = 1e6 / T_eff, range cross-check 1e6 * 0.98 / (p99 - p1)
+  function effPollingMeta(session) {
+    const out = [["eff_poll_method", "latency-derived: T_eff = sqrt(12) * std(latency), hz = 1e6 / T_eff; range = 1e6 * 0.98 / (p99 - p1); valid (flag 0) samples only, min 30; reads low if other jitter mixes in"]];
+    for (const [k, e] of Object.entries(effPolling(session))) {
+      out.push(
+        [`${k}_count`, e.count],
+        [`${k}_mean_us`, r3(e.meanUs)],
+        [`${k}_std_us`, r3(e.stdUs)],
+        [`${k}_t_eff_us`, r3(e.tEffUs)],
+        [`${k}_eff_poll_hz`, r3(e.hz)],
+        [`${k}_eff_poll_range_hz`, r3(e.rangeHz)],
+      );
+      if (!e.ok) out.push([`${k}_eff_poll_note`, e.count < Stats.EFF_MIN_COUNT ? `insufficient samples (${e.count} < ${Stats.EFF_MIN_COUNT})` : "zero latency spread"]);
+    }
     return out;
   }
 
@@ -125,6 +153,7 @@
   function toJson(session) {
     const stats = {};
     for (const [k, v] of Object.entries(seriesOf(session))) stats[k] = Stats.summarize(v);
+    for (const [k, e] of Object.entries(effPolling(session))) stats[k].effPolling = e;
     const flags = {};
     for (const x of session.samples || []) flags[x.flag] = (flags[x.flag] || 0) + 1;
     return JSON.stringify(
@@ -153,5 +182,5 @@
     return `itlubs-h743_${mode}_${slug}_${stamp}${session.mock ? "_virtual" : ""}.${ext}`;
   }
 
-  return { COLUMNS, toCsv, toJson, seriesOf, filename, metadata };
+  return { COLUMNS, toCsv, toJson, seriesOf, effPolling, filename, metadata };
 });
