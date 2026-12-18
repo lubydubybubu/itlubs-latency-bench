@@ -80,9 +80,13 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - name: v0.9 page end to end on the virtual board (click/key and sensor - connect, run, stats, export; guard limits, STOP, firmware check, Web Serial path)
         run: SCREENSHOT_DIR=screenshots-ci npx playwright test
+      # Reports only when the job fails, kept 7 days; the account's artifact storage quota
+      # (shared across repos) must not fail an otherwise green job.
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
+        continue-on-error: true
         with:
+          retention-days: 7
           name: web-e2e
           path: |
             web/screenshots-ci/
@@ -121,9 +125,13 @@ jobs:
           kicad-cli sch erc --severity-all -o erc-all.rpt itlubs-bench.kicad_sch
           cat erc-all.rpt
           kicad-cli sch erc --severity-error --exit-code-violations -o erc-errors.rpt itlubs-bench.kicad_sch
+      # Reports only when the job fails, kept 7 days; the account's artifact storage quota
+      # (shared across repos) must not fail an otherwise green job.
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
+        continue-on-error: true
         with:
+          retention-days: 7
           name: kicad-erc-report
           path: hardware/kicad/erc-*.rpt
   kicad-drc:
@@ -149,9 +157,13 @@ jobs:
       - name: No vias in SMD pads (allow-list - U8 exposed pad, filled and capped)
         working-directory: hardware/kicad
         run: python3 tools/check_via_in_pad.py
+      # Reports only when the job fails, kept 7 days; the account's artifact storage quota
+      # (shared across repos) must not fail an otherwise green job.
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
+        continue-on-error: true
         with:
+          retention-days: 7
           name: kicad-drc-report
           path: hardware/kicad/drc-*.rpt
   sim:
@@ -178,3 +190,5 @@ jobs:
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # findings are printed in the log; no SARIF artifact (artifact storage quota)
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
