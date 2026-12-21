@@ -26,10 +26,14 @@
  *     timer read and the next instruction), which is when "never early"
  *     can break.
  *   - The device: answers the enumeration control transfers from canned
- *     descriptors; SET_PROTOCOL(boot) can be made to STALL.
+ *     descriptors (device, configuration, report, strings, BOS, MS OS 0xEE);
+ *     SET_PROTOCOL(boot) can be made to STALL, every optional request too,
+ *     or 0xEE never answered. Every SETUP, port reset and interrupt OUT is
+ *     logged in order (enum group: the expected Windows-like and minimal
+ *     sequences).
  *
  *   ./test_usbh                         all groups
- *   ./test_usbh stamp|order|drop|interleave|sweep|boot|hb|rate|chh|zlp|stall   one group
+ *   ./test_usbh stamp|order|drop|interleave|sweep|boot|hb|rate|chh|zlp|stall|enum   one group
  *   TEST_USBH_V=1 ./test_usbh sweep     list every sweep case */
 #include <stdarg.h>
 #include <stdio.h>
@@ -181,6 +185,35 @@ static void tpoint(const char *where);
 void fake_usbh_point(const char *name) { tpoint(name); }
 static void dev_control(uint8_t ch, uint8_t dir, uint8_t token, uint8_t *buf, uint16_t len);
 
+/* enumeration log: every SETUP packet, port reset and interrupt OUT, in order */
+static char elog[4096];
+static uint64_t setup_t[64]; /* ticks of each SETUP */
+static int nsetup;
+static uint64_t poll_now;    /* ticks of the usbh_poll call in progress */
+static int stall_opt;        /* STALL every optional request (strings, BOS, 0xEE, SET_IDLE, SET_REPORT, LED OUT) */
+static int stall_bos_full;   /* BOS header answers, the full BOS STALLs */
+static int hang_ee;          /* the 0xEE request never answers (timeout) */
+static int msos_ok;          /* answer 0xEE with a MSFT100 descriptor */
+static uint8_t led_data[8];  /* last SET_REPORT / LED OUT payload */
+static int led_n;
+static int led_nak;          /* interrupt OUT LED: NAK this many submits first */
+static uint64_t intout_t[8]; /* ticks of each interrupt OUT submit (NAKed or not) */
+static int nintout;
+static int dev64_err8;       /* 64-byte device descriptor read: 8 bytes, then a transaction error */
+static int rd_stall_over;    /* STALL a Report descriptor request longer than the descriptor */
+static int rd_short;         /* answer the Report descriptor with only this many bytes (0 = all) */
+static int stall_probe;      /* STALL the 64-byte device and 255-byte configuration reads */
+static uint64_t run_t;       /* ticks of the usbh_poll pass that reached RUN / ERROR */
+static int mid_leds = -1;    /* attach(): ENUM WIN <mid_leds> during the debounce */
+static void elog_add(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    size_t n = strlen(elog);
+    vsnprintf(elog + n, sizeof elog - n, fmt, ap);
+    va_end(ap);
+}
+
 HAL_StatusTypeDef HAL_HCD_Init(HCD_HandleTypeDef *h)
 {
     HAL_HCD_MspInit(h);
@@ -247,6 +280,21 @@ HAL_StatusTypeDef HAL_HCD_HC_SubmitRequest(HCD_HandleTypeDef *h, uint8_t ch, uin
     c->urb_state = URB_IDLE;
     submits[ch]++;
     USB_OTG_HostChannelTypeDef *r = HCR(ch);
+    if (ep_type == EP_TYPE_INTR && !direction) { /* interrupt OUT (keyboard LEDs): completes at once */
+        if (nintout < 8) intout_t[nintout] = poll_now;
+        nintout++;
+        if (led_nak > 0) { /* NAK: HAL halts the channel and reports URB_NOTREADY */
+            led_nak--;
+            elog_add("intnak %02x|", c->ep_num);
+            c->urb_state = URB_NOTREADY;
+            return HAL_OK;
+        }
+        led_n = length < 8 ? length : 8;
+        memcpy(led_data, pbuff, (size_t)led_n);
+        elog_add("intout %02x %u %02x|", c->ep_num, length, pbuff[0]);
+        c->urb_state = stall_opt ? URB_STALL : URB_DONE;
+        return HAL_OK;
+    }
     if (ep_type == EP_TYPE_INTR)
         CHECK(!ch_live[ch] && !halt_req[ch], "channel %u reprogrammed while the core still owns it (live %d, halt %d)",
               ch, ch_live[ch], halt_req[ch]);
@@ -351,7 +399,8 @@ static void irq_run(int max)
 
 /* ------------------------------------------------------------ the device */
 #define CH_INT0 2u /* usbh.c: first interrupt IN channel */
-static const uint8_t dev_desc[18] = {18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, 1};
+static const uint8_t dev_desc0[18] = {18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, 1};
+static uint8_t dev_desc[18];
 /* boot mouse report descriptor (HID 1.11 E.10) */
 static const uint8_t rd_mouse[] = {
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
@@ -367,27 +416,55 @@ static const uint8_t rd_kbd[] = {
     0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08,
     0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0};
 
+/* boot keyboard with the LED output report (HID 1.11 E.6, complete) */
+static const uint8_t rd_kbd_led[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01,
+    0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06,
+    0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0};
+/* keyboard with report IDs: keys under ID 1, LEDs (output) under ID 2 */
+static const uint8_t rd_kbd_id[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x85, 0x02, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05,
+    0x95, 0x05, 0x75, 0x01, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0xC0};
+
+/* composite keyboard: keys under ID 1; output ID 2 = a vendor byte, then
+ * Num/Caps/Scroll Lock, Kana (another indicator), constant padding */
+static const uint8_t rd_kbd_vled[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x85, 0x02, 0x06, 0x00, 0xFF, 0x09, 0x01, 0x75,
+    0x08, 0x95, 0x01, 0x91, 0x02, 0x05, 0x08, 0x19, 0x01, 0x29, 0x03, 0x75, 0x01, 0x95, 0x03, 0x91,
+    0x02, 0x09, 0x05, 0x95, 0x01, 0x91, 0x02, 0x95, 0x04, 0x91, 0x01, 0xC0};
+/* rd_kbd_led with a malformed trailing item (Report Count without its data byte) */
+static const uint8_t rd_kbd_bad[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01,
+    0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06,
+    0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0, 0x95};
+
 struct dif {
     uint8_t subclass, protocol;
     const uint8_t *rd;
     uint16_t rd_len;
     uint16_t wmps;  /* wMaxPacketSize (0 = 8): bits 12..11 = mult */
     uint8_t binterval; /* 0 = 1 */
+    uint8_t ep_out;    /* interrupt OUT endpoint address (0 = none) */
 };
 static struct dif difs[2];
 static int ndif;
 static int boot_stall;   /* SET_PROTOCOL(boot) STALLs */
 static int boot_set[2];  /* SET_PROTOCOL(boot) accepted, per interface */
-static uint8_t cfg_desc[128];
-static uint16_t cfg_len;
+static uint8_t cfg_desc[512];
+static uint16_t cfg_len, cfg_pad; /* cfg_pad: bytes of vendor descriptors appended (> 255 total) */
 static uint8_t setup_pkt[8];
+
 
 static void build_cfg(void)
 {
     uint8_t *p = cfg_desc;
     p += 9;
     for (int i = 0; i < ndif; i++) {
-        const uint8_t ifd[9] = {9, 4, (uint8_t)i, 0, 1, 3, difs[i].subclass, difs[i].protocol, 0};
+        const uint8_t ifd[9] = {9, 4, (uint8_t)i, 0, difs[i].ep_out ? 2 : 1, 3, difs[i].subclass, difs[i].protocol, 0};
         const uint8_t hid[9] = {9, 0x21, 0x11, 0x01, 0, 1, 0x22, (uint8_t)difs[i].rd_len, (uint8_t)(difs[i].rd_len >> 8)};
         uint16_t w = difs[i].wmps ? difs[i].wmps : 8u;
         const uint8_t ep[7] = {7, 5, (uint8_t)(0x81 + i), 3, (uint8_t)w, (uint8_t)(w >> 8),
@@ -395,6 +472,16 @@ static void build_cfg(void)
         memcpy(p, ifd, 9), p += 9;
         memcpy(p, hid, 9), p += 9;
         memcpy(p, ep, 7), p += 7;
+        if (difs[i].ep_out) {
+            const uint8_t eo[7] = {7, 5, difs[i].ep_out, 3, 8, 0, 1};
+            memcpy(p, eo, 7), p += 7;
+        }
+    }
+    for (uint16_t k = 0; k < cfg_pad; k += 50) { /* vendor-specific descriptors (type 0x41) */
+        uint8_t n = (uint8_t)(cfg_pad - k < 50 ? cfg_pad - k : 50);
+        memset(p, 0, n);
+        p[0] = n, p[1] = 0x41;
+        p += n;
     }
     cfg_len = (uint16_t)(p - cfg_desc);
     const uint8_t c[9] = {9, 2, (uint8_t)cfg_len, (uint8_t)(cfg_len >> 8), (uint8_t)ndif, 1, 0, 0x80, 50};
@@ -416,15 +503,53 @@ static void dev_control(uint8_t ch, uint8_t dir, uint8_t token, uint8_t *buf, ui
     if (!dir && token == 0) { /* SETUP */
         memcpy(setup_pkt, buf, 8);
         c->urb_state = URB_DONE;
+        elog_add("%02x %02x %04x %04x %04x|", buf[0], buf[1], buf[2] | buf[3] << 8, buf[4] | buf[5] << 8,
+                 buf[6] | buf[7] << 8);
+        if (nsetup < 64) setup_t[nsetup] = poll_now;
+        nsetup++;
         return;
     }
     uint8_t rt = setup_pkt[0], req = setup_pkt[1];
     uint16_t val = (uint16_t)(setup_pkt[2] | setup_pkt[3] << 8), idx = (uint16_t)(setup_pkt[4] | setup_pkt[5] << 8);
     if (dir && len) { /* IN data stage */
-        if (rt == 0x80 && req == 6 && val == 0x0100) reply(c, dev_desc, 18);
+        static const uint8_t lang[4] = {4, 3, 0x09, 0x04};
+        static const uint8_t str[8] = {8, 3, 'D', 0, 'U', 0, 'T', 0};
+        static const uint8_t msos[18] = {18, 3, 'M', 0, 'S', 0, 'F', 0, 'T', 0, '1', 0, '0', 0, '0', 0, 0x20, 0};
+        static const uint8_t bos[12] = {5, 0x0F, 12, 0, 1, 7, 0x10, 2, 0x06, 0, 0, 0};
+        uint16_t wlen = (uint16_t)(setup_pkt[6] | setup_pkt[7] << 8);
+        if (stall_probe && rt == 0x80 && req == 6 && ((val == 0x0100 && wlen == 64) || (val == 0x0200 && wlen == 255))) {
+            c->urb_state = URB_STALL;
+        } else if (dev64_err8 && rt == 0x80 && req == 6 && val == 0x0100 && wlen == 64) {
+            reply(c, dev_desc, 8); /* the first packet, then the transfer errors */
+            c->urb_state = URB_ERROR;
+        } else if (rt == 0x80 && req == 6 && val == 0x0100) reply(c, dev_desc, 18);
         else if (rt == 0x80 && req == 6 && val == 0x0200) reply(c, cfg_desc, cfg_len);
-        else if (rt == 0x81 && req == 6 && val == 0x2200 && idx < ndif) reply(c, difs[idx].rd, difs[idx].rd_len);
+        else if (rt == 0x81 && req == 6 && val == 0x2200 && idx < ndif && rd_stall_over && wlen > difs[idx].rd_len)
+            c->urb_state = URB_STALL;
+        else if (rt == 0x81 && req == 6 && val == 0x2200 && idx < ndif)
+            reply(c, difs[idx].rd, rd_short ? (uint16_t)rd_short : difs[idx].rd_len);
+        else if (rt == 0x80 && req == 6 && val == 0x03EE && hang_ee) c->urb_state = URB_IDLE; /* never answers */
+        else if (stall_opt) c->urb_state = URB_STALL;
+        else if (rt == 0x80 && req == 6 && val == 0x03EE && msos_ok) reply(c, msos, 18);
+        else if (rt == 0x80 && req == 6 && val == 0x0300) reply(c, lang, 4);
+        else if (rt == 0x80 && req == 6 && (val >> 8) == 3 && val != 0x03EE && idx == 0x0409) reply(c, str, 8);
+        else if (rt == 0x80 && req == 6 && val == 0x0F00 && !(stall_bos_full && len > 5)) reply(c, bos, 12);
         else c->urb_state = URB_STALL;
+        return;
+    }
+    if (!dir && len) { /* OUT data stage: SET_REPORT */
+        if (stall_opt) {
+            c->urb_state = URB_STALL;
+            return;
+        }
+        led_n = len < 8 ? len : 8;
+        memcpy(led_data, buf, (size_t)led_n);
+        elog_add("data %02x|", buf[0]);
+        c->urb_state = URB_DONE;
+        return;
+    }
+    if ((rt == 0x21 && req == 0x0A && stall_opt)) { /* SET_IDLE */
+        c->urb_state = URB_STALL;
         return;
     }
     /* status stage */
@@ -529,6 +654,16 @@ static void reset_all(void)
     log_buf[0] = 0;
     boot_stall = 0;
     memset(boot_set, 0, sizeof boot_set);
+    memcpy(dev_desc, dev_desc0, sizeof dev_desc);
+    cfg_pad = 0;
+    elog[0] = 0;
+    nsetup = 0;
+    stall_opt = stall_bos_full = hang_ee = msos_ok = 0;
+    led_n = 0;
+    memset(led_data, 0xAA, sizeof led_data);
+    led_nak = nintout = dev64_err8 = stall_probe = rd_stall_over = rd_short = 0;
+    run_t = 0;
+    mid_leds = -1;
     memset(submits, 0, sizeof submits);
     memset(armed, 0, sizeof armed);
     memset(sub_mc, 0, sizeof sub_mc);
@@ -542,6 +677,7 @@ static void reset_all(void)
 }
 
 /* attach and run the main loop until the state machine settles */
+static uint32_t step_us = 1000; /* main-loop period of attach() */
 static void attach(void)
 {
     build_cfg();
@@ -549,16 +685,25 @@ static void attach(void)
     usbh_start();
     HAL_HCD_Connect_Callback(&hhcd);
     int was_reset = 0;
-    for (int i = 0; i < 2000; i++) {
-        now_ms++;
-        usbh_poll(ms_to_ticks((uint32_t)now_ms));
-        if (HPRT_REG & USB_OTG_HPRT_PRST) was_reset = 1;
-        else if (was_reset) {
+    uint64_t t = ms_to_ticks((uint32_t)now_ms);
+    for (int i = 0; i < 3000000 / (int)step_us; i++) {
+        t += ms_to_ticks(1) * step_us / 1000u;
+        now_ms = t / ms_to_ticks(1);
+        poll_now = t;
+        if (mid_leds >= 0 && i == 10) usbh_set_enum(USBH_ENUM_WIN, (uint8_t)mid_leds); /* during the debounce */
+        usbh_poll(t);
+        if (HPRT_REG & USB_OTG_HPRT_PRST) {
+            if (!was_reset) elog_add("RESET|");
+            was_reset = 1;
+        } else if (was_reset) {
             was_reset = 0;
             HAL_HCD_PortEnabled_Callback(&hhcd);
         }
         const struct usbh_info *in = usbh_info();
-        if (in->state == USBH_RUN || in->state == USBH_ERROR) break;
+        if (in->state == USBH_RUN || in->state == USBH_ERROR) {
+            run_t = t;
+            break;
+        }
     }
 }
 
@@ -588,7 +733,7 @@ static void start_mouse(void)
 {
     reset_all();
     ndif = 1;
-    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0};
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
     attach();
     CHECK(usbh_info()->state == USBH_RUN, "mouse not configured");
     CHECK(submits[CH_INT0] == 1, "interrupt IN not submitted (%d)", submits[CH_INT0]);
@@ -810,7 +955,7 @@ static void boot(void)
      * only way to read it; accepted -> boot layout */
     reset_all();
     ndif = 1;
-    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor, 0, 0};
+    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor, 0, 0, 0};
     attach();
     CHECK(usbh_info()->state == USBH_RUN && boot_set[0], "boot accepted: not running");
     CHECK(strstr(log_buf, "DUTIF;if=0;") && strstr(log_buf, ";proto=boot;polled=1;xy=1;buttons=1;"), "boot layout");
@@ -820,7 +965,7 @@ static void boot(void)
      * is reported as an error (not configured with a wrong layout) */
     reset_all();
     ndif = 1;
-    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor, 0, 0};
+    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor, 0, 0, 0};
     boot_stall = 1;
     attach();
     const struct usbh_info *in = usbh_info();
@@ -836,8 +981,8 @@ static void boot(void)
      * polls only the usable one */
     reset_all();
     ndif = 2;
-    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor, 0, 0};
-    difs[1] = (struct dif){1, 1, rd_kbd, sizeof rd_kbd, 0, 0};
+    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor, 0, 0, 0};
+    difs[1] = (struct dif){1, 1, rd_kbd, sizeof rd_kbd, 0, 0, 0};
     boot_stall = 1;
     attach();
     in = usbh_info();
@@ -857,7 +1002,7 @@ static void start_dev(uint16_t wmps, uint8_t binterval, uint32_t spd)
 {
     reset_all();
     ndif = 1;
-    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, wmps, binterval};
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, wmps, binterval, 0};
     speed = spd;
     attach();
     dev_toggle = 0;
@@ -1214,6 +1359,339 @@ static void stall(void)
     }
 }
 
+/* ------------------------------------------------------------ enumeration profiles (ENUM WIN | MIN) */
+static void enum_run(int mode, uint8_t leds, uint32_t spd)
+{
+    usbh_set_enum(mode, leds);
+    speed = spd;
+    attach();
+}
+
+static void expect_log(const char *ctx, const char *want)
+{
+    CHECK(!strcmp(elog, want), "%s: request sequence\n  got:  %s\n  want: %s", ctx, elog, want);
+    n_ok++;
+}
+
+/* setups at least 1 ms apart (WIN), and the first SETUP >= 100 ms debounce + 50 ms reset after attach */
+static void expect_gaps(const char *ctx)
+{
+    CHECK(nsetup > 1 && nsetup <= 64, "%s: %d setups", ctx, nsetup);
+    for (int i = 1; i < nsetup; i++)
+        CHECK(setup_t[i] - setup_t[i - 1] >= ms_to_ticks(1), "%s: setup %d only %lu ticks after the previous one", ctx,
+              i, (unsigned long)(setup_t[i] - setup_t[i - 1]));
+    n_ok++;
+}
+
+#define DEV_WIN_FS "RESET|80 06 0100 0000 0040|RESET|00 05 0001 0000 0000|80 06 0100 0000 0012|80 06 0200 0000 00ff|"
+#define STRINGS_WIN "80 06 03ee 0000 0012|80 06 0303 0409 00ff|80 06 0300 0000 00ff|80 06 0f00 0000 0005|" \
+                    "80 06 0f00 0000 000c|80 06 0302 0409 00ff|"
+
+static void enum_profiles(void)
+{
+    step_us = 100; /* main loop every 100 us: MIN sends back to back, WIN leaves gaps */
+
+    /* WIN, full-speed boot mouse (bcdUSB 2.10, iProduct 2, iSerial 3, EP0 8 bytes) */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[2] = 0x10, dev_desc[7] = 8, dev_desc[14] = 1, dev_desc[15] = 2, dev_desc[16] = 3;
+    enum_run(USBH_ENUM_WIN, 0, 1);
+    CHECK(usbh_info()->state == USBH_RUN, "win fs mouse: state %d", usbh_info()->state);
+    expect_log("win fs mouse", DEV_WIN_FS STRINGS_WIN "00 09 0001 0000 0000|21 0a 0000 0000 0000|81 06 2200 0000 0072|");
+    CHECK(hhcd.hc[0].max_packet == 8, "EP0 max packet from the first read: %u", hhcd.hc[0].max_packet);
+    expect_gaps("win fs mouse");
+    CHECK(setup_t[0] >= ms_to_ticks(150), "first SETUP %lu ticks after attach", (unsigned long)setup_t[0]);
+    CHECK(strstr(log_buf, "DUTENUM;mode=win;reqs=13;stalls=1;fails=0;resets=2;enum_ms="), "DUTENUM: %s", log_buf);
+    CHECK(!boot_set[0], "SET_PROTOCOL sent");
+    n_ok++;
+
+    /* same VID/PID/bcdDevice again: Windows has the 0xEE answer cached, no request */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[2] = 0x10, dev_desc[7] = 8, dev_desc[14] = 1, dev_desc[15] = 2, dev_desc[16] = 3;
+    speed = 1;
+    attach();
+    CHECK(usbh_info()->state == USBH_RUN && !strstr(elog, "03ee"), "second sight asked 0xEE: %s", elog);
+    n_ok++;
+
+    /* WIN, high-speed device, bcdUSB 2.00, no strings: no second reset, no BOS, 0xEE STALLs */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    enum_run(USBH_ENUM_WIN, 0, 0);
+    expect_log("win hs mouse", "RESET|80 06 0100 0000 0040|00 05 0001 0000 0000|80 06 0100 0000 0012|"
+                               "80 06 0200 0000 00ff|80 06 03ee 0000 0012|80 06 0300 0000 00ff|"
+                               "00 09 0001 0000 0000|21 0a 0000 0000 0000|81 06 2200 0000 0072|");
+    CHECK(usbh_info()->state == USBH_RUN, "win hs");
+    expect_gaps("win hs mouse");
+
+    /* WIN, bcdUSB 1.10 low-speed: no 0xEE (Windows skips it for 1.0/1.1) */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[2] = 0x10, dev_desc[3] = 0x01, dev_desc[7] = 8;
+    enum_run(USBH_ENUM_WIN, 0, 2);
+    expect_log("win ls 1.1", "RESET|80 06 0100 0000 0040|RESET|00 05 0001 0000 0000|80 06 0100 0000 0012|"
+                             "80 06 0200 0000 00ff|80 06 0300 0000 00ff|"
+                             "00 09 0001 0000 0000|21 0a 0000 0000 0000|81 06 2200 0000 0072|");
+    CHECK(hhcd.hc[0].max_packet == 8, "LS EP0");
+
+    /* MIN: the 0.11.3 sequence, byte for byte */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[2] = 0x10, dev_desc[15] = 2, dev_desc[16] = 3;
+    enum_run(USBH_ENUM_MIN, 0, 1);
+    expect_log("min fs mouse", "RESET|80 06 0100 0000 0008|00 05 0001 0000 0000|80 06 0100 0000 0012|"
+                               "80 06 0200 0000 0009|80 06 0200 0000 0022|00 09 0001 0000 0000|"
+                               "21 0a 0000 0000 0000|21 0b 0001 0000 0000|81 06 2200 0000 0032|");
+    CHECK(usbh_info()->state == USBH_RUN, "min");
+    CHECK(strstr(log_buf, "DUTENUM;mode=min;reqs=9;stalls=0;fails=0;resets=1;"), "DUTENUM min: %s", log_buf);
+    CHECK(setup_t[1] - setup_t[0] < ms_to_ticks(1), "MIN gaps changed");
+    n_ok++;
+
+    /* WIN keyboard: SET_REPORT(Output) with the lock LEDs after its report descriptor */
+    reset_all();
+    ndif = 2;
+    difs[0] = (struct dif){1, 1, rd_kbd_led, sizeof rd_kbd_led, 0, 0, 0};
+    difs[1] = (struct dif){0, 0, rd_kbd_id, sizeof rd_kbd_id, 0, 0, 0};
+    enum_run(USBH_ENUM_WIN, 2, 0);
+    expect_log("win kbd", "RESET|80 06 0100 0000 0040|00 05 0001 0000 0000|80 06 0100 0000 0012|"
+                          "80 06 0200 0000 00ff|80 06 03ee 0000 0012|80 06 0300 0000 00ff|00 09 0001 0000 0000|"
+                          "21 0a 0000 0000 0000|81 06 2200 0000 007f|21 09 0200 0000 0001|data 02|"
+                          "21 0a 0000 0001 0000|81 06 2200 0001 006d|21 09 0202 0001 0002|data 02|");
+    CHECK(led_n == 2 && led_data[0] == 2 && led_data[1] == 2, "report-ID LED payload %d: %02x %02x", led_n,
+          led_data[0], led_data[1]);
+    CHECK(usbh_info()->state == USBH_RUN && usbh_info()->ifc[0].polled && usbh_info()->ifc[1].polled, "kbd running");
+    n_ok++;
+
+    /* keyboard with an interrupt OUT endpoint: the LED report goes there (hidusb), not to EP0 */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 1, rd_kbd_led, sizeof rd_kbd_led, 0, 0, 0x02};
+    enum_run(USBH_ENUM_WIN, 1, 0);
+    CHECK(strstr(elog, "81 06 2200 0000 007f|intout 02 1 01|") && !strstr(elog, "21 09"), "LED OUT: %s", elog);
+    CHECK(usbh_info()->state == USBH_RUN, "kbd out");
+    n_ok++;
+
+    /* MIN keyboard: no LED report (0.11.3 behaviour) */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 1, rd_kbd_led, sizeof rd_kbd_led, 0, 0, 0x02};
+    enum_run(USBH_ENUM_MIN, 0, 0);
+    CHECK(!strstr(elog, "intout") && !strstr(elog, "21 09"), "MIN sent LEDs: %s", elog);
+    n_ok++;
+
+    /* configuration descriptor over 255 bytes: 255 first, then wTotalLength */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    cfg_pad = 300;
+    enum_run(USBH_ENUM_WIN, 0, 0);
+    CHECK(strstr(elog, "|80 06 0200 0000 00ff|80 06 0200 0000 014e|"), "long config: %s", elog);
+    CHECK(usbh_info()->state == USBH_RUN, "long config: state %d", usbh_info()->state);
+    n_ok++;
+
+    /* STALL tolerance: every optional request STALLs (0xEE, serial, language,
+     * BOS, product, SET_IDLE, SET_REPORT, LED OUT): still configured, polled */
+    for (int out_ep = 0; out_ep < 2; out_ep++) {
+        reset_all();
+        ndif = 2;
+        difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+        difs[1] = (struct dif){1, 1, rd_kbd_led, sizeof rd_kbd_led, 0, 0, (uint8_t)(out_ep ? 0x03 : 0)};
+        dev_desc[2] = 0x10, dev_desc[15] = 2, dev_desc[16] = 3;
+        stall_opt = 1;
+        enum_run(USBH_ENUM_WIN, 0, 1);
+        const struct usbh_info *in = usbh_info();
+        CHECK(in->state == USBH_RUN && in->ifc[0].polled && in->ifc[1].polled && !in->ifc[0].boot && !in->ifc[1].boot,
+              "all optional STALL (out ep %d): state %d", out_ep, in->state);
+        /* 15 = dev64, address, dev18, cfg255, 0xEE, serial, language, BOS, product,
+         * SET_CONFIGURATION, 2 x (SET_IDLE, report descriptor), LED; 8 STALLed */
+        CHECK(strstr(log_buf, "DUTENUM;mode=win;reqs=15;stalls=8;fails=0;resets=2;"), "stall counts: %s", log_buf);
+        CHECK(submits[CH_INT0] >= 1 && submits[CH_INT0 + 1] >= 1, "pipes not started after STALLs");
+        n_ok++;
+    }
+
+    /* BOS header answers, the full BOS STALLs: goes on to the product string */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[2] = 0x10, dev_desc[15] = 2;
+    stall_bos_full = 1;
+    enum_run(USBH_ENUM_WIN, 0, 0);
+    CHECK(strstr(elog, "80 06 0f00 0000 0005|80 06 0f00 0000 000c|80 06 0302 0409 00ff|00 09 0001") &&
+              usbh_info()->state == USBH_RUN,
+          "BOS full STALL: %s", elog);
+    n_ok++;
+
+    /* 0xEE never answered: the data stage times out (1000 ms), enumeration goes on */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    hang_ee = 1;
+    enum_run(USBH_ENUM_WIN, 0, 0);
+    CHECK(usbh_info()->state == USBH_RUN && strstr(log_buf, ";fails=1;"), "0xEE timeout: %s", log_buf);
+    CHECK(strstr(elog, "80 06 03ee 0000 0012|80 06 0300 0000 00ff|"), "after timeout: %s", elog);
+    n_ok++;
+
+    /* a valid MS OS descriptor changes nothing that follows (no vendor requests) */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    msos_ok = 1;
+    enum_run(USBH_ENUM_WIN, 0, 0);
+    CHECK(usbh_info()->state == USBH_RUN && !strstr(elog, "c0 "), "MSFT100: %s", elog);
+    n_ok++;
+
+    /* WIN: a boot mouse with an unusable report descriptor still falls back to
+     * boot protocol (SET_PROTOCOL(0) only then) */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor, 0, 0, 0};
+    enum_run(USBH_ENUM_WIN, 0, 0);
+    CHECK(usbh_info()->state == USBH_RUN && boot_set[0] && strstr(elog, "81 06 2200 0000 0055|21 0b 0000 0000 0000|"),
+          "WIN boot fallback: %s", elog);
+    n_ok++;
+
+    /* LED interrupt OUT, immediate success: no wait after the completion */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 1, rd_kbd_led, sizeof rd_kbd_led, 0, 0, 0x02};
+    enum_run(USBH_ENUM_WIN, 1, 1);
+    CHECK(usbh_info()->state == USBH_RUN && nintout == 1 && strstr(log_buf, ";fails=0;"), "LED OUT ok: %s / %s", elog,
+          log_buf);
+    CHECK(run_t - intout_t[0] <= ms_to_ticks(1), "LED OUT -> RUN %lu us",
+          (unsigned long)((run_t - intout_t[0]) * 1000u / ms_to_ticks(1)));
+    n_ok++;
+
+    /* LED interrupt OUT NAKed once: retried one service interval (FS bInterval 1 = 1 ms) later, then ACKed */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 1, rd_kbd_led, sizeof rd_kbd_led, 0, 0, 0x02};
+    led_nak = 1;
+    enum_run(USBH_ENUM_WIN, 1, 1);
+    CHECK(usbh_info()->state == USBH_RUN && strstr(elog, "intnak 02|intout 02 1 01|") && nintout == 2,
+          "LED OUT NAK then ACK: %s", elog);
+    CHECK(intout_t[1] - intout_t[0] >= ms_to_ticks(1) && intout_t[1] - intout_t[0] < ms_to_ticks(2),
+          "NAK retry after %lu ticks", (unsigned long)(intout_t[1] - intout_t[0]));
+    CHECK(run_t - intout_t[1] <= ms_to_ticks(1) && strstr(log_buf, ";fails=0;"), "after the ACK: %s", log_buf);
+    CHECK(led_n == 1 && led_data[0] == 1, "LED OUT payload %02x", led_data[0]);
+    n_ok++;
+
+    /* LED interrupt OUT NAKed forever: retried every interval, given up after 300 ms, still configured */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 1, rd_kbd_led, sizeof rd_kbd_led, 0, 0, 0x02};
+    led_nak = 100000;
+    enum_run(USBH_ENUM_WIN, 1, 1);
+    CHECK(usbh_info()->state == USBH_RUN && strstr(log_buf, ";fails=1;") && nintout >= 280 && nintout <= 302,
+          "LED OUT NAK forever: %d submits, %s", nintout, log_buf);
+    CHECK(run_t - intout_t[0] >= ms_to_ticks(300) && run_t - intout_t[0] <= ms_to_ticks(303), "gave up after %lu ticks",
+          (unsigned long)(run_t - intout_t[0]));
+    n_ok++;
+
+    /* lock bits where the descriptor puts them: a vendor byte first, Kana and padding after */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){0, 0, rd_kbd_vled, sizeof rd_kbd_vled, 0, 0, 0};
+    enum_run(USBH_ENUM_WIN, 7, 1);
+    CHECK(strstr(elog, "21 09 0202 0000 0003|data 02|") && led_n == 3 && led_data[0] == 2 && led_data[1] == 0 &&
+              led_data[2] == 7,
+          "vendor byte before the lock bits: %s / %02x %02x %02x", elog, led_data[0], led_data[1], led_data[2]);
+    CHECK(usbh_info()->state == USBH_RUN, "vendor kbd");
+    n_ok++;
+
+    /* malformed report descriptor (trailing item cut short): no LED report, keys still polled */
+    for (int out_ep = 0; out_ep < 2; out_ep++) {
+        reset_all();
+        ndif = 1;
+        difs[0] = (struct dif){1, 1, rd_kbd_bad, sizeof rd_kbd_bad, 0, 0, (uint8_t)(out_ep ? 0x02 : 0)};
+        enum_run(USBH_ENUM_WIN, 7, 1);
+        CHECK(!strstr(elog, "21 09") && !strstr(elog, "intout") && usbh_info()->state == USBH_RUN &&
+                  usbh_info()->ifc[0].polled,
+              "malformed descriptor sent LEDs (out ep %d): %s", out_ep, elog);
+        n_ok++;
+    }
+
+    /* short Report descriptor transfer ending between items (49 of 60 bytes,
+     * just after the lock Output item): the keys from it are used, but the
+     * missing tail may hold more Output fields, so no LED report */
+    for (int out_ep = 0; out_ep < 2; out_ep++) {
+        reset_all();
+        ndif = 1;
+        difs[0] = (struct dif){0, 0, rd_kbd_vled, sizeof rd_kbd_vled, 0, 0, (uint8_t)(out_ep ? 0x02 : 0)};
+        rd_short = 49;
+        enum_run(USBH_ENUM_WIN, 7, 1);
+        CHECK(!strstr(elog, "21 09") && !strstr(elog, "intout") && usbh_info()->state == USBH_RUN &&
+                  usbh_info()->ifc[0].polled && usbh_info()->ifc[0].layout.has_keys,
+              "truncated descriptor sent LEDs (out ep %d): %s", out_ep, elog);
+        n_ok++;
+    }
+
+    /* non-boot mouse (50-byte descriptor) that STALLs longer Report
+     * requests: MIN asks for exactly 0x32; WIN asks for 0x72, then retries
+     * once with 0x32; both run */
+    for (int m = 0; m < 2; m++) {
+        reset_all();
+        ndif = 1;
+        difs[0] = (struct dif){0, 0, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+        rd_stall_over = 1;
+        enum_run(m ? USBH_ENUM_MIN : USBH_ENUM_WIN, 0, 1);
+        const char *want = m ? "81 06 2200 0000 0032|" : "81 06 2200 0000 0072|81 06 2200 0000 0032|";
+        const char *rq = strstr(elog, "81 06 2200");
+        CHECK(usbh_info()->state == USBH_RUN && usbh_info()->ifc[0].polled && rq && !strncmp(rq, want, strlen(want)) &&
+                  !strstr(rq + strlen(want), "81 06 2200"),
+              "report descriptor retry (%s): %s / %s", m ? "MIN" : "WIN", elog, log_buf);
+        n_ok++;
+    }
+
+    /* ENUM during the debounce: mode and LED byte both apply from the next attach */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 1, rd_kbd_led, sizeof rd_kbd_led, 0, 0, 0};
+    mid_leds = 4;
+    enum_run(USBH_ENUM_WIN, 2, 1);
+    CHECK(usbh_enum_leds() == 4 && led_n == 1 && led_data[0] == 2, "LED byte changed mid-attach: %02x", led_data[0]);
+    n_ok++;
+
+    /* first device read errors after its first 8 bytes: Windows goes on to the second reset */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[7] = 8;
+    dev64_err8 = 1;
+    enum_run(USBH_ENUM_WIN, 0, 1);
+    CHECK(usbh_info()->state == USBH_RUN && !strncmp(elog, DEV_WIN_FS, strlen(DEV_WIN_FS)) &&
+              strstr(log_buf, ";resets=2;"),
+          "dev64 error after 8 bytes: %s / %s", elog, log_buf);
+    CHECK(hhcd.hc[0].max_packet == 8, "EP0 from the 8-byte prefix: %u", hhcd.hc[0].max_packet);
+    n_ok++;
+
+    /* a device that STALLs the 64- and 255-byte probes: one retry each with 8 then 18 / 9 then wTotalLength */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[7] = 8;
+    stall_probe = 1;
+    enum_run(USBH_ENUM_WIN, 0, 1);
+    {
+        const char *want = "RESET|80 06 0100 0000 0040|"                                   /* STALL */
+                           "RESET|80 06 0100 0000 0008|RESET|00 05 0001 0000 0000|80 06 0100 0000 0012|"
+                           "80 06 0200 0000 00ff|"                                         /* STALL */
+                           "RESET|80 06 0100 0000 0008|RESET|00 05 0001 0000 0000|80 06 0100 0000 0012|"
+                           "80 06 0200 0000 0009|80 06 0200 0000 0022|";
+        CHECK(usbh_info()->state == USBH_RUN && !strncmp(elog, want, strlen(want)), "compat retry:\n  got:  %s\n  want: %s",
+              elog, want);
+    }
+    n_ok++;
+
+    usbh_set_enum(USBH_ENUM_WIN, 0);
+    step_us = 1000;
+    printf("enum: WIN (Windows 10/11 sequence, gaps >= 1 ms) and MIN (0.11.3) request sequences, STALL/timeout tolerance\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *g = argc > 1 ? argv[1] : "all";
@@ -1229,6 +1707,7 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "chh")) chh();
     if (all || !strcmp(g, "zlp")) zlp();
     if (all || !strcmp(g, "stall")) stall();
+    if (all || !strcmp(g, "enum")) enum_profiles();
     printf("test_usbh: %d cases passed (%s)\n", n_ok, g);
     return 0;
 }

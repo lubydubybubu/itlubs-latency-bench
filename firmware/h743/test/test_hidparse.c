@@ -240,6 +240,8 @@ int main(void)
               c.ifc[0].mps == 8 && c.ifc[0].binterval == 1 && c.ifc[0].rdesc_len == 0x4A);
         CHECK(c.ifc[1].number == 1 && c.ifc[1].ep == 0x82 && c.ifc[1].mps == 64 && c.ifc[1].mult == 1 &&
               c.ifc[1].binterval == 4 && c.ifc[1].rdesc_len == 0x30);
+        /* interrupt OUT endpoint (output reports go there, not to SET_REPORT) */
+        CHECK(c.ifc[0].ep_out == 0 && c.ifc[1].ep_out == 0x02 && c.ifc[1].mps_out == 64);
         /* wTotalLength shorter than the buffer: the rest is not parsed */
         uint8_t cut[sizeof cfg];
         memcpy(cut, cfg, sizeof cfg);
@@ -254,6 +256,71 @@ int main(void)
         const uint8_t msc[] = {0x09, 0x02, 0x19, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32, 0x09, 0x04, 0x00, 0x00,
                                0x01, 0x08, 0x06, 0x50, 0x00, 0x07, 0x05, 0x81, 0x02, 0x00, 0x02, 0x00};
         CHECK(hid_parse_config(msc, sizeof msc, &c) == 0 && c.n == 0);
+    }
+    n++;
+
+    /* --- keyboard LED output report (Windows-like enumeration sends it) --- */
+    CHECK(hid_parse_report(boot_kbd, sizeof boot_kbd, &l) == 0);
+    CHECK(l.has_led && l.led_rid == 0 && l.led_bytes == 1); /* 5 LED bits + 3 padding */
+    CHECK(l.nid == 1 && l.id_bytes[0] == 8);                /* input layout unchanged */
+    CHECK(hid_parse_report(nkro_kbd, sizeof nkro_kbd, &l) == 0 && !l.has_led);
+    CHECK(hid_parse_report(boot_mouse, sizeof boot_mouse, &l) == 0 && !l.has_led);
+    {
+        /* LEDs under report ID 2 (usage page set by a 4-byte usage), output under ID 3 without LEDs first */
+        const uint8_t kb[] = {0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+                              0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+                              0x85, 0x03, 0x06, 0x00, 0xFF, 0x09, 0x01, 0x75, 0x08, 0x95, 0x04, 0x91, 0x02,
+                              0x85, 0x02, 0x05, 0x01, 0x95, 0x03, 0x75, 0x01, 0x0B, 0x01, 0x00, 0x08, 0x00,
+                              0x0B, 0x02, 0x00, 0x08, 0x00, 0x0B, 0x03, 0x00, 0x08, 0x00, 0x91, 0x02,
+                              0x95, 0x0D, 0x91, 0x01, 0xC0};
+        CHECK(hid_parse_report(kb, sizeof kb, &l) == 0);
+        CHECK(l.has_led && l.led_rid == 2 && l.led_bytes == 2 && l.has_keys);
+        CHECK(l.led_bit[0] == 0 && l.led_bit[1] == 1 && l.led_bit[2] == 2);
+    }
+    CHECK(hid_parse_report(boot_kbd, sizeof boot_kbd, &l) == 0);
+    CHECK(l.led_bit[0] == 0 && l.led_bit[1] == 1 && l.led_bit[2] == 2); /* Compose, Kana: not lock bits */
+    {
+        /* composite: ID 2 output = vendor byte, Num/Caps/Scroll, Kana, padding; ID 3 = lock usages again (ignored) */
+        const uint8_t kb[] = {0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+                              0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+                              0x85, 0x02, 0x06, 0x00, 0xFF, 0x09, 0x01, 0x75, 0x08, 0x95, 0x01, 0x91, 0x02,
+                              0x05, 0x08, 0x19, 0x01, 0x29, 0x03, 0x75, 0x01, 0x95, 0x03, 0x91, 0x02,
+                              0x09, 0x05, 0x95, 0x01, 0x91, 0x02, 0x95, 0x04, 0x91, 0x01,
+                              0x85, 0x03, 0x19, 0x01, 0x29, 0x03, 0x95, 0x03, 0x91, 0x02, 0x95, 0x05, 0x91, 0x01, 0xC0};
+        CHECK(hid_parse_report(kb, sizeof kb, &l) == 0);
+        CHECK(l.has_led && l.led_rid == 2 && l.led_bytes == 2);
+        CHECK(l.led_bit[0] == 8 && l.led_bit[1] == 9 && l.led_bit[2] == 10);
+        /* the same with a malformed trailing item: parse fails, no LED report */
+        uint8_t bad[sizeof kb + 1];
+        memcpy(bad, kb, sizeof kb);
+        bad[sizeof kb] = 0x95; /* Report Count without its data byte */
+        CHECK(hid_parse_report(bad, sizeof bad, &l) == -1 && !l.has_led && l.has_keys);
+    }
+    {
+        /* only Caps Lock, after constant padding: the other bits stay absent */
+        const uint8_t kb[] = {0x05, 0x08, 0x75, 0x01, 0x95, 0x01, 0x91, 0x01, 0x09, 0x02, 0x91, 0x02,
+                              0x95, 0x06, 0x91, 0x01};
+        CHECK(hid_parse_report(kb, sizeof kb, &l) == 0 && l.has_led && l.led_bytes == 1);
+        CHECK(l.led_bit[0] == HID_LED_NONE && l.led_bit[1] == 1 && l.led_bit[2] == HID_LED_NONE);
+    }
+    {
+        /* unsupported: lock usages in an array, or 2 bits wide; only other indicators */
+        const uint8_t arr[] = {0x05, 0x08, 0x19, 0x01, 0x29, 0x03, 0x15, 0x01, 0x25, 0x03, 0x75, 0x02, 0x95, 0x01, 0x91, 0x00};
+        CHECK(hid_parse_report(arr, sizeof arr, &l) == 0 && !l.has_led);
+        const uint8_t wide[] = {0x05, 0x08, 0x19, 0x01, 0x29, 0x03, 0x75, 0x02, 0x95, 0x03, 0x91, 0x02};
+        CHECK(hid_parse_report(wide, sizeof wide, &l) == 0 && !l.has_led);
+        const uint8_t other[] = {0x05, 0x08, 0x19, 0x04, 0x29, 0x05, 0x75, 0x01, 0x95, 0x02, 0x91, 0x02,
+                                 0x06, 0x00, 0xFF, 0x09, 0x01, 0x95, 0x01, 0x75, 0x08, 0x91, 0x02};
+        CHECK(hid_parse_report(other, sizeof other, &l) == 0 && !l.has_led);
+    }
+    {
+        /* size x count that wraps 32 bits (0x10000 x 0x10000 = 0): malformed, not a 0-bit field */
+        const uint8_t in_wrap[] = {0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x77, 0x00, 0x00, 0x01, 0x00,
+                                   0x97, 0x00, 0x00, 0x01, 0x00, 0x81, 0x02};
+        CHECK(hid_parse_report(in_wrap, sizeof in_wrap, &l) == -1);
+        const uint8_t out_wrap[] = {0x05, 0x08, 0x19, 0x01, 0x29, 0x03, 0x75, 0x01, 0x95, 0x03, 0x91, 0x02,
+                                    0x77, 0x00, 0x00, 0x01, 0x00, 0x97, 0x00, 0x00, 0x01, 0x00, 0x91, 0x01};
+        CHECK(hid_parse_report(out_wrap, sizeof out_wrap, &l) == -1 && !l.has_led);
     }
     n++;
 

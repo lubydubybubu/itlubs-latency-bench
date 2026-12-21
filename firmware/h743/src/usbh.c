@@ -56,6 +56,15 @@
  * the latency-derived rate (1e6/(sqrt(12) sigma)) of a 2 x 8 kHz device is
  * far below 16 kHz (hardware/sim/poll_error_budget.py, README).
  *
+ * Enumeration (ENUM, ENUMERATION.md): by default the request sequence and
+ * timing of a Windows 10/11 PC (usbhub3 + hidusb/kbdhid), so a device cannot
+ * tell this host from a PC: 64-byte first device descriptor read, second
+ * reset at low/full speed, 255-byte configuration read, MS OS 0xEE / serial
+ * / language / BOS / product strings, no SET_PROTOCOL, report descriptor
+ * length + 0x40, keyboard lock-LED output report, ms gaps between requests.
+ * Every optional request may STALL, fail or time out. ENUM MIN: the 0.11.3
+ * minimal sequence (debugging).
+ *
  * Out of scope: hubs (a hub is refused with reason=hub), isochronous,
  * remote wakeup, suspend. */
 #include "usbh.h"
@@ -396,17 +405,74 @@ void usbh_set_poll_frame(int on)
 }
 
 /* ------------------------------------------------------------ control transfers (main loop) */
-enum { CT_IDLE, CT_SETUP, CT_DATA, CT_STATUS, CT_OK, CT_STALL, CT_FAIL };
+/* CT_PEND: set up, waiting for its start time (the Windows-like profile
+ * leaves ms-scale gaps between requests, like a PC's hub driver; MIN sends
+ * at once). Data stage IN or OUT (OUT only for SET_REPORT). */
+enum { CT_IDLE, CT_PEND, CT_SETUP, CT_DATA, CT_STATUS, CT_OK, CT_STALL, CT_FAIL };
 static struct {
     int st;
     uint8_t setup[8];
     uint8_t *buf;
     uint16_t len, got;
     uint8_t in, tries;
-    uint64_t deadline;
+    uint64_t deadline, start_at;
 } ct;
 static uint8_t ctl_buf[1024] __attribute__((aligned(32)));
 static uint8_t dev_addr, mps0;
+
+struct opt_req {
+    uint8_t rt, req;
+    uint16_t val, idx, len;
+    uint8_t bos_hdr; /* BOS header: the full BOS (wTotalLength) follows when it is longer */
+};
+/* enumeration state of the Windows-like profile: what the device descriptor
+ * said, the optional hub-driver requests still to send, the counters DUTENUM
+ * prints (reqs/stalls/fails count every control transfer, both profiles) */
+static struct {
+    uint16_t bcd_usb, bcd_dev;
+    uint8_t i_product, i_serial, mps0;
+    uint8_t reset2;          /* the port reset in progress is the second one: SET_ADDRESS follows */
+    /* compatibility fallback (bounded: set once per attach, kept over the
+     * retries): the 64-byte device / 255-byte configuration probe failed
+     * without a usable prefix, so the retries read 8 then 18 / 9 then
+     * wTotalLength like 0.11.3 */
+    uint8_t compat_dev, compat_cfg;
+    uint16_t cfg_total;
+    uint8_t nopt, iopt, bos_full;
+    struct opt_req opt[8];
+    uint16_t reqs, stalls, fails, resets;
+    uint64_t t0;
+} we;
+
+/* ------------------------------------------------------------ enumeration profile */
+static uint8_t enum_mode = USBH_ENUM_WIN, enum_leds;
+static uint8_t act_mode = USBH_ENUM_WIN; /* profile of the enumeration in progress (latched at attach) */
+static uint8_t act_leds;                 /* lock-LED byte of the enumeration in progress (latched at attach) */
+static uint32_t enum_rng = 0x9E3779B9u; /* xorshift32: gaps and delays of the Windows-like profile */
+
+static uint32_t rnd(void)
+{
+    uint32_t x = enum_rng;
+    x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+    return enum_rng = x;
+}
+
+static uint64_t us_ticks(uint32_t us) { return ms_to_ticks(us / 1000u) + ms_to_ticks(1) * (us % 1000u) / 1000u; }
+
+/* uniform in [lo, hi] microseconds, as timer ticks */
+static uint64_t us_rand(uint32_t lo_us, uint32_t hi_us)
+{
+    return us_ticks(lo_us + (hi_us > lo_us ? rnd() % (hi_us - lo_us + 1u) : 0u));
+}
+
+/* Windows-like timing (docs: firmware/h743/ENUMERATION.md). Delays are the
+ * USB 2.0 minimum plus 0..15 ms (Windows 8+: "0-15 ms" over the spec);
+ * request gaps and the driver-load pause are not published: placeholders to
+ * tune against an analyzer capture (hardware/README.md bring-up). */
+#define WIN_GAP_US_MIN 1000u   /* between two control transfers */
+#define WIN_GAP_US_MAX 3000u
+#define WIN_DRV_US_MIN 20000u  /* hub driver done -> class driver's SET_CONFIGURATION */
+#define WIN_DRV_US_MAX 60000u
 
 static void submit_locked(uint8_t ch, uint8_t dir, uint8_t token, uint8_t *buf, uint16_t len)
 {
@@ -422,13 +488,18 @@ static void ct_stage(int st, uint64_t now)
     switch (st) {
     case CT_SETUP: submit_locked(CH_OUT0, 0, 0, ct.setup, 8); break;
     case CT_DATA:
-        hhcd.hc[CH_IN0].toggle_in = 1;
-        submit_locked(CH_IN0, 1, 1, ct.buf, ct.len);
+        if (ct.in) {
+            hhcd.hc[CH_IN0].toggle_in = 1;
+            submit_locked(CH_IN0, 1, 1, ct.buf, ct.len);
+        } else { /* OUT data (DATA1), one packet: SET_REPORT payloads are short */
+            hhcd.hc[CH_OUT0].toggle_out = 1;
+            submit_locked(CH_OUT0, 0, 1, ct.buf, ct.len);
+        }
         break;
     case CT_STATUS:
         if (ct.in && ct.len) { /* IN data -> zero-length OUT status (DATA1) */
             submit_locked(CH_OUT0, 0, 1, 0, 0);
-        } else { /* no data -> zero-length IN status (DATA1) */
+        } else { /* no data or OUT data -> zero-length IN status (DATA1) */
             hhcd.hc[CH_IN0].toggle_in = 1;
             submit_locked(CH_IN0, 1, 1, ctl_buf, 0);
         }
@@ -437,7 +508,9 @@ static void ct_stage(int st, uint64_t now)
     }
 }
 
-static void ct_start(uint8_t rt, uint8_t req, uint16_t val, uint16_t idx, uint16_t len, uint64_t now)
+/* out: OUT data stage payload (len bytes, copied), 0 for IN / no data */
+static void ct_start_data(uint8_t rt, uint8_t req, uint16_t val, uint16_t idx, uint16_t len, const uint8_t *out,
+                          uint64_t now)
 {
     ct.setup[0] = rt, ct.setup[1] = req;
     ct.setup[2] = (uint8_t)val, ct.setup[3] = (uint8_t)(val >> 8);
@@ -446,37 +519,73 @@ static void ct_start(uint8_t rt, uint8_t req, uint16_t val, uint16_t idx, uint16
     ct.in = (rt & 0x80) != 0;
     ct.buf = ctl_buf;
     ct.len = len > sizeof(ctl_buf) ? sizeof(ctl_buf) : len;
+    if (out && !ct.in) memcpy(ctl_buf, out, ct.len);
     ct.got = 0;
     ct.tries = 0;
+    we.reqs++;
+    if (act_mode == USBH_ENUM_WIN) { /* a PC never sends requests back to back */
+        ct.st = CT_PEND;
+        ct.start_at = now + us_rand(WIN_GAP_US_MIN, WIN_GAP_US_MAX);
+        return;
+    }
     ct_stage(CT_SETUP, now);
+}
+
+static void ct_start(uint8_t rt, uint8_t req, uint16_t val, uint16_t idx, uint16_t len, uint64_t now)
+{
+    ct_start_data(rt, req, val, idx, len, 0, now);
+}
+
+/* an IN data stage that fails keeps what it delivered so far in ct.got (the
+ * longest prefix over its tries): a CT_FAIL / CT_STALL with ct.got > 0 still
+ * has those bytes in ctl_buf. Windows reads the first 8 bytes of the device
+ * descriptor and tolerates an error after them (E_DEV64). */
+static void ct_keep_partial(void)
+{
+    uint16_t n = (uint16_t)HAL_HCD_HC_GetXferCount(&hhcd, CH_IN0);
+    if (n > ct.len) n = ct.len;
+    if (n > ct.got) ct.got = n;
 }
 
 /* advance the transfer: CT_OK / CT_STALL / CT_FAIL when finished */
 static int ct_poll(uint64_t now)
 {
     if (ct.st >= CT_OK || ct.st == CT_IDLE) return ct.st;
-    uint8_t ch = (ct.st == CT_SETUP || (ct.st == CT_STATUS && ct.in && ct.len)) ? CH_OUT0 : CH_IN0;
+    if (ct.st == CT_PEND) {
+        if (now < ct.start_at) return ct.st;
+        ct_stage(CT_SETUP, now);
+        return ct.st;
+    }
+    uint8_t ch = ct.st == CT_SETUP                         ? CH_OUT0
+                 : ct.st == CT_DATA                        ? (ct.in ? CH_IN0 : CH_OUT0)
+                 : (ct.in && ct.len)                       ? CH_OUT0
+                                                           : CH_IN0;
     HCD_URBStateTypeDef u = HAL_HCD_HC_GetURBState(&hhcd, ch);
     if (u == URB_DONE) {
-        if (ct.st == CT_SETUP) ct_stage(ct.in && ct.len ? CT_DATA : CT_STATUS, now);
+        if (ct.st == CT_SETUP) ct_stage(ct.len ? CT_DATA : CT_STATUS, now);
         else if (ct.st == CT_DATA) {
-            ct.got = (uint16_t)HAL_HCD_HC_GetXferCount(&hhcd, CH_IN0);
+            ct.got = ct.in ? (uint16_t)HAL_HCD_HC_GetXferCount(&hhcd, CH_IN0) : ct.len;
             ct_stage(CT_STATUS, now);
         } else ct.st = CT_OK;
     } else if (u == URB_STALL) {
+        if (ct.st == CT_DATA && ct.in) ct_keep_partial();
         ct.st = CT_STALL;
+        we.stalls++;
     } else if (u == URB_ERROR) { /* three transaction errors: redo the stage */
-        if (++ct.tries > 3) ct.st = CT_FAIL;
+        if (ct.st == CT_DATA && ct.in) ct_keep_partial();
+        if (++ct.tries > 3) ct.st = CT_FAIL, we.fails++;
         else ct_stage(ct.st, now);
     } else if (u == URB_NOTREADY && ch == CH_OUT0 && now <= ct.deadline) {
-        /* OUT NAKed (status stage): send it again, same deadline (IN NAKs are
-         * re-activated by HAL) */
+        /* OUT NAKed (OUT data or status stage): send it again, same
+         * deadline (IN NAKs are re-activated by HAL) */
         uint64_t d = ct.deadline;
         ct_stage(ct.st, now);
         ct.deadline = d;
     } else if (now > ct.deadline) {
+        if (ct.st == CT_DATA && ct.in) ct_keep_partial();
         HAL_HCD_HC_Halt(&hhcd, ch);
         ct.st = CT_FAIL;
+        we.fails++;
     }
     return ct.st;
 }
@@ -488,15 +597,82 @@ static int ct_poll(uint64_t now)
 enum {
     E_NONE, E_DEBOUNCE, E_RESET, E_RESET_WAIT, E_DEV8, E_ADDR, E_ADDR_WAIT, E_DEV18, E_CFG9, E_CFG, E_SETCFG,
     E_IF_IDLE, E_IF_PROTO, E_IF_RDESC, E_IF_BOOT, E_IF_BOOT_WAIT, E_START, E_DONE,
+    /* Windows-like profile only */
+    E_DEV64, E_CFG255, E_OPT, E_DRV_WAIT, E_IF_LED, E_IF_LED_OUT,
 };
 static const char *const step_name[] = {"none",  "debounce", "reset", "reset", "dev8", "addr",  "addr",
                                         "dev18", "cfg9",     "cfg",   "setcfg", "idle", "proto", "rdesc",
-                                        "boot",  "boot",     "start", "done"};
+                                        "boot",  "boot",     "start", "done",
+                                        "dev64", "cfg255",   "opt",   "drv",   "led",  "led"};
 static volatile uint8_t ev_connect, ev_disconnect, ev_enabled;
 static int step, cur_if, attempts;
 static uint64_t step_at;
 static uint8_t reported;
 static struct hid_config cfg;
+
+
+/* VID/PID/bcdDevice seen since boot: Windows asks for the MS OS string
+ * descriptor (0xEE) only the first time it sees a VID/PID/revision
+ * (cached in the registry, UsbFlags osvc); ENUM forgets them */
+#define SEEN_MAX 8
+static struct { uint16_t vid, pid, rel; } seen[SEEN_MAX];
+static uint8_t nseen, seen_next;
+
+static int seen_check_add(uint16_t vid, uint16_t pid, uint16_t rel)
+{
+    for (int i = 0; i < nseen; i++)
+        if (seen[i].vid == vid && seen[i].pid == pid && seen[i].rel == rel) return 1;
+    seen[seen_next].vid = vid, seen[seen_next].pid = pid, seen[seen_next].rel = rel;
+    seen_next = (uint8_t)((seen_next + 1u) % SEEN_MAX);
+    if (nseen < SEEN_MAX) nseen++;
+    return 0;
+}
+
+void usbh_set_enum(int mode, uint8_t leds)
+{
+    enum_mode = (uint8_t)(mode == USBH_ENUM_MIN ? USBH_ENUM_MIN : USBH_ENUM_WIN);
+    enum_leds = leds;
+    nseen = seen_next = 0;
+}
+int usbh_enum_mode(void) { return enum_mode; }
+uint8_t usbh_enum_leds(void) { return enum_leds; }
+
+static void opt_add(uint8_t rt, uint8_t req, uint16_t val, uint16_t idx, uint16_t len, uint8_t bos_hdr)
+{
+    if (we.nopt >= sizeof we.opt / sizeof we.opt[0]) return;
+    we.opt[we.nopt].rt = rt, we.opt[we.nopt].req = req, we.opt[we.nopt].val = val;
+    we.opt[we.nopt].idx = idx, we.opt[we.nopt].len = len, we.opt[we.nopt].bos_hdr = bos_hdr;
+    we.nopt++;
+}
+
+/* The hub driver's requests after the configuration descriptor, in the
+ * order of the Microsoft USB blog ("How does USB stack enumerate a device?",
+ * Windows 8 changes for BOS): MS OS string 0xEE (bcdUSB > 0x0110, first
+ * sight of VID/PID/rev), serial number (iSerialNumber), language IDs
+ * (string 0), BOS (bcdUSB > 0x0200: 5-byte header, then wTotalLength),
+ * product string (iProduct). Every one may STALL (or fail): Windows goes
+ * on, so does this. */
+static void opt_plan(void)
+{
+    we.nopt = we.iopt = 0;
+    if (we.bcd_usb > 0x0110u && !seen_check_add(info.vid, info.pid, we.bcd_dev)) opt_add(0x80, 6, 0x03EE, 0, 0x12, 0);
+    if (we.i_serial) opt_add(0x80, 6, (uint16_t)(0x0300u | we.i_serial), 0x0409, 0xFF, 0);
+    opt_add(0x80, 6, 0x0300, 0, 0xFF, 0);
+    if (we.bcd_usb > 0x0200u) opt_add(0x80, 6, 0x0F00, 0, 5, 1);
+    if (we.i_product) opt_add(0x80, 6, (uint16_t)(0x0300u | we.i_product), 0x0409, 0xFF, 0);
+}
+
+static void opt_next(uint64_t now)
+{
+    if (we.iopt >= we.nopt) { /* hub driver done; the HID class driver loads, then configures */
+        step = E_DRV_WAIT;
+        step_at = now + us_rand(WIN_DRV_US_MIN, WIN_DRV_US_MAX);
+        return;
+    }
+    const struct opt_req *o = &we.opt[we.iopt];
+    ct_start(o->rt, o->req, o->val, o->idx, o->len, now);
+    step = E_OPT;
+}
 
 void HAL_HCD_Connect_Callback(HCD_HandleTypeDef *h) { (void)h, ev_connect = 1; }
 void HAL_HCD_Disconnect_Callback(HCD_HandleTypeDef *h) { (void)h, ev_disconnect = 1; }
@@ -532,15 +708,29 @@ static void fail(const char *why)
     step = E_NONE;
 }
 
+/* the 8 bytes a failed first device descriptor read delivered: a device
+ * descriptor with a valid bMaxPacketSize0 (8 at low speed, 64 at high speed) */
+static int dev_prefix_ok(void)
+{
+    uint8_t m = ctl_buf[7];
+    if (ctl_buf[0] != 18 || ctl_buf[1] != 1) return 0;
+    if (info.speed == HID_SPEED_LOW) return m == 8;
+    if (info.speed == HID_SPEED_HIGH) return m == 64;
+    return m == 8 || m == 16 || m == 32 || m == 64;
+}
+
 static void restart(uint64_t now, const char *why)
 {
     if (++attempts > 3) {
         fail(why);
         return;
     }
+    we.reset2 = 0; /* a retry starts over at the first reset (Windows: then always two) */
     step = E_RESET;
     step_at = now;
 }
+
+static uint8_t rdesc_exact; /* this interface's Report request is the exact-length retry */
 
 static void if_start(uint64_t now)
 {
@@ -549,9 +739,84 @@ static void if_start(uint64_t now)
         step = E_START;
         return;
     }
+    rdesc_exact = 0;
     /* SET_IDLE(0): report on change only (what the PC driver sets) */
     ct_start(0x21, 0x0A, 0, info.ifc[cur_if].d.number, 0, now);
     step = E_IF_IDLE;
+}
+
+/* GET_DESCRIPTOR(Report). Windows-like: wDescriptorLength + 0x40, as
+ * hidusb asks (USBPcap captures; ENUMERATION.md), the device answers with
+ * its real length (a short packet ends the data stage) */
+static void rdesc_start(uint64_t now)
+{
+    uint32_t n = info.ifc[cur_if].d.rdesc_len;
+    if (act_mode == USBH_ENUM_WIN && !rdesc_exact) n += 0x40u;
+    if (n > 0xFFFFu) n = 0xFFFFu;
+    ct_start(0x81, 6, 0x2200, info.ifc[cur_if].d.number, (uint16_t)n, now);
+    step = E_IF_RDESC;
+}
+
+/* keyboard lock LEDs: the output report kbdhid sends when the keyboard starts
+ * (interrupt OUT endpoint if the interface has one, else SET_REPORT(Output)) */
+#define CH_LED (CH_INT0 + HID_MAX_IFACES)
+static uint8_t led_buf[64] __attribute__((aligned(32)));
+static uint16_t led_len;
+
+static int led_wanted(const struct usbh_ifc *f)
+{
+    return act_mode == USBH_ENUM_WIN && f->layout.has_led && f->layout.led_bytes &&
+           f->layout.led_bytes + (f->layout.led_rid ? 1u : 0u) <= sizeof led_buf;
+}
+
+/* interrupt OUT LED report: sent after a request gap; a NAK is retried at the
+ * endpoint's service interval until LED_OUT_MS after the first submit */
+#define LED_OUT_MS 300u
+static uint64_t led_deadline, led_sub_at;
+
+static void led_start(uint64_t now)
+{
+    const struct usbh_ifc *f = &info.ifc[cur_if];
+    uint16_t n = 0;
+    memset(led_buf, 0, sizeof led_buf);
+    if (f->layout.led_rid) led_buf[n++] = f->layout.led_rid;
+    /* bit 0 Num, 1 Caps, 2 Scroll (LED page usages 1..3) at the offsets the
+     * report descriptor gives them; every other bit (vendor fields, other
+     * indicators, padding) 0 */
+    for (int k = 0; k < 3; k++) {
+        uint16_t b = f->layout.led_bit[k];
+        if (b != HID_LED_NONE && (act_leds >> k) & 1u) led_buf[n + b / 8u] |= (uint8_t)(1u << (b % 8u));
+    }
+    n = (uint16_t)(n + f->layout.led_bytes);
+    led_len = n;
+    if (f->d.ep_out) { /* interrupt OUT, after a request gap */
+        step = E_IF_LED_OUT;
+        step_at = now + us_rand(WIN_GAP_US_MIN, WIN_GAP_US_MAX);
+        reported = 0;
+        return;
+    }
+    ct_start_data(0x21, 0x09, (uint16_t)(0x0200u | f->layout.led_rid), f->d.number, n, led_buf, now);
+    step = E_IF_LED;
+}
+
+static void led_out_submit(int first)
+{
+    const struct usbh_ifc *f = &info.ifc[cur_if];
+    uint16_t mps = f->d.mps_out ? f->d.mps_out : 8u;
+    uint32_t m = irq_mask_save();
+    if (first) {
+        HAL_HCD_HC_Init(&hhcd, CH_LED, f->d.ep_out, dev_addr, (uint8_t)info.speed, EP_TYPE_INTR, mps);
+        hhcd.hc[CH_LED].toggle_out = 0;
+    }
+    HAL_HCD_HC_SubmitRequest(&hhcd, CH_LED, 0, EP_TYPE_INTR, 1, led_buf, led_len, 0);
+    irq_mask_restore(m);
+    if (first) we.reqs++;
+}
+
+static void if_next(uint64_t now)
+{
+    cur_if++;
+    if_start(now);
 }
 
 /* RX FIFO layout set by usbh_start (words; the OTG_HS FIFO RAM HAL already
@@ -650,6 +915,13 @@ static void report_configured(void)
     }
 }
 
+static void report_enum(uint64_t now)
+{
+    /* separate line: DUT;state=configured keeps its 0.11.x format */
+    out("DUTENUM;mode=%s;reqs=%u;stalls=%u;fails=%u;resets=%u;enum_ms=%lu", act_mode == USBH_ENUM_WIN ? "win" : "min",
+        we.reqs, we.stalls, we.fails, we.resets, (unsigned long)((now - we.t0) / ms_to_ticks(1)));
+}
+
 void usbh_poll(uint64_t now)
 {
     if (info.state == USBH_OFF) return;
@@ -670,10 +942,19 @@ void usbh_poll(uint64_t now)
         ev_connect = 0;
         info.state = USBH_ENUM;
         attempts = 0;
+        act_mode = enum_mode; /* an ENUM sent meanwhile applies to the next attach */
+        act_leds = enum_leds;
+        memset(&we, 0, sizeof we);
+        we.t0 = now;
+        enum_rng ^= (uint32_t)now ^ (uint32_t)(now >> 32);
+        if (!enum_rng) enum_rng = 0x9E3779B9u;
         step = E_DEBOUNCE;
-        step_at = now + ms_to_ticks(200); /* USB 2.0 7.1.7.3: 100 ms debounce */
+        /* USB 2.0 7.1.7.3: 100 ms debounce. Windows: 100 ms without a connect
+         * change (+0..15 ms, Windows 8+); MIN: 200 ms */
+        step_at = now + (act_mode == USBH_ENUM_WIN ? ms_to_ticks(100) + us_rand(0, 15000) : ms_to_ticks(200));
         out("DUT;state=attached");
     }
+    const int win = act_mode == USBH_ENUM_WIN;
     int r;
     switch (step) {
     case E_NONE:
@@ -682,7 +963,7 @@ void usbh_poll(uint64_t now)
     case E_DEBOUNCE:
         if (now >= step_at) step = E_RESET, step_at = now;
         break;
-    case E_RESET: { /* port reset 50 ms (USB 2.0 7.1.7.5: >= 10 ms at the root port) */
+    case E_RESET: { /* port reset 50 ms (USB 2.0 7.1.7.5: TDRSTR >= 50 ms at a root port) */
         if (now < step_at) break;
         pipes_stop();
         uint32_t h = HPRT & ~HPRT_W1C;
@@ -691,6 +972,7 @@ void usbh_poll(uint64_t now)
         step = E_RESET_WAIT;
         step_at = now + ms_to_ticks(50);
         reported = 0;
+        we.resets++;
         break;
     }
     case E_RESET_WAIT:
@@ -699,7 +981,10 @@ void usbh_poll(uint64_t now)
             uint32_t h = HPRT & ~HPRT_W1C;
             HPRT = h & ~USB_OTG_HPRT_PRST;
             reported = 1;
-            step_at = now + ms_to_ticks(20); /* reset recovery 10 ms (+ margin) */
+            /* reset recovery TRSTRCY 10 ms. MIN: 20 ms. Windows: 10 ms
+             * (+0..15), and 100 ms more when enumeration is being retried */
+            step_at = now + (win ? ms_to_ticks(10) + us_rand(0, 15000) + (attempts ? ms_to_ticks(100) : 0)
+                                 : ms_to_ticks(20));
             break;
         }
         if (!ev_enabled) {
@@ -708,15 +993,39 @@ void usbh_poll(uint64_t now)
         }
         info.speed = (enum hid_speed)HAL_HCD_GetCurrentSpeed(&hhcd);
         dev_addr = 0;
+        if (win && we.reset2) { /* second reset done: SET_ADDRESS, EP0 size from the first read */
+            we.reset2 = 0;
+            mps0 = we.mps0;
+            ep0_init();
+            ct_start(0x00, 5, 1, 0, 0, now);
+            step = E_ADDR;
+            break;
+        }
+        if (win) {
+            /* Windows: GET_DESCRIPTOR(Device) wLength 64 at address 0, EP0
+             * max packet 8 (low speed) or 64 (full/high speed). Compatibility
+             * retry (the 64-byte probe failed before): 8 bytes, as 0.11.3 */
+            mps0 = info.speed == HID_SPEED_LOW ? 8 : 64;
+            ep0_init();
+            ct_start(0x80, 6, 0x0100, 0, we.compat_dev ? 8 : 64, now);
+            step = E_DEV64;
+            break;
+        }
         mps0 = info.speed == HID_SPEED_HIGH ? 64 : 8;
         ep0_init();
         ct_start(0x80, 6, 0x0100, 0, 8, now); /* GET_DESCRIPTOR device, 8 bytes */
         step = E_DEV8;
         break;
+    case E_DEV64:
     case E_DEV8:
         if ((r = ct_poll(now)) < CT_OK) break;
+        /* Windows needs only the first 8 bytes (bMaxPacketSize0) and goes on
+         * to the second reset when the 64-byte read errors after them: a
+         * failed read whose 8-byte prefix is a device descriptor counts */
+        if (step == E_DEV64 && r != CT_OK && ct.got >= 8 && dev_prefix_ok()) r = CT_OK;
         if (r != CT_OK || ct.got < 8) {
-            restart(now, "dev8");
+            if (step == E_DEV64 && !we.compat_dev) we.compat_dev = 1; /* retries: 8 bytes */
+            restart(now, step == E_DEV64 ? "dev64" : "dev8");
             break;
         }
         if (ctl_buf[4] == 0x09) { /* hub */
@@ -724,6 +1033,15 @@ void usbh_poll(uint64_t now)
             break;
         }
         mps0 = ctl_buf[7] ? ctl_buf[7] : 8;
+        if (step == E_DEV64 && (info.speed != HID_SPEED_HIGH || attempts)) {
+            /* Windows 8+: second port reset for low/full speed only (high
+             * speed: none, unless enumeration is being retried) */
+            we.mps0 = mps0;
+            we.reset2 = 1;
+            step = E_RESET;
+            step_at = now + us_rand(WIN_GAP_US_MIN, WIN_GAP_US_MAX);
+            break;
+        }
         ct_start(0x00, 5, 1, 0, 0, now); /* SET_ADDRESS 1 */
         step = E_ADDR;
         break;
@@ -734,7 +1052,9 @@ void usbh_poll(uint64_t now)
             break;
         }
         step = E_ADDR_WAIT;
-        step_at = now + ms_to_ticks(5); /* SET_ADDRESS recovery 2 ms */
+        /* SET_ADDRESS recovery 2 ms (USB 2.0 9.2.6.3). MIN: 5 ms. Windows:
+         * "at least 10 ms" (+0..15) */
+        step_at = now + (win ? ms_to_ticks(10) + us_rand(0, 15000) : ms_to_ticks(5));
         break;
     case E_ADDR_WAIT:
         if (now < step_at) break;
@@ -751,6 +1071,16 @@ void usbh_poll(uint64_t now)
         }
         info.vid = (uint16_t)(ctl_buf[8] | ctl_buf[9] << 8);
         info.pid = (uint16_t)(ctl_buf[10] | ctl_buf[11] << 8);
+        we.bcd_usb = (uint16_t)(ctl_buf[2] | ctl_buf[3] << 8);
+        we.bcd_dev = (uint16_t)(ctl_buf[12] | ctl_buf[13] << 8);
+        we.i_product = ctl_buf[15];
+        we.i_serial = ctl_buf[16];
+        if (win && !we.compat_cfg) { /* Windows: 255 bytes first ("for compatibility reasons") */
+            ct_start(0x80, 6, 0x0200, 0, 0xFF, now);
+            step = E_CFG255;
+            break;
+        }
+        /* MIN, or the compatibility retry of WIN: 9 bytes, then wTotalLength */
         ct_start(0x80, 6, 0x0200, 0, 9, now);
         step = E_CFG9;
         break;
@@ -763,10 +1093,32 @@ void usbh_poll(uint64_t now)
         ct_start(0x80, 6, 0x0200, 0, (uint16_t)(ctl_buf[2] | ctl_buf[3] << 8), now);
         step = E_CFG;
         break;
-    case E_CFG:
+    case E_CFG255:
         if ((r = ct_poll(now)) < CT_OK) break;
-        if (r != CT_OK || hid_parse_config(ctl_buf, ct.got, &cfg) != 0) {
-            restart(now, "cfg");
+        if (ct.got < 9 || ctl_buf[0] < 9 || ctl_buf[1] != 2) {
+            we.compat_cfg = 1; /* retries: 9 bytes, then wTotalLength */
+            restart(now, "cfg255");
+            break;
+        }
+        we.cfg_total = (uint16_t)(ctl_buf[2] | ctl_buf[3] << 8);
+        if (r != CT_OK || we.cfg_total > ct.got) {
+            /* longer than 255 (or short read), or an error after the 9-byte
+             * header: again with wTotalLength */
+            if (we.cfg_total < 9) {
+                we.compat_cfg = 1;
+                restart(now, "cfg255");
+                break;
+            }
+            ct_start(0x80, 6, 0x0200, 0, we.cfg_total, now);
+            step = E_CFG;
+            break;
+        }
+        /* the whole descriptor is in ctl_buf */
+        /* fall through */
+    case E_CFG:
+        if (step == E_CFG && (r = ct_poll(now)) < CT_OK) break;
+        if ((step == E_CFG && r != CT_OK) || hid_parse_config(ctl_buf, ct.got, &cfg) != 0) {
+            restart(now, step == E_CFG255 ? "cfg255" : "cfg");
             break;
         }
         if (!cfg.n) {
@@ -779,7 +1131,32 @@ void usbh_poll(uint64_t now)
             info.ifc[i].period_us = hid_poll_period_us(info.speed, cfg.ifc[i].binterval);
             hb_plan(&info.ifc[i]);
         }
+        if (win) { /* hub driver: strings, MS OS, BOS; then the class driver configures */
+            opt_plan();
+            opt_next(now);
+            break;
+        }
         ct_start(0x00, 9, cfg.value, 0, 0, now); /* SET_CONFIGURATION */
+        step = E_SETCFG;
+        break;
+    case E_OPT: { /* optional: a STALL, an error or a timeout only moves on */
+        if ((r = ct_poll(now)) < CT_OK) break;
+        const struct opt_req *o = &we.opt[we.iopt];
+        if (o->bos_hdr && !we.bos_full && r == CT_OK && ct.got >= 5 && ctl_buf[1] == 0x0F) {
+            uint16_t total = (uint16_t)(ctl_buf[2] | ctl_buf[3] << 8);
+            if (total > 5) {
+                we.bos_full = 1;
+                ct_start(0x80, 6, 0x0F00, 0, total, now);
+                break;
+            }
+        }
+        we.iopt++;
+        opt_next(now);
+        break;
+    }
+    case E_DRV_WAIT:
+        if (now < step_at) break;
+        ct_start(0x00, 9, cfg.value, 0, 0, now); /* SET_CONFIGURATION (usbccgp / hidusb) */
         step = E_SETCFG;
         break;
     case E_SETCFG:
@@ -793,17 +1170,18 @@ void usbh_poll(uint64_t now)
         break;
     case E_IF_IDLE: /* a STALL is allowed (SET_IDLE is optional for mice) */
         if ((r = ct_poll(now)) < CT_OK) break;
-        if (info.ifc[cur_if].d.subclass == 1) { /* boot interface: make sure it is in report protocol */
+        if (!win && info.ifc[cur_if].d.subclass == 1) { /* MIN: boot interface, make sure it is in report protocol */
             ct_start(0x21, 0x0B, 1, info.ifc[cur_if].d.number, 0, now);
             step = E_IF_PROTO;
             break;
         }
+        /* Windows never sends SET_PROTOCOL: report protocol is the default
+         * after reset (HID 1.11 7.2.6) */
         /* fall through */
     case E_IF_PROTO:
         if (step == E_IF_PROTO && (r = ct_poll(now)) < CT_OK) break;
         if (info.ifc[cur_if].d.rdesc_len) {
-            ct_start(0x81, 6, 0x2200, info.ifc[cur_if].d.number, info.ifc[cur_if].d.rdesc_len, now);
-            step = E_IF_RDESC;
+            rdesc_start(now);
         } else {
             step = E_IF_BOOT, step_at = now;
         }
@@ -811,22 +1189,75 @@ void usbh_poll(uint64_t now)
     case E_IF_RDESC: {
         if ((r = ct_poll(now)) < CT_OK) break;
         struct usbh_ifc *f = &info.ifc[cur_if];
-        if (r == CT_OK) hid_parse_report(ctl_buf, ct.got, &f->layout);
+        if (r != CT_OK && win && !rdesc_exact) {
+            /* compatibility fallback: a device that refuses the longer
+             * Windows-like request gets one retry with exactly the
+             * advertised length (what MIN asks for) */
+            rdesc_exact = 1;
+            rdesc_start(now);
+            break;
+        }
+        if (r == CT_OK) {
+            hid_parse_report(ctl_buf, ct.got, &f->layout);
+            /* inputs from a short descriptor may be used, but its missing
+             * tail can hold more Output fields of the LED report: never
+             * write an LED report unless the whole descriptor arrived */
+            if (ct.got < f->d.rdesc_len) f->layout.has_led = 0, f->layout.led_rid = 0, f->layout.led_bytes = 0;
+        }
         if (!(f->layout.has_xy || f->layout.has_buttons || f->layout.has_keys) && f->d.subclass == 1 &&
             (f->d.protocol == 1 || f->d.protocol == 2)) {
             step = E_IF_BOOT;
             step_at = now;
             break;
         }
-        cur_if++;
-        if_start(now);
+        if (led_wanted(f)) {
+            led_start(now);
+            break;
+        }
+        if_next(now);
+        break;
+    }
+    case E_IF_LED: /* optional: a STALL or a failure only moves on */
+        if ((r = ct_poll(now)) < CT_OK) break;
+        if_next(now);
+        break;
+    case E_IF_LED_OUT: {
+        if (!reported) { /* the request gap before the first submit */
+            if (now < step_at) break;
+            led_out_submit(1);
+            reported = 1;
+            led_deadline = now + ms_to_ticks(LED_OUT_MS);
+            led_sub_at = now;
+            break;
+        }
+        HCD_URBStateTypeDef u = HAL_HCD_HC_GetURBState(&hhcd, CH_LED);
+        if (u == URB_DONE || u == URB_STALL || u == URB_ERROR) { /* completion: checked on every pass */
+            if (u == URB_STALL) we.stalls++;
+            else if (u == URB_ERROR) we.fails++;
+            if_next(now);
+        } else if (u == URB_NOTREADY) {
+            /* NAKed (HAL halted the channel): again one service interval
+             * of the endpoint after the last try, as a PC's schedule
+             * would, until the deadline */
+            const struct usbh_ifc *f = &info.ifc[cur_if];
+            if (now > led_deadline) {
+                we.fails++;
+                if_next(now);
+            } else if (now >= led_sub_at + us_ticks(hid_poll_period_us(info.speed, f->d.binterval_out))) {
+                led_sub_at = now;
+                led_out_submit(0);
+            }
+        } else if (now > led_deadline) { /* no answer at all: give up on it */
+            HAL_HCD_HC_Halt(&hhcd, CH_LED);
+            we.fails++;
+            if_next(now);
+        }
         break;
     }
     case E_IF_BOOT: { /* no usable report descriptor: boot protocol, fixed layout */
         struct usbh_ifc *f = &info.ifc[cur_if];
         if (f->d.subclass != 1 || (f->d.protocol != 1 && f->d.protocol != 2)) {
-            cur_if++;
-            if_start(now);
+            if_next(now);
             break;
         }
         ct_start(0x21, 0x0B, 0, f->d.number, 0, now); /* SET_PROTOCOL boot */
@@ -845,8 +1276,7 @@ void usbh_poll(uint64_t now)
              * layout would be wrong, so the interface is not used */
             f->unusable = "set_protocol";
         } /* else: stays in report protocol with the parsed descriptor */
-        cur_if++;
-        if_start(now);
+        if_next(now);
         break;
     }
     case E_START: {
@@ -854,6 +1284,7 @@ void usbh_poll(uint64_t now)
         int any = 0;
         for (int i = 0; i < info.nif; i++) any |= info.ifc[i].polled;
         report_configured(); /* DUTIF lines carry each unusable interface's err= */
+        report_enum(now);
         if (!any) { /* nothing to measure: say so instead of looking configured */
             fail("no_usable_iface");
             break;

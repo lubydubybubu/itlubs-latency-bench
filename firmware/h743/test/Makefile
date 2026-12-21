@@ -18,6 +18,10 @@
 #                  8/16/24 kHz (4000 reports, 20 ms main-loop stall, ring overflow),
 #                  high-bandwidth halt/CHH before reuse, zero-length packets and the
 #                  data PID, cumulative CDC waits under src/txpace.c's per-pass budget
+#                  enumeration profiles (ENUM): the Windows 10/11 request sequence
+#                  (SETUP packets in order, resets, gaps), the 0.11.3 minimal one,
+#                  keyboard LED report (lock-bit offsets, interrupt OUT NAK retry), STALL/timeout
+#                  tolerance of optional requests, 8-byte prefix and 8/9-byte compatibility retry
 #   test_pollrate  src/pollrate.c: POLLRATE capture (start at the first motion report, one
 #                  interface, lost reports skipped), interval dump retried while the CDC is
 #                  busy, held while a run is active, OFF, STOP discards

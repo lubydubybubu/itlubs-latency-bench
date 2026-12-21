@@ -39,6 +39,11 @@
  *                                                  60000 ms, block <= 100000). Seed: hardware RNG unless
  *                                                  given (decimal or 0x hex). stim.h
  *   DUTPOLL BINTERVAL | FRAME                      poll like a PC (default) or every (micro)frame
+ *   ENUM [WIN [<leds>] | MIN]                      DUT enumeration profile from the next attach (0.11.4):
+ *                                                  WIN (default) = request sequence and timing of a
+ *                                                  Windows 10/11 PC, leds 0..7 = lock-LED byte sent
+ *                                                  to keyboards; MIN = the 0.11.3 minimal sequence
+ *                                                  (debugging). No argument prints it. ENUMERATION.md
  *   RPTLOG ON | OFF                                print DUT reports (debug): a line is printed only
  *                                                  when the CDC is free, else skipped and counted
  *                                                  (STATE rptlog_skipped); never stalls the report
@@ -57,6 +62,11 @@
  *   ACT;on=<0|1>;t_us=<float>                      closer command edge
  *   SOL;n=<i>;on=<0|1>;t_us=<float>                solenoid gate command edge
  *   DUT;state=<attached|configured|detached|error>;...   DUT host state (configured: vid, pid, speed)
+ *   DUTENUM;mode=<win|min>;reqs=;stalls=;fails=;resets=;enum_ms=   after DUT;state=configured (0.11.4+):
+ *                                                  control transfers sent, STALLed (optional ones
+ *                                                  are allowed to), failed; port resets; attach to
+ *                                                  configured in ms
+ *   ENUM;mode=<win|min>;leds=<n>                   ENUM reply
  *   DUTIF;if=<n>;ep=;mps=;mult=;binterval=;period_us=;svc_us=;hb=;proto=;polled=;xy=;buttons=;keys=
  *                                                  per HID interface. period_us = report period polled for
  *                                                  (svc_us / hb, may have decimals: 62.5); svc_us = service
@@ -113,7 +123,7 @@
 #include "rngseed.h"
 #include "usbh.h"
 
-#define FW_VERSION "0.11.3"
+#define FW_VERSION "0.11.4"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 
@@ -375,6 +385,18 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
             out("DUTPOLL;mode=%s", a1[0] == 'F' ? "frame" : "binterval");
         } else {
             out("ERR;cmd=DUTPOLL;reason=args");
+        }
+    } else if (!strcmp(cmd, "ENUM")) {
+        char *end = 0;
+        long leds = a2 ? strtol(a2, &end, 0) : 0; /* omitted: 0 (all lock LEDs off) */
+        if (!a1 && !a2) {
+            out("ENUM;mode=%s;leds=%u", usbh_enum_mode() == USBH_ENUM_MIN ? "min" : "win", usbh_enum_leds());
+        } else if (a1 && !a3 && ((!strcmp(a1, "WIN") && (!a2 || (*end == 0 && leds >= 0 && leds <= 7))) ||
+                                 (!strcmp(a1, "MIN") && !a2))) {
+            usbh_set_enum(a1[0] == 'M' ? USBH_ENUM_MIN : USBH_ENUM_WIN, a1[0] == 'M' ? 0 : (uint8_t)leds);
+            out("ENUM;mode=%s;leds=%u", usbh_enum_mode() == USBH_ENUM_MIN ? "min" : "win", usbh_enum_leds());
+        } else {
+            out("ERR;cmd=ENUM;reason=args");
         }
     } else if (!strcmp(cmd, "POLLRATE")) {
         pr_command(a1, a2, port_dut_ready());

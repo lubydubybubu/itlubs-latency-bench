@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential
-      - name: STOP ordering, on-time bounds, guard on simulated H7 registers, HID descriptor parser, latency matcher, click/key matcher (one closer, wiring, chatter, boot/NKRO keys), main-loop drain, USB host capture on a simulated OTG_HS core incl. high-bandwidth and 8/16/24 kHz throughput, POLLRATE capture and dump, STIM randomized/A-B stimulus timing, hardware RNG seed recovery (host, ASan+UBSan)
+      - name: STOP ordering, on-time bounds, guard on simulated H7 registers, HID descriptor parser, latency matcher, click/key matcher (one closer, wiring, chatter, boot/NKRO keys), main-loop drain, USB host capture on a simulated OTG_HS core incl. high-bandwidth and 8/16/24 kHz throughput, Windows-like and minimal enumeration sequences with STALL tolerance, POLLRATE capture and dump, STIM randomized/A-B stimulus timing, hardware RNG seed recovery (host, ASan+UBSan)
         run: make -C firmware/h743/test
   web-test:
     runs-on: [self-hosted, infra]

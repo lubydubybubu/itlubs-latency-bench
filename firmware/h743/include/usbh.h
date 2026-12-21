@@ -66,3 +66,19 @@ const struct usbh_info *usbh_info(void);
 uint32_t usbh_period_ns(const struct usbh_ifc *f);
 const char *usbh_fmt_us(char *buf, unsigned size, uint32_t ns); /* ns -> "62.5", "125" */
 void usbh_set_poll_frame(int on);
+
+/* Enumeration profile (ENUM command, firmware/h743/ENUMERATION.md), used from
+ * the next attach on:
+ *   USBH_ENUM_WIN (default): the request sequence and timing of a Windows
+ *     10/11 PC (64-byte first device descriptor read, second reset at low/full
+ *     speed, 255-byte configuration read, MS OS 0xEE / serial / language /
+ *     BOS / product strings, no SET_PROTOCOL, report descriptor length + 0x40,
+ *     keyboard LED output report, ms gaps); every optional request may STALL
+ *   USBH_ENUM_MIN: the minimal sequence of 0.11.3 and earlier (debugging)
+ * leds: lock-LED byte the WIN profile sends to keyboards (bit 0 Num, 1 Caps,
+ * 2 Scroll). Mode and leds are latched together at attach. Setting it also forgets which VID/PID/bcdDevice were seen
+ * (Windows asks for 0xEE only on first sight). */
+enum { USBH_ENUM_WIN = 0, USBH_ENUM_MIN = 1 };
+void usbh_set_enum(int mode, uint8_t leds);
+int usbh_enum_mode(void);
+uint8_t usbh_enum_leds(void);

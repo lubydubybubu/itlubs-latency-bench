@@ -34,6 +34,11 @@ int hid_parse_config(const uint8_t *d, uint16_t len, struct hid_config *out)
             for (uint8_t k = 0; k < nd && 6 + 3 * k + 2 < bl; k++)
                 if (p[6 + 3 * k] == 0x22) cur.rdesc_len = (uint16_t)(p[7 + 3 * k] | p[8 + 3 * k] << 8);
         } else if (type == 5 && in_hid && bl >= 7) { /* endpoint: first interrupt IN */
+            if (!cur.ep_out && !(p[2] & 0x80) && (p[3] & 3) == 3) { /* first interrupt OUT */
+                cur.ep_out = p[2];
+                cur.mps_out = (uint16_t)((p[4] | p[5] << 8) & 0x7FF);
+                cur.binterval_out = p[6];
+            }
             if (!have_ep && (p[2] & 0x80) && (p[3] & 3) == 3) {
                 uint16_t w = (uint16_t)(p[4] | p[5] << 8);
                 cur.ep = p[2];
@@ -187,7 +192,52 @@ static void input_item(struct hid_layout *l, const struct globals *g, uint32_t f
     *bits += size * count;
 }
 
+/* Output item: note where Num/Caps/Scroll Lock (LED page, usages 1..3) are.
+ * Only 1-bit variable fields count; the first report ID that has one is the
+ * LED report, lock usages under other IDs are ignored. bad: a lock usage in a
+ * layout the host does not write (array selector, wider than 1 bit). */
+static void output_item(struct hid_layout *l, const struct globals *g, uint32_t flags, const struct seg *s, int ns,
+                        uint32_t bits, int slot, int *led_slot, int *bad)
+{
+    if (flags & 1) return; /* constant: padding */
+    if (!(flags & 2)) {    /* array: a lock usage in the selector range is not a bit the host can set */
+        for (int k = 0; k < ns; k++)
+            if ((s[k].page ? s[k].page : g->page) == 0x08 && s[k].min <= 3 && s[k].max >= 1) *bad = 1;
+        return;
+    }
+    for (uint32_t i = 0; i < g->rcount && i < 1024; i++) {
+        uint16_t page, u;
+        if (!usage_at(s, ns, g->page, i, &page, &u)) break;
+        if (page != 0x08 || u < 1 || u > 3) continue; /* other indicators (Compose, Kana, ...) and vendor fields */
+        if (g->rsize != 1) {
+            *bad = 1;
+            continue;
+        }
+        if (*led_slot < 0) *led_slot = slot;
+        if (slot != *led_slot) continue;
+        uint32_t at = bits + i;
+        if (at >= HID_LED_NONE) {
+            *bad = 1;
+            continue;
+        }
+        if (l->led_bit[u - 1] == HID_LED_NONE) l->led_bit[u - 1] = (uint16_t)at;
+    }
+}
+
+static int parse_report(const uint8_t *d, uint16_t len, struct hid_layout *l);
+
 int hid_parse_report(const uint8_t *d, uint16_t len, struct hid_layout *l)
+{
+    int rc = parse_report(d, len, l);
+    if (rc) { /* malformed: never write an LED report from a partial parse */
+        l->has_led = 0;
+        l->led_rid = 0;
+        l->led_bytes = 0;
+    }
+    return rc;
+}
+
+static int parse_report(const uint8_t *d, uint16_t len, struct hid_layout *l)
 {
     memset(l, 0, sizeof(*l));
     struct globals g = {0}, stack[4];
@@ -195,8 +245,9 @@ int hid_parse_report(const uint8_t *d, uint16_t len, struct hid_layout *l)
     struct seg s[MAX_SEG];
     int ns = 0, have_min = 0;
     uint16_t min_page = 0, umin = 0;
-    uint32_t bits[HID_MAX_IDS] = {0};
-    int slot = id_slot(l, 0);
+    uint32_t bits[HID_MAX_IDS] = {0}, obits[HID_MAX_IDS] = {0};
+    int slot = id_slot(l, 0), led_slot = -1, led_bad = 0;
+    for (int k = 0; k < 3; k++) l->led_bit[k] = HID_LED_NONE;
     uint16_t i = 0;
     while (i < len) {
         uint8_t b = d[i];
@@ -211,11 +262,20 @@ int hid_parse_report(const uint8_t *d, uint16_t len, struct hid_layout *l)
         const uint8_t *p = d + i + 1;
         uint8_t type = (b >> 2) & 3, tag = b >> 4;
         if (type == 0) { /* main */
+            /* size x count of a data item: checked before multiplying (a 32-bit
+             * wrap would give a plausible short length) */
+            if ((tag == 8 || tag == 9) && g.rcount && g.rsize > 0xFFFFu * 8u / g.rcount) return -1;
             if (tag == 8) { /* Input */
                 if (slot < 0) return -1;
                 input_item(l, &g, item_u(p, n), s, ns, &bits[slot]);
                 if (bits[slot] > 0xFFFFu * 8u) return -1;
                 l->id_bytes[slot] = (uint16_t)((bits[slot] + 7) / 8);
+            }
+            if (tag == 9 && slot < 0) led_bad = 1; /* more report IDs than tracked */
+            if (tag == 9 && slot >= 0) { /* Output: its length, and where the lock LEDs are */
+                output_item(l, &g, item_u(p, n), s, ns, obits[slot], slot, &led_slot, &led_bad);
+                obits[slot] += g.rsize * g.rcount;
+                if (obits[slot] > 0xFFFFu * 8u) return -1;
             }
             /* Output, Feature, Collection, End Collection: no input layout */
             ns = 0;
@@ -231,7 +291,12 @@ int hid_parse_report(const uint8_t *d, uint16_t len, struct hid_layout *l)
                 if (!g.rid) return -1; /* report ID 0 is reserved */
                 if (!l->uses_ids) { /* first ID: drop the implicit ID 0 if nothing was declared under it */
                     l->uses_ids = 1;
-                    if (bits[0] == 0) l->nid = 0;
+                    if (bits[0] == 0) {
+                        l->nid = 0;
+                        if (obits[0]) led_bad |= led_slot == 0; /* output without an ID, then IDs: mixed */
+                        obits[0] = 0;
+                        if (led_slot == 0) led_slot = -1;
+                    }
                 }
                 slot = id_slot(l, g.rid);
                 break;
@@ -266,6 +331,11 @@ int hid_parse_report(const uint8_t *d, uint16_t len, struct hid_layout *l)
             }
         }
         i = (uint16_t)(i + 1 + n);
+    }
+    if (led_slot >= 0 && !led_bad) {
+        l->has_led = 1;
+        l->led_rid = l->id[led_slot];
+        l->led_bytes = (uint16_t)((obits[led_slot] + 7) / 8);
     }
     return 0;
 }

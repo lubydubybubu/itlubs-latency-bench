@@ -11,7 +11,8 @@
  *    accumulated button/key state of the interface.
  *
  * Scope: what mice and keyboards use. Input items only (Output/Feature only
- * advance nothing in the input layout). Buttons on the Button page
+ * advance nothing in the input layout; the Num/Caps/Scroll Lock bits of the
+ * first LED Output report are noted for the keyboard LED report). Buttons on the Button page
  * (variable), relative X/Y and wheel on Generic Desktop (absolute X/Y of
  * joysticks and tablets is a position, not motion: skipped), keys on the
  * Keyboard page as bitmap (variable, NKRO and modifiers) or array (6KRO
@@ -23,6 +24,7 @@
 #define HID_MAX_IFACES 4
 #define HID_MAX_FIELDS 32
 #define HID_MAX_IDS 16
+#define HID_LED_NONE 0xFFFFu
 
 enum hid_speed { HID_SPEED_HIGH = 0, HID_SPEED_FULL = 1, HID_SPEED_LOW = 2 };
 
@@ -35,6 +37,9 @@ struct hid_iface {
     uint8_t mult;        /* HS additional transactions per microframe (bits 12..11) */
     uint8_t binterval;   /* bInterval as in the descriptor */
     uint16_t rdesc_len;  /* report descriptor length (HID descriptor) */
+    uint8_t ep_out;      /* interrupt OUT endpoint address (0 = none: output reports go by SET_REPORT) */
+    uint16_t mps_out;    /* its wMaxPacketSize bits 10..0 */
+    uint8_t binterval_out; /* its bInterval (NAK retry interval of the LED report) */
 };
 
 struct hid_config {
@@ -81,6 +86,18 @@ struct hid_layout {
     uint8_t nid;              /* input report IDs seen and their byte length (after the ID) */
     uint8_t id[HID_MAX_IDS];
     uint16_t id_bytes[HID_MAX_IDS];
+    /* keyboard lock LEDs: the first Output report (per report ID) that carries
+     * Num Lock, Caps Lock or Scroll Lock (LED page 0x08, usages 1..3) as
+     * 1-bit variable fields. The host sends it at start (usbh.c Windows-like
+     * enumeration) with those bits set and every other bit 0. Constant
+     * padding and other indicators (Compose, Kana, vendor) are not lock
+     * bits. has_led stays 0 when the layout is unsupported (a lock usage in
+     * an array or wider than 1 bit, a report ID mix) or the descriptor is
+     * malformed (hid_parse_report returns -1). */
+    uint8_t has_led;
+    uint8_t led_rid;          /* its report ID (0 = none) */
+    uint16_t led_bytes;       /* its length in bytes, after the ID */
+    uint16_t led_bit[3];      /* bit offset (after the ID) of Num, Caps, Scroll Lock; HID_LED_NONE = absent */
 };
 
 /* 0 = ok, -1 = malformed (layout still holds what was parsed before the error) */
