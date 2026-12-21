@@ -61,7 +61,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: v0.9 page units (protocol parsing against the firmware's formats, run plans and send gate within the 500 ms guard, stats, histogram, latency-derived 실 폴링레이트, polling-rate analysis, CSV/JSON export, disabled DB adapter, virtual board)
+      - name: v0.9 page units (page flow - steps, progress/ETA, friendly errors, remembered settings, CSP-clean page; protocol parsing against the firmware's formats, run plans and send gate within the 500 ms guard, stats, histogram, latency-derived 실 폴링레이트, polling-rate analysis, CSV/JSON export, disabled DB adapter, virtual board)
         run: node --test web/benchmark/test/
       - name: legacy page logic (web/benchmark-legacy, unchanged; strict press/release pairing, onset basis, CLICKCH commit-on-confirm, DB Save refuses H743 results)
         run: node --test web/benchmark-legacy/test/

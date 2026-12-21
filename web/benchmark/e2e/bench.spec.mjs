@@ -429,6 +429,10 @@ test("Stop is enabled in every connected state; unsolicited DONE/STATE never ena
   expect([...seen].sort()).toEqual(["configuring", "idle", "running", "stopping", "unconfirmed"]);
   // unsolicited lines: nothing was asked, so nothing may enable Start
   // (one synchronous block, so no STATUS poll can interleave; a reply to a real query would be legitimate)
+  // act right after a STATUS poll went out, so the next one is ~2 s away
+  const polls = await page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l === "STATUS").length);
+  await expect.poll(() => page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l === "STATUS").length), { intervals: [20] }).toBeGreaterThan(polls);
+  await page.waitForTimeout(100); // its STATE reply has been handled
   const r = await page.evaluate(() => {
     const app = window.benchApp;
     app.idleOk = false;
@@ -719,10 +723,273 @@ test("실 폴링레이트 from the sensor latencies (8 kHz virtual mouse); too f
   expect(errors).toEqual([]);
 });
 
+// ---------------------------------------------------------------- usability (step flow, dock, settings, messages)
+
+const stepState = (page, key) => page.locator(`#steps li[data-step="${key}"]`);
+
+test("step flow and status bar follow connect, DUT, name, run and results; disabled controls say why", async ({ page }) => {
+  const errors = await open(page);
+  await page.evaluate(() => localStorage.clear());
+  await expect(stepState(page, "connect")).toHaveAttribute("data-state", "current");
+  await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "off");
+  await expect(page.locator("#startBtn")).toBeDisabled();
+  await expect(page.locator("#startBtn")).toHaveAttribute("title", "보드를 연결하세요.");
+  await expect(page.locator("#exportCsv")).toHaveAttribute("title", "측정 결과가 생기면 저장할 수 있습니다.");
+  // result cards keep their shape before the first run (placeholder press / release cards)
+  await expect(page.locator("#stats .stat-card")).toHaveCount(2);
+  await expect(page.locator('#stats .stat-card[data-series="press"] [data-eff="hz"]')).toHaveText("—");
+  await page.fill("#deviceName", "");
+  await connectMock(page);
+  await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "ok");
+  await expect(page.locator("#chipFw")).toContainText("0.11.1");
+  await expect(page.locator("#chipDut")).toHaveAttribute("data-kind", "ok");
+  await expect(page.locator("#chipDut")).toContainText("1209:");
+  await expect(page.locator("#chipGuard")).toContainText("정상");
+  await expect(stepState(page, "connect")).toHaveAttribute("data-state", "done");
+  await expect(stepState(page, "dut")).toHaveAttribute("data-state", "done");
+  await expect(stepState(page, "setup")).toHaveAttribute("data-state", "current");
+  await expect(page.locator("#setupCard")).toHaveAttribute("data-current", "true");
+  // Start without a name: inline hint on the field, nothing sent
+  await page.click("#startBtn");
+  await expect(page.locator("#deviceName")).toHaveAttribute("aria-invalid", "true");
+  await expect(page.locator("#deviceNameHint")).toHaveText("측정 기기 이름을 입력하세요.");
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("측정 기기 이름");
+  await page.fill("#deviceName", "단계 시험");
+  await expect(page.locator("#deviceName")).not.toHaveAttribute("aria-invalid", "true");
+  await expect(page.locator('.alert[data-key="run"]')).toHaveCount(0);
+  await expect(stepState(page, "run")).toHaveAttribute("data-state", "current");
+  await page.fill("#clickInterval", "40");
+  await page.fill("#clickHold", "15");
+  await page.fill("#clickCount", "40");
+  await page.click("#startBtn");
+  await expect(page.locator("#lockHint")).toBeVisible();
+  await expect(page.locator("#exportCsv")).toHaveAttribute("title", /측정이 끝나거나 정지한 뒤/);
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  await expect(page.locator("#lockHint")).toBeHidden();
+  await expect(stepState(page, "result")).toHaveAttribute("data-state", "current");
+  await expect(stepState(page, "run")).toHaveAttribute("data-state", "done");
+  await expect(page.locator("#progressTime")).toHaveText(/^걸린 시간 \d+:\d\d$/);
+  await expect(page.locator("#progress")).toHaveAttribute("aria-valuenow", "100");
+  // the key numbers lead the card and agree with the export
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  const ko1 = (v) => `${v.toLocaleString("ko-KR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} µs`;
+  for (const edge of ["press", "release"]) {
+    const card = page.locator(`.stat-card[data-series="${edge}"]`);
+    await expect(card.locator('[data-key="mean"]')).toHaveText(ko1(json.stats[edge].mean));
+    await expect(card.locator('[data-key="std"]')).toHaveText(ko1(json.stats[edge].std));
+    // details (min, p95, ...) sit behind an expander that stays open across re-renders
+    const more = card.locator('details[data-open^="stats-"]');
+    await expect(more.locator('tr[data-stat="p95"]')).toBeHidden();
+    await more.locator("summary").click();
+    await expect(more.locator('tr[data-stat="p95"]')).toBeVisible();
+  }
+  await page.click('#histSeries button[data-series="release"]'); // re-renders the cards
+  await expect(page.locator('.stat-card[data-series="press"] tr[data-stat="p95"]')).toBeVisible();
+  // resizing redraws only the histogram: the cards (and an expander being read) stay as they are
+  const cardEl = await page.locator('.stat-card[data-series="press"]').elementHandle();
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  expect(await cardEl.evaluate((el) => el.isConnected)).toBe(true);
+  await expect(page.locator("#hist")).toHaveAttribute("aria-label", /뗌 \(release\) 지연 히스토그램: 유효 표본 \d+개, 평균/);
+  // step buttons jump to their section
+  await page.click('#steps li[data-step="connect"] button');
+  await expect(page.locator("#connTitle")).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("run dock: Stop stays on screen anywhere on the page, shows elapsed and ETA, and Esc stops the run", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const errors = await open(page);
+  await connectMock(page);
+  await page.fill("#deviceName", "dock");
+  await page.fill("#clickInterval", "50");
+  await page.fill("#clickHold", "20");
+  await expect(page.locator("#clickEst")).toHaveText("예상 소요 약 0:51 (간격 50 ms × 1010회)");
+  await page.click("#startBtn");
+  await expect(page.locator("#runState")).toHaveText("측정 중…");
+  await expect(page.locator("#runDock")).toHaveAttribute("data-busy", "true");
+  for (const where of ["top", "bottom"]) {
+    await page.evaluate((w) => window.scrollTo(0, w === "top" ? 0 : document.body.scrollHeight), where);
+    await expect(page.locator("#stopBtn")).toBeInViewport();
+    await expect(page.locator("#stopBtn")).toBeEnabled();
+  }
+  await expect(page.locator("#progressTime")).toHaveText(/^경과 \d+:\d\d · 남은 시간 약 \d+:\d\d · \d+%$/);
+  await page.locator("#deviceName").evaluate((el) => el.blur());
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#progressText")).toContainText("중지됨 (STOPPED)");
+  await expect(page.locator("#runState")).toContainText("준비됨");
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent.filter((l) => l === "STOP").length).toBeGreaterThanOrEqual(1);
+  // Esc on an idle connected page behaves like the (enabled) Stop button: one harmless STOP, no run command
+  const stops = sent.filter((l) => l === "STOP").length;
+  await page.keyboard.press("Escape");
+  await expect.poll(() => page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l === "STOP").length)).toBe(stops + 1);
+  await expect(page.locator("#runState")).toContainText("준비됨");
+  const runs = await page.evaluate(() => window.benchApp.t.board.sent.filter((l) => /^(CLICKRUN|SOLRUN)/.test(l)).length);
+  expect(runs).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+// Review of 10af883: a held Enter on the 측정 step moved focus to Start and the key repeat started a run.
+test("keyboard: a held Enter on the 측정 step focuses the dock heading and never starts a run", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "held enter");
+  await expect(page.locator("#startBtn")).toBeEnabled();
+  await page.locator('#steps li[data-step="run"] button').focus();
+  await page.keyboard.down("Enter");
+  await page.waitForTimeout(500);
+  await page.keyboard.down("Enter"); // key repeat (Playwright marks a second down of a held key as repeat)
+  await page.keyboard.up("Enter");
+  await page.waitForTimeout(300);
+  await expect(page.locator("#runTitle")).toBeFocused();
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent.filter((l) => /^(CLICKRUN|SOLRUN)/.test(l))).toEqual([]);
+  await expect(page.locator("#runState")).toContainText("준비됨");
+  // Tab from the heading reaches Start, and a separate press starts the run
+  await page.locator("#runTitle").focus();
+  await page.keyboard.press("Tab");
+  await expect(page.locator("#startBtn")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => page.evaluate(() => window.benchApp.t.board.sent.filter((l) => /^(CLICKRUN|SOLRUN)/.test(l)).length)).toBe(1);
+  await page.click("#stopBtn");
+  await expect(page.locator("#runState")).toContainText("준비됨");
+  expect(errors).toEqual([]);
+});
+
+// Review of 10af883: Esc was gated on the local phase/boardRun, so a board run whose RUN reply was lost (page still
+// idle until the next STATUS) was not stopped by Esc even though the Stop button was enabled and worked.
+test("Esc stops a board run the page has not seen yet (RUN reply lost), before the next STATUS", async ({ page }) => {
+  const errors = await open(page, { dropReplies: ["RUN"], flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "esc lost RUN");
+  await page.locator("#deviceName").evaluate((el) => el.blur());
+  // act right after a STATUS poll went out, so the next one is ~2 s away
+  const polls = await page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l === "STATUS").length);
+  await expect.poll(() => page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l === "STATUS").length), { intervals: [20] }).toBeGreaterThan(polls);
+  await page.waitForTimeout(100); // its STATE reply has been handled
+  const r = await page.evaluate(() => {
+    const app = window.benchApp;
+    const statusBefore = app.t.board.sent.filter((l) => l === "STATUS").length;
+    app.t.board.write("SOLRUN 100 50 1000\r\n");
+    return { run: !!app.t.board.run, phase: app.phase, boardRun: !!app.boardRun, statusBefore };
+  });
+  expect(r).toMatchObject({ run: true, phase: "idle", boardRun: false });
+  await page.keyboard.press("Escape");
+  const after = await page.evaluate(() => {
+    const sent = window.benchApp.t.board.sent;
+    const stop = sent.lastIndexOf("STOP");
+    return { status: sent.slice(0, stop).filter((l) => l === "STATUS").length, stop, solrun: sent.lastIndexOf("SOLRUN 100 50 1000") };
+  });
+  expect(after.status).toBe(r.statusBefore); // no STATUS poll before the STOP: the page still thought it was idle
+  expect(after.stop).toBeGreaterThan(after.solrun);
+  await expect.poll(() => page.evaluate(() => window.benchApp.t.board.run)).toBeNull();
+  await expect(page.locator("#runState")).toContainText("준비됨");
+  expect(errors).toEqual([]);
+});
+
+test("settings are remembered in this browser; 기본값으로 restores the defaults (count 1010)", async ({ page }) => {
+  const errors = await open(page);
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await expect(page.locator("#clickCount")).toHaveValue("1010");
+  await expect(page.locator("#solCount")).toHaveValue("1010");
+  await page.selectOption("#clickTarget", "b2");
+  await page.fill("#clickCount", "500");
+  await page.locator("#clickCount").blur();
+  await page.click("#tabSensor");
+  await page.fill("#solDuration", "120");
+  await page.locator("#solDuration").blur();
+  await page.uncheck("#solPollrate");
+  await page.fill("#deviceName", "기억할 이름");
+  await page.locator("#deviceName").blur();
+  await page.reload();
+  await expect(page.locator("#tabSensor")).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("#sensorForm")).toBeVisible();
+  await expect(page.locator("#solDuration")).toHaveValue("120");
+  await expect(page.locator("#solPollrate")).not.toBeChecked();
+  await expect(page.locator("#clickTarget")).toHaveValue("b2");
+  await expect(page.locator("#clickCount")).toHaveValue("500");
+  await expect(page.locator("#deviceName")).toHaveValue("기억할 이름");
+  // a stored value the page does not know is ignored
+  await page.evaluate(() => localStorage.setItem("itlubs-bench.settings.v1", JSON.stringify({ mode: "click", fields: { clickHold: "9999", clickCount: "77" } })));
+  await page.reload();
+  await expect(page.locator("#clickHold")).toHaveValue("40");
+  await expect(page.locator("#clickCount")).toHaveValue("77");
+  await page.click("#resetSettings");
+  await expect(page.locator("#clickCount")).toHaveValue("1010");
+  await expect(page.locator("#solDuration")).toHaveValue("150");
+  await expect(page.locator("#deviceName")).toHaveValue("기억할 이름");
+  await page.reload();
+  await expect(page.locator("#clickCount")).toHaveValue("1010");
+  expect(errors).toEqual([]);
+});
+
+test("keyboard: arrow keys switch the mode tabs, focus is visible", async ({ page }) => {
+  await open(page);
+  await page.focus("#tabClick");
+  await page.keyboard.press("ArrowRight");
+  await expect(page.locator("#tabSensor")).toBeFocused();
+  await expect(page.locator("#tabSensor")).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("#tabSensor")).toHaveAttribute("tabindex", "0");
+  await expect(page.locator("#tabClick")).toHaveAttribute("tabindex", "-1");
+  await expect(page.locator("#sensorForm")).toBeVisible();
+  const outline = await page.locator("#tabSensor").evaluate((el) => getComputedStyle(el).outlineStyle);
+  expect(outline).toBe("solid");
+  await page.keyboard.press("Home");
+  await expect(page.locator("#tabClick")).toHaveAttribute("aria-selected", "true");
+});
+
+test("Web Serial: a port held by another program gives a friendly message with the next step", async ({ page }) => {
+  await page.addInitScript(() => {
+    const port = {
+      async open() {
+        const e = new Error("Failed to open serial port.");
+        e.name = "NetworkError";
+        throw e;
+      },
+      async close() {},
+    };
+    Object.defineProperty(navigator, "serial", { value: { requestPort: async () => port } });
+  });
+  const errors = await open(page);
+  await page.click("#connectBtn");
+  const a = page.locator('.alert[data-key="conn"]');
+  await expect(a).toHaveClass(/error/);
+  await expect(a).toContainText("포트를 열 수 없습니다");
+  await expect(a).toContainText("다시 연결하세요");
+  await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
+  await expect(page.locator("#connectBtn")).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+test("old firmware: the alert says which firmware to flash", async ({ page }) => {
+  await open(page, { fw: "0.10.3" });
+  await page.check("#useMock");
+  await page.click("#connectBtn");
+  await expect(page.locator('.alert[data-key="fw"]')).toContainText("0.11.x 펌웨어를 보드에 올린 뒤 다시 연결하세요");
+  await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "error");
+  await expect(stepState(page, "dut")).toHaveAttribute("data-state", "current");
+  await expect(page.locator("#startBtn")).toHaveAttribute("title", /0\.10\.3/);
+});
+
+// full page with the sticky header and run dock where a reader expects them: grow the viewport to the page height
+async function fullShot(page, file) {
+  const vp = page.viewportSize();
+  const h = await page.evaluate(() => document.documentElement.scrollHeight);
+  const frames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  await page.setViewportSize({ width: vp.width, height: h });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await frames(); // the histogram redraws at the new size
+  await page.screenshot({ path: path.join(shots, file) });
+  await page.setViewportSize(vp);
+  await frames();
+}
+
 test("screenshots of both modes with virtual-board data", async ({ page }) => {
   test.skip(!shots, "set SCREENSHOT_DIR to write the screenshots");
   mkdirSync(shots, { recursive: true });
-  await page.setViewportSize({ width: 1180, height: 900 });
+  await page.setViewportSize({ width: 1280, height: 800 });
   await open(page, { seed: 11 });
   await connectMock(page);
   await page.fill("#deviceName", "가상 보드 예시 (실측 아님)");
@@ -732,8 +999,10 @@ test("screenshots of both modes with virtual-board data", async ({ page }) => {
   await page.fill("#clickHold", "12");
   await page.fill("#clickCount", "200");
   await page.click("#startBtn");
+  await page.waitForFunction(() => window.benchApp.session && window.benchApp.session.lastIndex >= 60, null, { timeout: 10_000 });
+  await page.screenshot({ path: path.join(shots, "running.png") });
   await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 30_000 });
-  await page.screenshot({ path: path.join(shots, "click-mode.png"), fullPage: true });
+  await fullShot(page, "click-mode.png");
   await page.click("#tabSensor");
   await page.fill("#solInterval", "30");
   await page.fill("#solDuration", "12");
@@ -741,7 +1010,9 @@ test("screenshots of both modes with virtual-board data", async ({ page }) => {
   await page.click("#startBtn");
   await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 30_000 });
   await expect(page.locator(".poll-card .basis")).toContainText("센서 측정 중", { timeout: 10_000 });
-  await page.screenshot({ path: path.join(shots, "sensor-mode.png"), fullPage: true });
+  await fullShot(page, "sensor-mode.png");
   await page.locator(".poll-card").screenshot({ path: path.join(shots, "polling-rate.png") });
-  await page.locator('.stat-card[data-series="latency"]').screenshot({ path: path.join(shots, "eff-polling.png") });
+  const eff = page.locator('.stat-card[data-series="latency"]');
+  await eff.locator("details summary").click();
+  await eff.screenshot({ path: path.join(shots, "eff-polling.png") });
 });

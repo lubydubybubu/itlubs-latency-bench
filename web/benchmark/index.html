@@ -3,53 +3,86 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>itlubs-bench v0.9 측정</title>
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
   <header class="top">
-    <div class="brand"><strong>itlubs-bench</strong> <span>v0.9 측정 보드</span></div>
-    <div class="top-right">
-      <span class="pill" id="connPill" data-kind="off">연결 안 됨</span>
-      <a href="../benchmark-legacy/" title="XLAT / TAB Rabbit용 이전 페이지 (더 이상 쓰지 않음)">이전 페이지(레거시) →</a>
+    <div class="top-row">
+      <div class="brand"><strong>itlubs-bench</strong> <span>v0.9 측정 보드</span></div>
+      <div class="status" id="statusBar" role="status" aria-label="보드 상태">
+        <span class="pill" id="connPill" data-kind="off">연결 안 됨</span>
+        <span class="chip" id="chipFw" data-kind="off" title="펌웨어"><b>FW</b> <span>—</span></span>
+        <span class="chip" id="chipDut" data-kind="off" title="측정 기기(DUT, J6)"><b>DUT</b> <span>—</span></span>
+        <span class="chip" id="chipGuard" data-kind="off" title="안전 가드"><b>가드</b> <span>—</span></span>
+      </div>
+      <a class="legacy" href="../benchmark-legacy/" title="XLAT / TAB Rabbit용 이전 페이지 (더 이상 쓰지 않음)">이전 페이지(레거시) →</a>
     </div>
+    <nav class="steps" aria-label="측정 단계">
+      <ol id="steps">
+        <li data-step="connect" data-state="current"><button type="button" data-target="connCard"><span class="n">1</span><span class="l">연결</span><small></small></button></li>
+        <li data-step="dut" data-state="todo"><button type="button" data-target="dutCard"><span class="n">2</span><span class="l">DUT 확인</span><small></small></button></li>
+        <li data-step="setup" data-state="todo"><button type="button" data-target="setupCard"><span class="n">3</span><span class="l">모드·횟수</span><small></small></button></li>
+        <li data-step="run" data-state="todo"><button type="button" data-target="runDock"><span class="n">4</span><span class="l">측정</span><small></small></button></li>
+        <li data-step="result" data-state="todo"><button type="button" data-target="resultCard"><span class="n">5</span><span class="l">결과·내보내기</span><small></small></button></li>
+      </ol>
+    </nav>
   </header>
 
   <main>
     <div id="alerts" class="alerts" aria-live="polite"></div>
 
-    <section class="card" id="connCard">
-      <h2>1. 보드 연결</h2>
-      <div class="row">
-        <button id="connectBtn" class="primary">보드 연결</button>
-        <button id="disconnectBtn" disabled>연결 해제</button>
-        <label class="toggle"><input type="checkbox" id="useMock"> 가상 보드 (하드웨어 없이 시험)</label>
-      </div>
-      <p class="hint" id="connHint">Chrome·Edge 데스크톱에서 보드의 USB-C <b>PC 연결 (웹, 전원)</b> 포트를 고르세요 (VID 1209 / PID 0001). 가상 보드는 펌웨어와 같은 줄 형식으로 응답하는 시험용이며, 값은 실측이 아닙니다.</p>
-      <dl class="info" id="boardInfo">
-        <div><dt>연결</dt><dd id="infoLink">—</dd></div>
-        <div><dt>펌웨어</dt><dd id="infoFw">—</dd></div>
-        <div><dt>타이머</dt><dd id="infoTb">—</dd></div>
-        <div><dt>안전 가드</dt><dd id="infoGuard">—</dd></div>
-        <div><dt>DUT (J6)</dt><dd id="infoDut">—</dd></div>
-        <div><dt>DUT 폴링</dt><dd id="infoPoll">—</dd></div>
-        <div><dt>리포트 간격(실측)</dt><dd id="infoRate">—</dd></div>
-        <div><dt>리포트 손실 · resync</dt><dd id="infoLost">—</dd></div>
-      </dl>
-    </section>
+    <div class="setup-grid">
+      <section class="card" id="connCard" aria-labelledby="connTitle">
+        <h2 id="connTitle"><span class="n">1</span> 보드 연결</h2>
+        <div class="row">
+          <button id="connectBtn" class="primary">보드 연결</button>
+          <button id="disconnectBtn" disabled>연결 해제</button>
+          <label class="toggle"><input type="checkbox" id="useMock"> 가상 보드 (하드웨어 없이 시험)</label>
+        </div>
+        <p class="hint" id="connHint">Chrome·Edge 데스크톱에서 보드의 USB-C <b>PC 연결 (웹, 전원)</b> 포트를 고르세요 (VID 1209 / PID 0001). 가상 보드는 펌웨어와 같은 줄 형식으로 응답하는 시험용이며, 값은 실측이 아닙니다.</p>
+        <dl class="info" id="boardInfo">
+          <div><dt>연결</dt><dd id="infoLink">—</dd></div>
+          <div><dt>펌웨어</dt><dd id="infoFw">—</dd></div>
+          <div><dt>타이머</dt><dd id="infoTb">—</dd></div>
+          <div><dt>안전 가드</dt><dd id="infoGuard">—</dd></div>
+        </dl>
+      </section>
 
-    <section class="card" id="setupCard">
-      <h2>2. 측정 설정</h2>
+      <section class="card" id="dutCard" aria-labelledby="dutTitle">
+        <h2 id="dutTitle"><span class="n">2</span> DUT 확인 <small>(측정 기기, J6)</small></h2>
+        <dl class="info">
+          <div><dt>DUT (J6)</dt><dd id="infoDut">—</dd></div>
+          <div><dt>DUT 폴링</dt><dd id="infoPoll">—</dd></div>
+          <div><dt>리포트 간격(실측)</dt><dd id="infoRate">—</dd></div>
+          <div><dt>리포트 손실 · resync</dt><dd id="infoLost">—</dd></div>
+        </dl>
+        <div class="row poll-row">
+          <button id="pollBtn" disabled aria-describedby="pollHint">리포트 간격 측정</button>
+          <span class="hint inline" id="pollWhy"></span>
+        </div>
+        <p class="hint" id="pollHint">보조 측정: 버튼을 누르고 마우스를 몇 초 동안 계속 움직이세요. 보드가 리포트 4000개의 간격을 재고, 멈춘 구간은 빼고 계산합니다 (펌웨어 0.11.1 이상). 결과의 ‘실 폴링레이트’는 이것과 별개로 지연 측정값에서 계산합니다.</p>
+      </section>
+    </div>
+
+    <section class="card" id="setupCard" aria-labelledby="setupTitle">
+      <div class="card-head">
+        <h2 id="setupTitle"><span class="n">3</span> 모드·횟수 선택</h2>
+        <button type="button" id="resetSettings" class="link" title="간격·유지·횟수 등 설정을 기본값으로 되돌립니다 (기기 이름은 그대로)">기본값으로</button>
+      </div>
+      <p class="hint lock-hint" id="lockHint" hidden>측정 중에는 설정을 바꿀 수 없습니다. 끝나거나 정지한 뒤에 바꾸세요.</p>
       <div class="field wide">
-        <label for="deviceName">측정 기기 이름 <small>(CSV·JSON에 기록)</small></label>
-        <input id="deviceName" maxlength="80" placeholder="예: 제조사 모델명 (유선)" autocomplete="off">
+        <label for="deviceName">측정 기기 이름 <small>(필수, CSV·JSON에 기록)</small></label>
+        <input id="deviceName" maxlength="80" placeholder="예: 제조사 모델명 (유선)" autocomplete="off" aria-describedby="deviceNameHint">
+        <small class="field-hint" id="deviceNameHint"></small>
       </div>
-      <div class="tabs" role="tablist">
-        <button role="tab" id="tabClick" aria-selected="true" data-mode="click">클릭·키 지연</button>
-        <button role="tab" id="tabSensor" aria-selected="false" data-mode="sensor">센서(움직임) 지연</button>
+      <div class="tabs" role="tablist" aria-label="측정 모드">
+        <button role="tab" id="tabClick" aria-selected="true" aria-controls="clickForm" data-mode="click">클릭·키 지연</button>
+        <button role="tab" id="tabSensor" aria-selected="false" aria-controls="sensorForm" data-mode="sensor" tabindex="-1">센서(움직임) 지연</button>
       </div>
 
-      <div id="clickForm" class="mode-form">
+      <div id="clickForm" class="mode-form" role="tabpanel" aria-labelledby="tabClick">
         <p class="hint">J7 <b>클릭·키 직결</b> 클로저가 스위치를 닫고 엽니다. 지연 = DUT 포트(J6)에서 받은, 대상이 바뀐 첫 HID 리포트 시각 − 온셋. 누름과 뗌을 따로 잽니다.</p>
         <div class="grid">
           <div class="field"><label for="clickTarget">대상</label>
@@ -79,15 +112,13 @@
               <option value="frame">매 (마이크로)프레임</option>
             </select></div>
         </div>
+        <p class="hint est" id="clickEst"></p>
         <div class="note warn" id="jp6Note">
           <b>JP6 (B=GND) 솔더 점퍼</b>: 기본은 <b>열어 둡니다</b>. 배터리로 도는 <b>무선 마우스</b>이고 B 리드가 확실히 GND일 때(GND 공통 배선)만 납으로 잇습니다. 유선 기기는 USB로 GND가 이미 공통입니다. <b>VCC 공통·매트릭스 배선에서는 절대 잇지 마세요</b> (기기 전원이나 스캔 선이 단락됩니다).
         </div>
-        <div class="note" id="offsetNote">
-          <b>클로저 감지 오프셋</b>: SENSE 엣지는 실제 스위치 닫힘보다 약 <b>0.67 µs</b>(회로 시뮬레이션, 범위 0.22–5.48 µs) 늦게 찍힙니다. 이 값은 <b>빼지 않았습니다</b>. 실보드에서 보정하기 전까지 결과는 보드 타이머의 시각 차이 그대로입니다.
-        </div>
       </div>
 
-      <div id="sensorForm" class="mode-form" hidden>
+      <div id="sensorForm" class="mode-form" role="tabpanel" aria-labelledby="tabSensor" hidden>
         <p class="hint">J16 솔레노이드가 센서 아래 판을 밀고, J13 <b>센서 MOTION 직결</b>(PAW3950/3395: MOTION = 9번, GND = 3번)이 MOTION 하강을 찍습니다. 지연 = 첫 HID 움직임 리포트 − MOTION 엣지. 구동 → MOTION 시간도 따로 봅니다. 12 V 어댑터가 필요합니다.</p>
         <div class="grid">
           <div class="field"><label for="solInterval">간격 (ms)</label>
@@ -103,53 +134,48 @@
             </select></div>
         </div>
         <label class="toggle"><input type="checkbox" id="solPollrate" checked> 측정 중 리포트 간격도 기록 (솔레노이드가 움직인 구간의 리포트 간격, 펌웨어 0.11.1 이상)</label>
+        <p class="hint est" id="solEst"></p>
       </div>
 
-      <div class="note" id="guardNote">
-        <b>안전 가드</b>: 펌웨어는 솔레노이드·EM·MARKER 출력을 한 번에 <b>최대 500 ms</b>만 켭니다(하드웨어 타이머가 끊음). 그래서 이 페이지는 솔레노이드 구동과 누름 유지를 <b>498 ms</b>(500 − 여유 2 ms)까지만 보냅니다. 가드가 걸리면 보드가 <code>ERR;cmd=GUARD</code>를 보내고, 해제될 때까지 측정을 막습니다.
-      </div>
+      <details class="notes">
+        <summary>측정 참고: 클로저 감지 오프셋 · 안전 가드 (500 ms)</summary>
+        <div class="note" id="offsetNote">
+          <b>클로저 감지 오프셋</b>: SENSE 엣지는 실제 스위치 닫힘보다 약 <b>0.67 µs</b>(회로 시뮬레이션, 범위 0.22–5.48 µs) 늦게 찍힙니다. 이 값은 <b>빼지 않았습니다</b>. 실보드에서 보정하기 전까지 결과는 보드 타이머의 시각 차이 그대로입니다.
+        </div>
+        <div class="note" id="guardNote">
+          <b>안전 가드</b>: 펌웨어는 솔레노이드·EM·MARKER 출력을 한 번에 <b>최대 500 ms</b>만 켭니다(하드웨어 타이머가 끊음). 그래서 이 페이지는 솔레노이드 구동과 누름 유지를 <b>498 ms</b>(500 − 여유 2 ms)까지만 보냅니다. 가드가 걸리면 보드가 <code>ERR;cmd=GUARD</code>를 보내고, 해제될 때까지 측정을 막습니다.
+        </div>
+      </details>
     </section>
 
-    <section class="card" id="runCard">
-      <h2>3. 측정</h2>
-      <div class="row">
-        <button id="startBtn" class="primary" disabled>측정 시작</button>
-        <button id="stopBtn" class="danger" disabled>중지 (STOP)</button>
-        <span class="run-state" id="runState">보드를 연결하세요.</span>
-      </div>
-      <div class="progress"><div class="bar" id="progressBar"></div></div>
-      <div class="progress-text" id="progressText">0 / 0</div>
-      <div class="row poll-row">
-        <button id="pollBtn" disabled>리포트 간격 측정</button>
-        <span class="hint">보조 측정: 버튼을 누르고 마우스를 몇 초 동안 계속 움직이세요. 보드가 리포트 4000개의 간격을 재고, 멈춘 구간은 빼고 계산합니다 (펌웨어 0.11.1 이상). 결과의 ‘실 폴링레이트’는 이것과 별개로 지연 측정값에서 계산합니다.</span>
-      </div>
-    </section>
-
-    <section class="card" id="resultCard">
-      <div class="result-head">
-        <h2>4. 결과</h2>
+    <section class="card" id="resultCard" aria-labelledby="resultTitle">
+      <div class="card-head">
+        <h2 id="resultTitle"><span class="n">5</span> 결과·내보내기</h2>
         <div class="row">
           <button id="exportCsv" disabled>CSV 저장</button>
           <button id="exportJson" disabled>JSON 저장</button>
           <button id="dbSave" disabled>사이트 DB 저장</button>
         </div>
       </div>
-      <p class="hint" id="dbNote"></p>
       <p class="hint" id="resultMeta">아직 측정 결과가 없습니다.</p>
       <div class="stats" id="stats"></div>
-      <div class="stats" id="pollPanel"></div>
       <div class="hist-head">
         <strong>히스토그램</strong>
-        <div class="seg" id="histSeries"></div>
+        <div class="seg" id="histSeries" role="group" aria-label="히스토그램 계열"></div>
       </div>
-      <canvas id="hist" height="220" aria-label="지연 히스토그램"></canvas>
-      <div class="table-wrap">
-        <table>
-          <thead id="sampleHead"></thead>
-          <tbody id="sampleRows"></tbody>
-        </table>
-      </div>
-      <p class="hint">플래그: 0 정상 · 1 온셋 엣지 없음 · 2 리포트 없음(시간 초과) · 3 DUT 없음 · 4 리포트 손실 가능 · 5 이미 그 상태. 플래그가 0이 아닌 행은 지연값이 없으며 통계와 히스토그램에서 뺍니다(CSV에는 플래그와 함께 남김).</p>
+      <canvas id="hist" height="240" role="img" aria-label="지연 히스토그램"></canvas>
+      <div class="stats" id="pollPanel"></div>
+      <details class="samples" id="samplesBox">
+        <summary>샘플 표 <span id="sampleCount"></span></summary>
+        <div class="table-wrap">
+          <table>
+            <thead id="sampleHead"></thead>
+            <tbody id="sampleRows"></tbody>
+          </table>
+        </div>
+        <p class="hint">플래그: 0 정상 · 1 온셋 엣지 없음 · 2 리포트 없음(시간 초과) · 3 DUT 없음 · 4 리포트 손실 가능 · 5 이미 그 상태. 플래그가 0이 아닌 행은 지연값이 없으며 통계와 히스토그램에서 뺍니다(CSV에는 플래그와 함께 남김).</p>
+      </details>
+      <p class="hint" id="dbNote"></p>
     </section>
 
     <section class="card">
@@ -157,6 +183,22 @@
         <summary>보드 수신 로그</summary>
         <pre id="log"></pre>
       </details>
+    </section>
+
+    <section class="dock" id="runDock" aria-labelledby="runTitle">
+      <h2 id="runTitle" class="sr-only" tabindex="-1">4. 측정</h2>
+      <div class="dock-buttons">
+        <button id="startBtn" class="primary big" disabled aria-describedby="runState">측정 시작</button>
+        <button id="stopBtn" class="danger big" disabled title="보드에 STOP을 보냅니다 (Esc)">■ 정지 (STOP)</button>
+      </div>
+      <div class="dock-main">
+        <div class="dock-line">
+          <span class="run-state" id="runState" role="status">보드를 연결하세요.</span>
+          <span class="progress-text" id="progressText">0 / 0</span>
+        </div>
+        <div class="progress" role="progressbar" id="progress" aria-label="측정 진행" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="bar" id="progressBar"></div></div>
+        <div class="progress-time" id="progressTime"></div>
+      </div>
     </section>
   </main>
 
@@ -166,6 +208,7 @@
   <script src="lib/export.js"></script>
   <script src="lib/upload.js"></script>
   <script src="lib/mock-board.js"></script>
+  <script src="lib/ui.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

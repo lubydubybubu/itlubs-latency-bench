@@ -8,6 +8,7 @@
   const U = window.BenchUpload;
   const M = window.BenchMockBoard;
   const PR = window.BenchPollrate;
+  const UI = window.BenchUi;
   const $ = (id) => document.getElementById(id);
   const PAGE = "itlubs-bench web 1.0.0 (web/benchmark)";
   const REPLY_MS = 1500;
@@ -220,7 +221,7 @@
       t.onLine = (line) => onLine(t, line);
       t.onGone = (e) => {
         if (app.t !== t) return;
-        alert("conn", "error", `보드 연결이 끊겼습니다: ${e?.message || e}`);
+        alert("conn", "error", UI.linkLost(e));
         teardown();
       };
       app.board = { fw: "", fwCheck: null, tbHz: null, guardLatched: 0, drops: 0 };
@@ -236,7 +237,7 @@
         st = null;
       }
       app.board.fwCheck = P.checkFirmware(st ? st.fw : null);
-      alert("fw", app.board.fwCheck.ok ? "" : "error", app.board.fwCheck.ok ? "" : app.board.fwCheck.message);
+      alert("fw", app.board.fwCheck.ok ? "" : "error", UI.firmwareAdvice(app.board.fwCheck));
       if (app.link !== "connecting" || app.t !== t) return; // torn down meanwhile (cable pulled)
       app.statusTimer = setInterval(() => {
         if (app.link === "connected" && app.phase !== "configuring") send("STATUS").catch(() => {});
@@ -249,8 +250,8 @@
         stop();
       }
     } catch (e) {
-      if (e && e.name === "NotFoundError") alert("conn", "info", "포트를 고르지 않았습니다.");
-      else alert("conn", "error", `연결 실패: ${e?.message || e}`);
+      const why = UI.serialError(e);
+      alert("conn", why.kind, why.text);
       await teardown();
     }
   }
@@ -364,7 +365,7 @@
         if (!app.board.fwCheck || app.board.fwCheck.fw?.raw !== m.fw) {
           if (app.board.fwCheck) clearLivePoll(); // another firmware answered: nothing measured before is live
           app.board.fwCheck = P.checkFirmware(m.fw);
-          alert("fw", app.board.fwCheck.ok ? "" : "error", app.board.fwCheck.ok ? "" : app.board.fwCheck.message);
+          alert("fw", app.board.fwCheck.ok ? "" : "error", UI.firmwareAdvice(app.board.fwCheck));
         }
         Object.assign(app.dut, { state: m.dut, lost: m.dutLost, resync: m.dutResync });
         if (m.dut !== "configured" || !sameDut(app.poll && app.poll.dut, { vid: m.dutVid, pid: m.dutPid })) clearLivePoll();
@@ -386,7 +387,7 @@
         app.dut.state = m.state === "detached" ? "idle" : m.state === "attached" ? "enum" : m.state;
         if (m.state !== "configured" || !sameDut(app.poll && app.poll.dut, m)) clearLivePoll();
         if (m.state === "configured") Object.assign(app.dut, { vid: m.vid, pid: m.pid, speed: m.speed, poll: m.poll || app.dut.poll });
-        if (m.state === "error") alert("dut", "error", `DUT 열거 실패: ${m.step} / ${m.reason}`);
+        if (m.state === "error") alert("dut", "error", `DUT 열거 실패: ${m.step} / ${m.reason}\n→ J6에 꽂힌 기기의 USB 케이블을 뽑았다 다시 꽂으세요. 계속되면 다른 케이블이나 허브 없는 직결로 시험하세요.`);
         else alert("dut", "", "");
         if (m.state !== "configured") app.dut.rate = null;
         renderBoard();
@@ -407,7 +408,7 @@
         if (m.cmd === "GUARD") {
           app.board.guardLatched = 1;
           app.guardTrips.push(`${m.reason}${m.trips ? ` #${m.trips}` : ""}`);
-          alert("guard", "error", `안전 가드 작동 (${m.reason}): 보드가 출력을 강제로 껐습니다. 측정을 멈추고 솔레노이드·배선을 확인하세요. 가드가 풀릴 때까지 측정을 막습니다.`);
+          alert("guard", "error", `안전 가드 작동 (${m.reason}): 보드가 출력을 강제로 껐습니다. 측정을 멈추고 솔레노이드·배선을 확인하세요. 가드가 풀릴 때까지 측정을 막습니다.\n→ 구동 시간·누름 유지가 498 ms 이하인지, 솔레노이드가 걸려 있지 않은지 확인하세요. 계속 래치되어 있으면 보드 전원을 껐다 켜세요.`);
           renderBoard();
           if (app.phase === "running" || app.phase === "configuring") stop();
         } else if (m.cmd === "RX") {
@@ -501,11 +502,14 @@
     if (blocked) return alert("run", "error", blocked);
     const name = $("deviceName").value.trim();
     if (!name) {
+      $("deviceName").setAttribute("aria-invalid", "true");
+      $("deviceNameHint").textContent = "측정 기기 이름을 입력하세요.";
+      $("deviceName").scrollIntoView({ block: "center" });
       $("deviceName").focus();
-      return alert("run", "error", "측정 기기 이름을 입력하세요 (결과 파일에 기록됩니다).");
+      return alert("run", "error", "측정 기기 이름을 입력하세요 (결과 파일에 기록됩니다).\n→ 3단계 ‘측정 기기 이름’ 칸에 모델명을 적고 다시 ‘측정 시작’을 누르세요.");
     }
     const plan = formSettings();
-    if (plan.error) return alert("run", "error", plan.error);
+    if (plan.error) return alert("run", "error", `${plan.error}\n→ 3단계 설정을 고친 뒤 다시 ‘측정 시작’을 누르세요.`);
     alert("run", "", "");
     alert("err", "", "");
     alert("dutwarn", app.dut.state === "configured" ? "" : "warn", app.dut.state === "configured" ? "" : app.mode === "sensor" ? "DUT가 열거되지 않았습니다. MOTION 시각(구동 → MOTION)만 기록되고 지연은 플래그 3이 됩니다." : "DUT가 열거되지 않았습니다. 결과는 모두 플래그 3(DUT 없음)이 됩니다.");
@@ -768,8 +772,19 @@
     for (const el of document.querySelectorAll("#setupCard input, #setupCard select")) el.disabled = lock || (el.id === "clickKey" && $("clickTarget").value !== "k");
     const pill = $("connPill");
     const kind = app.t ? (app.t.kind === "mock" ? "mock" : "on") : "off";
-    pill.dataset.kind = L === "off" ? "off" : kind;
+    pill.dataset.kind = L === "off" ? "off" : L === "connected" ? kind : "busy";
     pill.textContent = { off: "연결 안 됨", connecting: "연결 중…", disconnecting: "연결 해제 중…", connected: kind === "mock" ? "가상 보드 연결됨" : "보드 연결됨" }[L];
+    // why a control is off, next to it (title for hover, inline text where there is room)
+    const blocked = startBlockedReason();
+    $("startBtn").title = connected && p === "idle" ? blocked : busy ? "측정이 끝나거나 정지한 뒤에 시작할 수 있습니다." : blocked;
+    $("pollWhy").textContent = !connected ? "" : busy ? "" : !P.hasPollrate(app.board.fw) && app.board.fw ? noPollrateNote() : app.dut.state !== "configured" ? "DUT가 준비되어야 잴 수 있습니다." : blocked;
+    $("lockHint").hidden = !busy;
+    $("resetSettings").disabled = lock;
+    const dock = $("runDock");
+    dock.dataset.busy = String(busy);
+    dock.dataset.tone = connected && (p === "unconfirmed" || (p === "idle" && app.boardRun)) ? "error" : connected && p === "idle" && blocked ? "warn" : "";
+    renderStatus();
+    renderSteps();
     $("runState").textContent = !connected
       ? { off: "보드를 연결하세요.", connecting: "연결 중…", disconnecting: "연결 해제 중 (STOP 확인 대기)…" }[L]
       : {
@@ -780,6 +795,57 @@
           unconfirmed: "STOP 확인 없음: 보드가 아직 움직일 수 있습니다. 다시 중지하세요.",
           polling: "리포트 간격 측정 중: 마우스를 계속 움직이세요 (최대 8초)…",
         }[p];
+  }
+
+  // header chips: firmware, DUT and guard at a glance (details stay in cards 1 and 2)
+  function chip(id, kind, text, title) {
+    const el = $(id);
+    el.dataset.kind = kind;
+    el.lastElementChild.textContent = text;
+    el.title = title;
+  }
+  function renderStatus() {
+    const on = !!app.t && app.link === "connected";
+    const b = app.board;
+    const d = app.dut;
+    if (!on) chip("chipFw", "off", "—", "펌웨어: 연결 후 확인");
+    else if (!b.fwCheck) chip("chipFw", "busy", "확인 중", "펌웨어 확인 중");
+    else chip("chipFw", b.fwCheck.ok ? "ok" : "error", b.fwCheck.fw ? b.fwCheck.fw.version : "응답 없음", b.fwCheck.message);
+    const dutText = { off: "호스트 꺼짐", idle: "없음", enum: "열거 중", configured: "준비됨", error: "열거 실패" };
+    if (!on) chip("chipDut", "off", "—", "DUT: 연결 후 확인");
+    else
+      chip(
+        "chipDut",
+        d.state === "configured" ? "ok" : d.state === "error" ? "error" : d.state === "enum" ? "busy" : "warn",
+        d.state === "configured" ? `${d.vid}:${d.pid}` : dutText[d.state] || d.state || "?",
+        d.state === "configured" ? `DUT 준비됨 · ${d.vid}:${d.pid} · ${d.speed}-speed` : "DUT가 J6에 꽂혀 열거되어야 지연을 잴 수 있습니다.",
+      );
+    if (!on) chip("chipGuard", "off", "—", "안전 가드: 연결 후 확인");
+    else chip("chipGuard", b.guardLatched ? "error" : "ok", b.guardLatched ? "래치됨" : "정상", b.guardLatched ? "안전 가드가 래치되어 측정을 막고 있습니다." : `안전 가드 정상 (최대 ${P.LIMITS.maxOnMs} ms)`);
+  }
+
+  function renderSteps() {
+    const busy = app.link === "connected" && app.phase !== "idle";
+    const s = app.session;
+    const st = UI.stepState({
+      link: app.link,
+      busy,
+      fwOk: !!(app.board.fwCheck && app.board.fwCheck.ok),
+      dutReady: app.dut.state === "configured",
+      nameSet: !!$("deviceName").value.trim(),
+      hasResults: !!(s && s.samples.length && s.end !== "running"),
+    });
+    for (const x of st.steps) {
+      const li = document.querySelector(`#steps li[data-step="${x.key}"]`);
+      li.dataset.state = x.state;
+      li.querySelector("small").textContent = x.hint;
+      const btn = li.querySelector("button");
+      if (x.state === "current") btn.setAttribute("aria-current", "step");
+      else btn.removeAttribute("aria-current");
+      btn.title = `${x.label}: ${x.hint}`;
+    }
+    const cards = { connect: "connCard", dut: "dutCard", setup: "setupCard", run: "runDock", result: "resultCard" };
+    for (const [k, id] of Object.entries(cards)) $(id).dataset.current = String(k === st.current && id !== "runDock");
   }
 
   function renderBoard() {
@@ -808,6 +874,57 @@
     });
   }
 
+  // elapsed / remaining under the progress bar (ticks once a second while a run is active)
+  function renderProgressTime() {
+    const s = app.session;
+    const el = $("progressTime");
+    if (!s) return void (el.textContent = "");
+    const count = s.settings.count;
+    const done = s.end === "done" ? count : Math.min(count, s.lastIndex || 0);
+    const startedMs = Date.parse(s.startedAt);
+    const nowMs = s.end === "running" ? Date.now() : Date.parse(s.finishedAt) || Date.now();
+    const pr = UI.progress({ count, done, startedMs, nowMs, cycleMs: s.settings.intervalMs });
+    el.textContent =
+      s.end === "running"
+        ? `경과 ${UI.formatDuration(pr.elapsedMs)} · 남은 시간 약 ${UI.formatDuration(pr.etaMs)} · ${pr.pct.toFixed(0)}%`
+        : `걸린 시간 ${UI.formatDuration(pr.elapsedMs)}`;
+  }
+  let tick = null;
+  function syncTicker() {
+    const want = !!(app.session && app.session.end === "running");
+    if (want && !tick) tick = setInterval(renderProgressTime, 1000);
+    else if (!want && tick) {
+      clearInterval(tick);
+      tick = null;
+    }
+  }
+
+  // planned run time shown under the settings (interval × count)
+  function renderEstimates() {
+    const est = (interval, count) => {
+      const i = Number($(interval).value);
+      const c = Number($(count).value);
+      return i > 0 && c > 0 ? `예상 소요 약 ${UI.formatDuration(i * c)} (간격 ${i} ms × ${c}회)` : "";
+    };
+    $("clickEst").textContent = est("clickInterval", "clickCount");
+    $("solEst").textContent = est("solInterval", "solCount");
+  }
+
+  // empty cards for the selected mode before the first run, so the result area keeps its shape when data arrives
+  function placeholderSeries() {
+    const css = getComputedStyle(document.documentElement);
+    const c = (v) => css.getPropertyValue(v).trim();
+    return app.mode === "sensor"
+      ? [
+          { key: "latency", label: "MOTION → HID 리포트 (지연)", color: c("--press"), basis: "", values: [], total: 0, eff: true },
+          { key: "motion", label: "솔레노이드 구동 → MOTION", color: c("--release"), basis: "", values: [], total: 0 },
+        ]
+      : [
+          { key: "press", label: "누름 (press)", color: c("--press"), basis: "", values: [], total: 0, eff: true },
+          { key: "release", label: "뗌 (release)", color: c("--release"), basis: "", values: [], total: 0, eff: true },
+        ];
+  }
+
   // series of the session: { key, label, color, basis, values }
   function seriesList(s) {
     if (!s) return [];
@@ -833,12 +950,17 @@
 
   function render() {
     const s = app.session;
+    syncTicker();
     // progress
     const count = s ? s.settings.count : 0;
     const shown = s ? Math.min(count, s.end === "done" ? count : s.lastIndex || 0) : 0;
     $("progressBar").style.width = count ? `${(100 * shown) / count}%` : "0";
+    $("progress").setAttribute("aria-valuenow", String(count ? Math.round((100 * shown) / count) : 0));
     const endText = { done: "완료 (DONE)", stopped: "중지됨 (STOPPED)", incomplete: "중단됨", running: "" };
     $("progressText").textContent = s ? `${shown} / ${count} 회 · 결과 ${s.samples.length}줄${endText[s.end] ? ` · ${endText[s.end]}` : ""}` : "0 / 0";
+    $("runDock").dataset.end = s ? s.end : "";
+    renderProgressTime();
+    $("sampleCount").textContent = s ? `(${s.samples.length}줄)` : "";
     // meta
     if (s) {
       const set = s.settings;
@@ -849,6 +971,9 @@
     const busy = app.phase === "running" || app.phase === "configuring" || app.phase === "stopping" || app.phase === "unconfirmed" || app.phase === "polling";
     $("exportCsv").disabled = !has || busy;
     $("exportJson").disabled = !has || busy;
+    const exportWhy = !has ? "측정 결과가 생기면 저장할 수 있습니다." : busy ? "측정이 끝나거나 정지한 뒤에 저장할 수 있습니다." : "";
+    $("exportCsv").title = exportWhy || "결과를 CSV로 저장 (엑셀에서 열림)";
+    $("exportJson").title = exportWhy || "결과를 JSON으로 저장 (설정·통계·샘플 전체)";
     $("dbSave").disabled = !U.enabled;
     $("dbSave").title = U.enabled ? "" : U.reason;
     $("dbNote").textContent = U.enabled ? "" : U.reason;
@@ -906,28 +1031,48 @@
     box.appendChild(card);
   }
 
-  // 실 폴링레이트: 1e6 / (√12 · σ) from this series' valid latencies, with the mean and std it came from, T_eff, the
-  // p1–p99 range cross-check (small) and the caveat. The headline polling number of a result.
+  // 실 폴링레이트: 1e6 / (√12 · σ) from this series' valid latencies. The card leads with three numbers (평균, 표준편차,
+  // 실 폴링레이트); the formula line stays visible, the p1–p99 cross-check, the caveat and the full table sit behind
+  // an expander (its open state survives the re-render on every result line).
   const EFF_NOTE = "지연 표준편차로 추정한 값이며, 스위치 디바운스·센서 프레임 등 다른 흔들림이 섞이면 실제보다 낮게 나옴.";
-  function effBlock(e, st) {
-    const box = document.createElement("div");
-    box.className = "eff";
-    box.dataset.eff = "block";
-    box.innerHTML = `<div class="eff-head"><span class="eff-label">실 폴링레이트</span><span class="eff-hz" data-eff="hz"></span></div><div class="eff-detail" data-eff="detail"></div><div class="eff-range" data-eff="range"></div><p class="eff-note" data-eff="note"></p>`;
-    const few = e.count < S.EFF_MIN_COUNT;
-    box.querySelector('[data-eff="hz"]').textContent = e.ok ? `${fmt(e.hz, 1)} Hz` : few ? "표본 부족" : "—";
-    box.querySelector('[data-eff="detail"]').textContent = e.ok
-      ? `평균 ${fmt(st.mean, 1)} µs · 표준편차 ${fmt(e.stdUs, 1)} µs → T_eff = √12·σ = ${fmt(e.tEffUs, 1)} µs`
-      : few
-        ? `유효 표본 ${e.count}개 (${S.EFF_MIN_COUNT}개 이상 필요)`
-        : e.reason;
-    box.querySelector('[data-eff="range"]').textContent = e.ok && e.rangeHz ? `범위 기준 (p1–p99 ${fmt(e.rangeUs, 1)} µs): ${fmt(e.rangeHz, 0)} Hz` : "";
-    box.querySelector('[data-eff="note"]').textContent = EFF_NOTE;
-    return box;
+  const openDetails = new Set();
+  function keyTile(label, value, cls = "", attrs = {}) {
+    const d = document.createElement("div");
+    d.className = `keynum ${cls}`.trim();
+    const k = document.createElement("span");
+    k.className = "k";
+    k.textContent = label;
+    const v = document.createElement("span");
+    v.className = "v";
+    v.textContent = value;
+    for (const [a, x] of Object.entries(attrs)) v.setAttribute(a, x);
+    d.append(k, v);
+    return d;
+  }
+  function moreBox(key, summary) {
+    const det = document.createElement("details");
+    det.dataset.open = key;
+    det.open = openDetails.has(key);
+    det.addEventListener("toggle", () => (det.open ? openDetails.add(key) : openDetails.delete(key)));
+    const sm = document.createElement("summary");
+    sm.textContent = summary;
+    det.appendChild(sm);
+    return det;
   }
 
+  // what the cards / table were last built from: STATUS lines re-render every 2 s, but the cards only change
+  // with the data, so they keep their DOM (keyboard focus on an expander, text selection) in between
+  const built = { stats: null, table: null };
+  const sameBuild = (k, v) => {
+    const prev = built[k];
+    built[k] = v;
+    return !!prev && Object.keys(v).every((x) => prev[x] === v[x]);
+  };
+
   function renderStats(s) {
-    const list = seriesList(s);
+    if (sameBuild("stats", { s, n: s ? s.samples.length : 0, end: s ? s.end : "", series: app.series, mode: app.mode })) return;
+    const placeholder = !s;
+    const list = placeholder ? placeholderSeries() : seriesList(s);
     const box = $("stats");
     box.textContent = "";
     for (const sr of list) {
@@ -935,13 +1080,49 @@
       const card = document.createElement("div");
       card.className = "stat-card";
       card.dataset.series = sr.key;
+      if (placeholder) card.dataset.empty = "true";
       const excluded = sr.total - st.count;
-      card.innerHTML = `<h3><i></i><span class="t"></span></h3><div class="basis"></div><div class="big"></div><table><tbody></tbody></table>`;
-      card.querySelector("i").style.background = sr.color;
+      card.innerHTML = `<h3><i></i><span class="t"></span></h3><div class="basis"></div>`;
       card.querySelector(".t").textContent = sr.label;
-      card.querySelector(".basis").textContent = `기준: ${sr.basis}`;
-      card.querySelector(".big").textContent = st.count ? `${fmt(st.median, 1)} µs` : "—";
-      if (sr.eff) card.querySelector(".big").after(effBlock(S.effectivePolling(sr.values), st));
+      card.querySelector(".basis").textContent = placeholder ? "측정하면 여기에 평균·표준편차·실 폴링레이트가 나옵니다." : `기준: ${sr.basis}`;
+      const keys = document.createElement("div");
+      keys.className = "keynums";
+      keys.append(keyTile("평균", st.count ? `${fmt(st.mean, 1)} µs` : "—", "", { "data-key": "mean" }), keyTile("표준편차", st.count > 1 ? `${fmt(st.std, 1)} µs` : "—", "", { "data-key": "std" }));
+      const more = moreBox(`stats-${sr.key}`, "상세 통계 (최소·중앙값·p95·p99·최대)");
+      if (sr.eff) {
+        const e = S.effectivePolling(sr.values);
+        const few = e.count < S.EFF_MIN_COUNT;
+        const eff = document.createElement("div");
+        eff.className = "eff";
+        eff.dataset.eff = "block";
+        keys.appendChild(keyTile("실 폴링레이트", placeholder ? "—" : e.ok ? `${fmt(e.hz, 1)} Hz` : few ? "표본 부족" : "—", "eff-key", { "data-eff": "hz", class: "v eff-hz" }));
+        eff.appendChild(keys);
+        const detail = document.createElement("div");
+        detail.className = "eff-detail";
+        detail.dataset.eff = "detail";
+        detail.textContent = placeholder
+          ? `실 폴링레이트 = 1e6 / (√12·σ), 유효 표본 ${S.EFF_MIN_COUNT}개 이상일 때 계산합니다.`
+          : e.ok
+            ? `평균 ${fmt(st.mean, 1)} µs · 표준편차 ${fmt(e.stdUs, 1)} µs → T_eff = √12·σ = ${fmt(e.tEffUs, 1)} µs`
+            : few
+              ? `유효 표본 ${e.count}개 (${S.EFF_MIN_COUNT}개 이상 필요)`
+              : e.reason;
+        eff.appendChild(detail);
+        const range = document.createElement("div");
+        range.className = "eff-range";
+        range.dataset.eff = "range";
+        range.textContent = e.ok && e.rangeHz ? `범위 기준 (p1–p99 ${fmt(e.rangeUs, 1)} µs): ${fmt(e.rangeHz, 0)} Hz` : "";
+        const note = document.createElement("p");
+        note.className = "eff-note";
+        note.dataset.eff = "note";
+        note.textContent = EFF_NOTE;
+        eff.appendChild(more);
+        more.append(range, note);
+        card.appendChild(eff);
+      } else {
+        keys.appendChild(keyTile("중앙값", st.count ? `${fmt(st.median, 1)} µs` : "—", "", { "data-key": "median" }));
+        card.append(keys, more);
+      }
       const rows = [
         ["개수", st.count ? `${st.count}${excluded ? ` (제외 ${excluded})` : ""}` : `0${excluded ? ` (제외 ${excluded})` : ""}`],
         ["최소", `${fmt(st.min, 1)} µs`],
@@ -952,7 +1133,9 @@
         ["최대", `${fmt(st.max, 1)} µs`],
         ["표준편차", `${fmt(st.std, 1)} µs`],
       ];
-      const tb = card.querySelector("tbody");
+      const table = document.createElement("table");
+      const tb = document.createElement("tbody");
+      table.appendChild(tb);
       for (const [k, v] of rows) {
         const tr = document.createElement("tr");
         tr.innerHTML = "<td></td><td></td>";
@@ -961,7 +1144,13 @@
         tr.dataset.stat = k;
         tb.appendChild(tr);
       }
+      more.appendChild(table);
       box.appendChild(card);
+    }
+    if (placeholder) {
+      $("histSeries").textContent = "";
+      app.series = null;
+      return drawHistogram(null);
     }
     // histogram series buttons
     const seg = $("histSeries");
@@ -975,6 +1164,8 @@
       b.addEventListener("click", () => {
         app.series = sr.key;
         renderStats(app.session);
+        const again = $("histSeries").querySelector(`button[data-series="${sr.key}"]`);
+        if (again) again.focus(); // the buttons were rebuilt: keep keyboard focus on the chosen one
       });
       seg.appendChild(b);
     }
@@ -982,6 +1173,7 @@
   }
 
   function drawHistogram(sr) {
+    lastHist = sr;
     const cv = $("hist");
     const dpr = window.devicePixelRatio || 1;
     const w = cv.clientWidth || 600;
@@ -997,40 +1189,99 @@
     g.font = "12px system-ui, sans-serif";
     if (!sr || !sr.values.length) {
       g.fillStyle = muted;
-      g.fillText("표시할 값이 없습니다.", 12, h / 2);
+      g.textAlign = "center";
+      g.fillText(sr ? "아직 유효한 지연값이 없습니다." : "측정을 시작하면 지연 분포가 여기에 그려집니다.", w / 2, h / 2);
+      $("hist").setAttribute("aria-label", "지연 히스토그램 (값 없음)");
       return;
     }
     const hist = S.histogram(sr.values);
-    const pad = { l: 40, r: 18, t: 10, b: 40 };
+    const text = css.getPropertyValue("--text").trim();
+    const card = css.getPropertyValue("--card").trim();
+    const pad = { l: 56, r: 18, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
     const maxC = Math.max(...hist.counts);
     const bw = pw / hist.counts.length;
-    g.strokeStyle = line;
-    g.fillStyle = muted;
-    g.beginPath();
-    g.moveTo(pad.l, pad.t);
-    g.lineTo(pad.l, pad.t + ph);
-    g.lineTo(pad.l + pw, pad.t + ph);
-    g.stroke();
+    // y: nice count ticks with light gridlines
+    const yStep = S.niceStep(Math.max(1, maxC / 4));
+    const yMax = Math.max(yStep, Math.ceil(maxC / yStep) * yStep);
+    const y = (c) => pad.t + ph - (c / yMax) * ph;
     g.textAlign = "right";
-    g.fillText(String(maxC), pad.l - 6, pad.t + 10);
-    g.fillText("0", pad.l - 6, pad.t + ph);
+    g.textBaseline = "middle";
+    for (let c = 0; c <= yMax + 1e-9; c += yStep) {
+      g.strokeStyle = line;
+      g.globalAlpha = c ? 0.6 : 1;
+      g.beginPath();
+      g.moveTo(pad.l, Math.round(y(c)) + 0.5);
+      g.lineTo(pad.l + pw, Math.round(y(c)) + 0.5);
+      g.stroke();
+      g.globalAlpha = 1;
+      g.fillStyle = muted;
+      g.fillText(fmt(c, 0), pad.l - 6, y(c));
+    }
+    g.textBaseline = "alphabetic";
     g.fillStyle = sr.color;
     hist.counts.forEach((c, i) => {
-      const bh = maxC ? (c / maxC) * ph : 0;
+      const bh = (c / yMax) * ph;
       g.fillRect(pad.l + i * bw + 1, pad.t + ph - bh, Math.max(1, bw - 2), bh);
     });
+    // x: bin edges in µs
     g.fillStyle = muted;
     g.textAlign = "center";
     const ticks = Math.min(hist.counts.length, Math.max(2, Math.floor(pw / 80)));
     const step = Math.ceil(hist.counts.length / ticks);
     for (let i = 0; i <= hist.counts.length; i += step) g.fillText(fmt(hist.start + i * hist.width, hist.width < 1 ? 2 : 0), pad.l + i * bw, pad.t + ph + 16);
-    g.fillText(`${sr.label} (µs) · 개수 ${sr.values.length}`, pad.l + pw / 2, pad.t + ph + 34);
+    // mean and median markers
+    const st = S.summarize(sr.values);
+    const span = hist.counts.length * hist.width;
+    const xOf = (v) => pad.l + ((v - hist.start) / span) * pw;
+    // mean (dashed) and median (dotted): lines in the plot, values in a legend at the top right
+    const marks = [[st.mean, "평균", [6, 4]], [st.median, "중앙값", [1.5, 3]]].filter((m) => Number.isFinite(m[0]));
+    g.strokeStyle = text;
+    g.lineWidth = 1.5;
+    for (const [v, , dash] of marks) {
+      const x = Math.round(xOf(v)) + 0.5;
+      g.setLineDash(dash);
+      g.beginPath();
+      g.moveTo(x, pad.t);
+      g.lineTo(x, pad.t + ph);
+      g.stroke();
+    }
+    g.textAlign = "left";
+    let lx = pad.l + pw;
+    for (const [v, label, dash] of marks.slice().reverse()) {
+      const t = `${label} ${fmt(v, 1)} µs`;
+      const tw = g.measureText(t).width;
+      lx -= tw;
+      g.fillStyle = card;
+      g.fillRect(lx - 26, pad.t - 12, tw + 30, 16);
+      g.fillStyle = text;
+      g.fillText(t, lx, pad.t);
+      g.setLineDash(dash);
+      g.beginPath();
+      g.moveTo(lx - 22, pad.t - 4);
+      g.lineTo(lx - 4, pad.t - 4);
+      g.stroke();
+      lx -= 40;
+    }
+    g.setLineDash([]);
+    g.lineWidth = 1;
+    // axis titles with units
+    g.fillStyle = muted;
+    g.textAlign = "center";
+    g.fillText(`${sr.label} (µs) · 유효 표본 ${sr.values.length}개 · 구간 폭 ${fmt(hist.width, hist.width < 1 ? 2 : 0)} µs`, pad.l + pw / 2, pad.t + ph + 36);
+    g.save();
+    g.translate(14, pad.t + ph / 2);
+    g.rotate(-Math.PI / 2);
+    g.fillText("횟수", 0, 0);
+    g.restore();
+    $("hist").setAttribute("aria-label", `${sr.label} 지연 히스토그램: 유효 표본 ${sr.values.length}개, 평균 ${fmt(st.mean, 1)} µs, 중앙값 ${fmt(st.median, 1)} µs`);
   }
 
+  let lastHist = null;
   const ROW_CAP = 1000;
   function renderTable(s) {
+    if (sameBuild("table", { s, n: s ? s.samples.length : 0, mode: app.mode })) return;
     const head = $("sampleHead");
     const body = $("sampleRows");
     const sensor = s ? s.settings.mode === "sensor" : app.mode === "sensor";
@@ -1075,11 +1326,55 @@
   // ------------------------------------------------------------ form
   function setMode(mode) {
     app.mode = mode;
-    $("tabClick").setAttribute("aria-selected", String(mode === "click"));
-    $("tabSensor").setAttribute("aria-selected", String(mode === "sensor"));
+    for (const [id, m] of [["tabClick", "click"], ["tabSensor", "sensor"]]) {
+      $(id).setAttribute("aria-selected", String(mode === m));
+      $(id).tabIndex = mode === m ? 0 : -1; // roving tabindex: arrow keys move between the tabs
+    }
     $("clickForm").hidden = mode !== "click";
     $("sensorForm").hidden = mode !== "sensor";
-    if (!app.session) renderTable(null);
+    if (!app.session) {
+      renderTable(null);
+      renderStats(null);
+    }
+  }
+
+  // ------------------------------------------------------------ remembered settings (this browser only)
+  const DEFAULTS = {};
+  function fieldValue(id) {
+    const el = $(id);
+    return el.type === "checkbox" ? String(el.checked) : String(el.value);
+  }
+  function setFieldValue(id, v) {
+    const el = $(id);
+    if (el.type === "checkbox") el.checked = v === "true";
+    else if (el.tagName === "SELECT" && ![...el.options].some((o) => o.value === v)) return;
+    else el.value = v;
+  }
+  function saveSettings() {
+    const fields = {};
+    for (const id of Object.keys(UI.FIELDS)) fields[id] = fieldValue(id);
+    try {
+      localStorage.setItem(UI.SETTINGS_KEY, UI.serializeSettings(app.mode, fields));
+    } catch (_) { /* storage blocked */ }
+  }
+  function loadSettings() {
+    let text = null;
+    try {
+      text = localStorage.getItem(UI.SETTINGS_KEY);
+    } catch (_) { /* storage blocked */ }
+    const st = UI.parseSettings(text);
+    for (const [id, v] of Object.entries(st.fields)) setFieldValue(id, v);
+    return st.mode;
+  }
+  function resetSettings() {
+    for (const [id, v] of Object.entries(DEFAULTS)) setFieldValue(id, v);
+    try {
+      localStorage.removeItem(UI.SETTINGS_KEY);
+    } catch (_) { /* storage blocked */ }
+    syncControls();
+    renderEstimates();
+    alert("settings", "info", "설정을 기본값으로 되돌렸습니다 (횟수 1010회).");
+    setTimeout(() => alert("settings", "", ""), 4000);
   }
 
   function init() {
@@ -1090,10 +1385,35 @@
       o.textContent = label;
       sel.appendChild(o);
     }
+    for (const id of Object.keys(UI.FIELDS)) DEFAULTS[id] = fieldValue(id);
+    const savedMode = loadSettings();
     sel.addEventListener("change", syncControls);
     $("clickWiring").addEventListener("change", () => $("jp6Note").classList.toggle("warn", true));
-    $("tabClick").addEventListener("click", () => setMode("click"));
-    $("tabSensor").addEventListener("click", () => setMode("sensor"));
+    $("tabClick").addEventListener("click", () => {
+      setMode("click");
+      saveSettings();
+    });
+    $("tabSensor").addEventListener("click", () => {
+      setMode("sensor");
+      saveSettings();
+    });
+    $("setupCard").querySelector('[role="tablist"]').addEventListener("keydown", (ev) => {
+      const tabs = [$("tabClick"), $("tabSensor")];
+      const i = tabs.indexOf(document.activeElement);
+      if (i < 0) return;
+      const next = { ArrowRight: (i + 1) % 2, ArrowLeft: (i + 1) % 2, Home: 0, End: 1 }[ev.key];
+      if (next === undefined || tabs[next].disabled) return;
+      ev.preventDefault();
+      tabs[next].focus();
+      tabs[next].click();
+    });
+    for (const id of Object.keys(UI.FIELDS))
+      $(id).addEventListener("change", () => {
+        saveSettings();
+        renderEstimates();
+      });
+    for (const id of ["clickInterval", "clickCount", "solInterval", "solCount"]) $(id).addEventListener("input", renderEstimates);
+    $("resetSettings").addEventListener("click", resetSettings);
     $("connectBtn").addEventListener("click", connect);
     $("disconnectBtn").addEventListener("click", disconnect);
     $("startBtn").addEventListener("click", start);
@@ -1111,12 +1431,59 @@
     $("deviceName").addEventListener("change", () => {
       try { localStorage.setItem("itlubs-bench.deviceName", $("deviceName").value.trim()); } catch (_) { /* storage blocked */ }
     });
+    $("deviceName").addEventListener("input", () => {
+      if ($("deviceName").value.trim()) {
+        $("deviceName").removeAttribute("aria-invalid");
+        $("deviceNameHint").textContent = "";
+        alert("run", "", "");
+      }
+      renderSteps();
+    });
+    // step bar: jump to the section of that step
+    for (const btn of document.querySelectorAll("#steps button"))
+      btn.addEventListener("click", () => {
+        const target = $(btn.dataset.target);
+        const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        target.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+        // always the section heading, never a button: for the dock that is #runTitle, so a held Enter on the step
+        // cannot carry over to Start; Start needs its own Tab + activation
+        const heading = target.querySelector("h2");
+        if (heading) {
+          heading.tabIndex = -1;
+          heading.focus({ preventScroll: true });
+        }
+      });
+    // a held Enter/Space (key repeat) never activates a button: every click needs its own key press
+    document.addEventListener(
+      "keydown",
+      (ev) => {
+        if (ev.repeat && (ev.key === "Enter" || ev.key === " ") && ev.target instanceof Element && ev.target.closest("button, [role=tab]")) ev.preventDefault();
+      },
+      true,
+    );
+    // Esc = the Stop button: same enabled check, same stop() path. Not gated on the local phase/boardRun, which can
+    // be stale (a lost RUN reply); STOP is always harmless.
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || $("stopBtn").disabled) return;
+      ev.preventDefault();
+      stop();
+    });
     if (!("serial" in navigator)) {
       $("useMock").checked = true;
       $("connHint").textContent = "이 브라우저는 Web Serial을 지원하지 않습니다 (Chrome·Edge 데스크톱 필요). 가상 보드로만 시험할 수 있습니다.";
     }
-    window.addEventListener("resize", () => scheduleRender());
-    setMode("click");
+    // resize: only the canvas depends on the width; the cards keep their DOM (focus, open expanders)
+    let resizePending = false;
+    window.addEventListener("resize", () => {
+      if (resizePending) return;
+      resizePending = true;
+      requestAnimationFrame(() => {
+        resizePending = false;
+        drawHistogram(lastHist);
+      });
+    });
+    setMode(savedMode);
+    renderEstimates();
     setPhase("idle");
   }
 
