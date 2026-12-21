@@ -185,7 +185,7 @@
       if (cmd === "STATUS") return this.emit(this.state());
       if (cmd === "SOLRUN" || cmd === "EMRUN") {
         const iv = atol(a1), du = atol(a2), n = atol(a3);
-        if (iv <= 0 || du <= 0 || du >= iv || du > MAX_ON_MS - GUARD_MARGIN_MS || n <= 0 || n > 100000) return this.emit(`ERR;cmd=${cmd};reason=args`);
+        if (iv <= 0 || iv > 60000 || du <= 0 || du >= iv || du > MAX_ON_MS - GUARD_MARGIN_MS || n <= 0 || n > 100000) return this.emit(`ERR;cmd=${cmd};reason=args`);
         return this.startSensor(iv, du, n);
       }
       if (cmd === "CLICKCH") {

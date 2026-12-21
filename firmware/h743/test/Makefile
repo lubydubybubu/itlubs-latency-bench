@@ -23,12 +23,17 @@
 #                  busy, held while a run is active, OFF, STOP discards
 #   test_dutrate   src/dutrate.c: DUTRATE lines of several interfaces stay pending while the
 #                  CDC is busy and go out round-robin as it frees (no interface starves)
+#   test_stim      src/stim.c: STIM parsing and clamping to the guard limits, unbiased range
+#                  draws, seed replay, A/B randomized block pairs (ctl.c side of STIM runs:
+#                  test_ctl stim)
+#   test_rngseed   src/rngseed.c on a simulated H7 RNG: seed/clock fault -> bounded fallback,
+#                  latched SEIS/CEIS cleared and recovery sequence run, then a healthy seed
 # Run: make -C firmware/h743/test
 CC ?= cc
 CFLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
-CTL_SRC = ../src/ctl.c ../src/cmdq.c ../src/match.c ../src/hidparse.c ../src/loop.c
-CTL_H = ../include/ctl.h ../include/cmdq.h ../include/events.h ../include/match.h ../include/hidparse.h ../include/loop.h
-test: test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_dutrate
+CTL_SRC = ../src/ctl.c ../src/cmdq.c ../src/match.c ../src/hidparse.c ../src/loop.c ../src/stim.c
+CTL_H = ../include/ctl.h ../include/cmdq.h ../include/events.h ../include/match.h ../include/hidparse.h ../include/loop.h ../include/stim.h
+test: test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_dutrate test_stim test_rngseed
 	./test_ctl
 	./test_guard
 	./test_hidparse
@@ -36,6 +41,8 @@ test: test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_
 	./test_usbh
 	./test_pollrate
 	./test_dutrate
+	./test_stim
+	./test_rngseed
 test_ctl: test_ctl.c $(CTL_SRC) $(CTL_H)
 	$(CC) $(CFLAGS) -DCTL_TEST_HOOKS -I../include -o $@ test_ctl.c $(CTL_SRC)
 GUARD_SRC ?= ../src/guard.c
@@ -52,6 +59,10 @@ test_pollrate: test_pollrate.c ../src/pollrate.c ../include/pollrate.h ../includ
 	$(CC) $(CFLAGS) -I../include -o $@ test_pollrate.c ../src/pollrate.c
 test_dutrate: test_dutrate.c ../src/dutrate.c ../include/dutrate.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_dutrate.c ../src/dutrate.c
+test_stim: test_stim.c ../src/stim.c ../include/stim.h ../include/ctl.h
+	$(CC) $(CFLAGS) -I../include -o $@ test_stim.c ../src/stim.c
+test_rngseed: test_rngseed.c ../src/rngseed.c ../include/rngseed.h
+	$(CC) $(CFLAGS) -I../include -o $@ test_rngseed.c ../src/rngseed.c
 clean:
-	rm -f test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_dutrate
+	rm -f test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_dutrate test_stim test_rngseed
 .PHONY: test clean

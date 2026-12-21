@@ -5,3 +5,5 @@ test_match
 test_usbh
 test_pollrate
 test_dutrate
+test_stim
+test_rngseed

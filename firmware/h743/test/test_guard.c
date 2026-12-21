@@ -393,6 +393,7 @@ int port_write(const char *s, uint16_t n)
 }
 void port_stop_board(void) {}
 int port_dut_ready(void) { return 1; }
+uint32_t port_rng_seed(int *hw) { *hw = 1; return 0x1234abcdu; }
 uint64_t port_closer(int on) { (void)on; return tb_now(); }
 void port_command(char *cmd, char *a1, char *a2, char *a3)
 {

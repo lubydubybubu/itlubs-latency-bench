@@ -10,7 +10,9 @@
  *   CLOSE | OPEN | PULSE <ms>                      the closer (J7 "클릭·키 직결") by hand
  *   SOLRUN <interval_ms> <duration_ms> <count>     sensor jig run (mouse-move-latch): the
  *                                                  solenoid pushes the plate; EMRUN = alias;
- *                                                  duration <= 498 ms (hardware guard, guard.c)
+ *                                                  commanded duration <= 498 ms (hardware cutoff
+ *                                                  duration + 2 ms <= 500 ms, guard.c),
+ *                                                  interval <= 60000 ms (0.11.3; as CLICKRUN)
  *   EMOUT FWD | REV | OFF                          EM OUT H-bridge by hand (use unknown)
  *   CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]
  *                                                  set up the closer for click/key runs: target
@@ -21,6 +23,21 @@
  *                                                  closer on -> SENSE edge to the closed level ->
  *                                                  first report with the target down; closer off
  *                                                  -> edge to the open level -> ... up
+ *   STIM [OFF | FIXED | RAND <iv_min_ms> <iv_max_ms> <hold_min_ms> <hold_max_ms> [seed]
+ *        | AB|ABX <block> <iv_min_ms> <iv_max_ms> <hold_min_ms> <hold_max_ms> [seed]]
+ *                                                  stimulus timing of the NEXT CLICKRUN / SOLRUN
+ *                                                  (one-shot; STOP disarms; refused during a run;
+ *                                                  no argument prints what is armed). RAND: every
+ *                                                  cycle draws interval, hold (us resolution) and
+ *                                                  a 0..999 us phase; AB: blocks of <block> cycles,
+ *                                                  blocks 2p, 2p+1 = one A and one B in a random
+ *                                                  order per pair; A = the run's interval/hold with
+ *                                                  a random 0..999 us phase (ABX: phase 0, exact
+ *                                                  legacy pattern), B = RAND (STIMULUS.md). Ranges
+ *                                                  and block are clamped to the limits (hold <=
+ *                                                  498 ms, interval_min > hold_max, interval <=
+ *                                                  60000 ms, block <= 100000). Seed: hardware RNG unless
+ *                                                  given (decimal or 0x hex). stim.h
  *   DUTPOLL BINTERVAL | FRAME                      poll like a PC (default) or every (micro)frame
  *   RPTLOG ON | OFF                                print DUT reports (debug): a line is printed only
  *                                                  when the CDC is free, else skipped and counted
@@ -51,12 +68,23 @@
  *   POLLRATE;state=<armed|dumping|idle>;n=<n>      POLLRATE replies
  *   PRD;i=<first index>;d=<ticks>,<ticks>,...      captured report intervals (timer ticks, tb_hz), 20 per line
  *   POLLRATE;state=done;n=;want=;skipped=;if=;tb_hz=   end of the interval dump
- *   RES;<index>,<latency_us>,<flag>;motion_us=<f>;total_us=<f>;drive=<sense|cmd>;drive_us=<f>
- *   RES;<index>,<latency_us>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>
+ *   RES;<index>,<latency_us>,<flag>;motion_us=<f>;total_us=<f>;drive=<sense|cmd>;drive_us=<f>;<cycle>
+ *   RES;<index>,<latency_us>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>;<cycle>
+ *     <cycle> = stim=<fixed|rand>;blk=<n>;iv_us=<n>;hold_us=<n>;phase_us=<n>;dt_us=<f>   (0.11.3+)
+ *                                                  this cycle's plan (interval, commanded hold, phase
+ *                                                  before the next cycle, A/B block) and the measured
+ *                                                  actuator-on to actuator-on time since the previous
+ *                                                  cycle (-1 on the first)
  *                                                  flags: 0 ok, 1 no onset edge, 2 no report, 3 no DUT,
  *                                                  4 report lost, 5 target already in that state
  *   CLICKCH;target=<b1|k4..|off>;wiring=<gnd|vcc|matrix>;onset=<sense|act>
- *   DONE;count=<n>;capture=board-host
+ *   RUN;...;capture=board-host;stim=fixed | ;stim=<rand|ab|abx>;seed=0x<8 hex>;seed_src=<hw|tim|cmd>;block=;
+ *        iv_min_ms=;iv_max_ms=;hold_min_ms=;hold_max_ms=;phase_max_us=999;clamped=<0|1>     (0.11.3+)
+ *   DONE;count=<n>;capture=board-host;stim=<fixed|rand|ab|abx>[;seed=0x<8 hex>]
+ *   STIM;mode=fixed | STIM;mode=<rand|ab|abx>;block=;iv_min_ms=;iv_max_ms=;hold_min_ms=;hold_max_ms=;
+ *        phase_max_us=999;seed=<0x..|hw>;clamped=<0|1>    STIM reply (ERR;cmd=STIM;reason=args|busy;
+ *                                                  ERR;cmd=CLICKRUN|SOLRUN;reason=hold: AB/ABX with a
+ *                                                  base hold over 498 ms)
  *   STOPPED                                        STOP acknowledgement (retried until sent)
  *   STATE;...   ERR;...                            ERR;cmd=RX;reason=overflow;dropped=<n>
  *                                                  ERR;cmd=GUARD;reason=<pulse|max_on>;trips=<n>
@@ -82,9 +110,10 @@
 #include "usbd_cdc.h"
 #include "usbd_core.h"
 #include "usbd_desc.h"
+#include "rngseed.h"
 #include "usbh.h"
 
-#define FW_VERSION "0.11.2"
+#define FW_VERSION "0.11.3"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 
@@ -123,6 +152,37 @@ static uint64_t closer(int on)
 }
 
 uint64_t port_closer(int on) { return closer(on); }
+
+/* ------------------------------------------------------------ seed (STIM, stim.h) */
+/* Hardware RNG (kernel clock: RCC D2CCIP2R RNGSEL reset value = HSI48, on
+ * since clock_config), with the RM0433 error recovery (rngseed.c: latched
+ * SEIS / CEIS cleared, pipeline flushed, RNG restarted) before each of at
+ * most RNGSEED_TRIES attempts of ~1 ms. If none gives a word, TIM2, SysTick
+ * and the 96-bit UID are mixed together (still different per run; *hw = 0
+ * says so in the RUN line). */
+static uint32_t rng_rd(int reg) { return reg == RNGSEED_CR ? RNG->CR : reg == RNGSEED_SR ? RNG->SR : RNG->DR; }
+static void rng_wr(int reg, uint32_t v)
+{
+    if (reg == RNGSEED_CR) RNG->CR = v;
+    else if (reg == RNGSEED_SR) RNG->SR = v;
+}
+
+uint32_t port_rng_seed(int *hw)
+{
+    const struct rngseed_port p = {rng_rd, rng_wr, tb_now, ms_to_ticks(1)};
+    __HAL_RCC_RNG_CLK_ENABLE();
+    uint32_t v;
+    *hw = rngseed_hw(&p, &v);
+    if (*hw) return v;
+    uint32_t x = (uint32_t)tb_now() ^ SysTick->VAL ^ *(const volatile uint32_t *)UID_BASE ^
+                 (*(const volatile uint32_t *)(UID_BASE + 4u) << 7) ^ (*(const volatile uint32_t *)(UID_BASE + 8u) << 13);
+    for (int i = 0; i < 4; i++) { /* xorshift32 rounds */
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+    }
+    return x ? x : 0x6d2b79f5u;
+}
 
 /* ------------------------------------------------------------ DUT host (usbh.c) */
 static int rpt_log;

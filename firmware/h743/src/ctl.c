@@ -9,6 +9,7 @@
 
 #include "cmdq.h"
 #include "match.h"
+#include "stim.h"
 #include "timebase.h"
 
 /* Host test: lets the test deliver USB bytes ("the ISR") at every point
@@ -79,7 +80,16 @@ static struct {
     /* click/key: closer state and phase of the current cycle */
     int closer_on, phase, onset_act;
     uint64_t t_act;
+    /* stimulus timing (stim.h): this cycle's plan, previous actuator-on */
+    struct stim st;
+    struct stim_cycle cyc;
+    uint64_t t_on_prev, dt;
+    int have_dt, seed_hw;
 } run;
+
+/* STIM armed for the next CLICKRUN / SOLRUN (one-shot: used and cleared by
+ * that run, cleared by STOP). Default: the legacy fixed pattern. */
+static struct stim_cfg stim_armed;
 
 /* Click/key configuration (CLICKCH), kept across runs. */
 static struct click_cfg cfg;
@@ -94,12 +104,16 @@ static void sol_drive(int on)
     e.ch = (uint8_t)(run.index > 255 ? 255 : run.index);
     e.level = (uint8_t)on;
     uint32_t s = port_irq_save();
-    e.t = tb_now();
+    /* On: timestamped before the pin goes high (the on time is never
+     * under-counted). Off: timestamped after the pins went low, so whatever
+     * the writes take never counts towards the off gap that follows. */
+    if (on) e.t = tb_now();
     /* Hardware cutoff armed before the pin goes high: it forces every
      * actuator off duration + margin later whatever the main loop does. */
     if (on) port_guard_pulse(guard_us(run.duration));
     port_sol(on);
     port_marker(on);
+    if (!on) e.t = tb_now();
     port_irq_restore(s);
     run.sol_on = on;
     if (on) {
@@ -131,6 +145,73 @@ static void actuators_off(void)
 
 static uint64_t t_drive(void) { return run.have_sense ? run.t_sense : run.t_cmd; }
 
+static uint64_t us_to_ticks(uint32_t us) { return (uint64_t)us * (TB_HZ / 1000000u); }
+
+/* Plan the next cycle (stim.h) before its actuator goes on: hold, and the
+ * off gap that follows it (interval - hold + phase). Done in 64-bit ticks.
+ * The solenoid's commanded limits are enforced here whatever the plan says
+ * (stim.c and the command checks already keep plans inside them): commanded
+ * hold <= 498 ms, off gap >= CTL_MIN_OFF_US measured from the moment the pin
+ * actually went low (sol_drive), so the commanded duty never exceeds 498/499.
+ * The physical on time is bounded separately by the hardware pulse cutoff
+ * (guard_us: hold + 2 ms, at most 500 ms): a poll that comes late can keep
+ * the pin high past the commanded hold, never past that cutoff, and a pulse
+ * the cutoff ends is a guard trip (ERR;cmd=GUARD, run stopped). */
+static void cycle_plan(void)
+{
+    stim_next(&run.st, run.index, &run.cyc);
+    uint64_t hold = us_to_ticks(run.cyc.hold_us);
+    uint64_t span = us_to_ticks(run.cyc.iv_us) + us_to_ticks(run.cyc.phase_us);
+    if (run.kind == RUN_SENSOR && hold > ms_to_ticks(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS))
+        hold = ms_to_ticks(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS);
+    run.duration = hold;
+    run.gap = span > hold ? span - hold : 0;
+    if (run.kind == RUN_SENSOR && run.gap < us_to_ticks(CTL_MIN_OFF_US)) run.gap = us_to_ticks(CTL_MIN_OFF_US);
+}
+
+/* After the actuator went on at t: actual on-to-on interval since the last cycle. */
+static void cycle_on(uint64_t t)
+{
+    run.have_dt = run.t_on_prev != 0;
+    run.dt = run.have_dt ? t - run.t_on_prev : 0;
+    run.t_on_prev = t;
+}
+
+/* RES fields shared by both run kinds (appended after the existing ones):
+ * stim = how this cycle was timed, blk = A/B block, iv_us / hold_us /
+ * phase_us = the plan, dt_us = measured actuator-on to actuator-on since the
+ * previous cycle (-1 on the first). */
+static const char *res_cycle(char *b, int n)
+{
+    snprintf(b, (size_t)n, ";stim=%s;blk=%lu;iv_us=%lu;hold_us=%lu;phase_us=%lu;dt_us=%.3f",
+             run.cyc.rnd ? "rand" : "fixed", (unsigned long)run.cyc.blk, (unsigned long)run.cyc.iv_us,
+             (unsigned long)run.cyc.hold_us, (unsigned long)run.cyc.phase_us, run.have_dt ? tb_us(run.dt) : -1.0);
+    return b;
+}
+
+/* RUN / DONE suffix: mode, and for rand/ab the seed and the (clamped) ranges. */
+static const char *stim_run_fields(char *b, int n, int full)
+{
+    const struct stim_cfg *c = &run.st.c;
+    if (c->mode == STIM_FIXED) snprintf(b, (size_t)n, ";stim=fixed");
+    else if (!full) snprintf(b, (size_t)n, ";stim=%s;seed=0x%08lx", stim_mode_name(c->mode), (unsigned long)c->seed);
+    else
+        snprintf(b, (size_t)n,
+                 ";stim=%s;seed=0x%08lx;seed_src=%s;block=%lu;iv_min_ms=%lu;iv_max_ms=%lu;hold_min_ms=%lu;"
+                 "hold_max_ms=%lu;phase_max_us=%u;clamped=%u",
+                 stim_mode_name(c->mode), (unsigned long)c->seed, c->seed_given ? "cmd" : run.seed_hw ? "hw" : "tim",
+                 (unsigned long)c->block, (unsigned long)c->iv_min_ms, (unsigned long)c->iv_max_ms,
+                 (unsigned long)c->hold_min_ms, (unsigned long)c->hold_max_ms, STIM_PHASE_MAX_US, c->clamped);
+    return b;
+}
+
+static void run_done(void)
+{
+    char sb[64];
+    run.active = 0;
+    out("DONE;count=%lu;capture=board-host" "%s", (unsigned long)run.count, stim_run_fields(sb, sizeof sb, 0));
+}
+
 /* Result flags (match.h): 0 = report captured, 1 = no onset edge (MOTION /
  * SENSE), 2 = onset but no matching report, 3 = no DUT configured, 4 = a
  * report may have been lost, 5 = target already in that state at the onset.
@@ -153,8 +234,10 @@ static void sensor_result(void)
     double latency = flag == 0 ? tb_us(r.t_report - r.t_onset) : 0.0;
     double total = flag == 0 ? tb_us(r.t_report - t0) : -1.0;
     double drive = run.have_sense ? tb_us(run.t_sense - run.t_cmd) : -1.0;
-    out("RES;%lu,%ld,%d;motion_us=%.3f;total_us=%.3f;drive=%s;drive_us=%.3f", (unsigned long)run.index,
-        (long)(latency + 0.5), flag, motion, total, run.have_sense ? "sense" : "cmd", drive);
+    char cb[112];
+    /* the existing format literal, then the cycle fields (web tests grep the former) */
+    out("RES;%lu,%ld,%d;motion_us=%.3f;total_us=%.3f;drive=%s;drive_us=%.3f" "%s", (unsigned long)run.index,
+        (long)(latency + 0.5), flag, motion, total, run.have_sense ? "sense" : "cmd", drive, res_cycle(cb, sizeof cb));
 }
 
 static int target_down(const struct hid_state *s)
@@ -187,9 +270,10 @@ static void click_result(void)
     double latency = flag == 0 ? tb_us(r.t_report - r.t_onset) : 0.0;
     double onset = r.have_onset ? tb_us(r.t_onset - run.t_act) : -1.0;
     double total = flag == 0 ? tb_us(r.t_report - run.t_act) : -1.0;
-    out("RES;%lu,%ld,%d;edge=%s;onset=%s;onset_us=%.3f;total_us=%.3f;target=%c%u", (unsigned long)run.index,
+    char cb[112];
+    out("RES;%lu,%ld,%d;edge=%s;onset=%s;onset_us=%.3f;total_us=%.3f;target=%c%u" "%s", (unsigned long)run.index,
         (long)(latency + 0.5), flag, run.phase == PH_PRESS ? "press" : "release", run.onset_act ? "act" : "sense",
-        onset, total, cfg.kind, cfg.target);
+        onset, total, cfg.kind, cfg.target, res_cycle(cb, sizeof cb));
 }
 
 static void window_open(uint64_t t, int stateful, int cond_now)
@@ -197,6 +281,19 @@ static void window_open(uint64_t t, int stateful, int cond_now)
     run.waiting = 1;
     run.no_dut = !port_dut_ready();
     lm_open(&run.m, t, stateful, cond_now);
+}
+
+/* Take the armed STIM (one-shot) into the run: seed, schedule, first start. */
+static void stim_take(uint32_t interval_ms, uint32_t duration_ms)
+{
+    struct stim_cfg c = stim_armed;
+    memset(&stim_armed, 0, sizeof(stim_armed));
+    uint32_t seed = c.seed;
+    int hw = 0;
+    if (c.mode != STIM_FIXED && !c.seed_given) seed = port_rng_seed(&hw);
+    stim_start(&run.st, &c, interval_ms, duration_ms, seed);
+    run.seed_hw = hw;
+    run.next_on = tb_now() + ms_to_ticks(10) + us_to_ticks(run.st.phase0_us);
 }
 
 static void run_start(uint32_t interval_ms, uint32_t duration_ms, uint32_t count)
@@ -209,10 +306,11 @@ static void run_start(uint32_t interval_ms, uint32_t duration_ms, uint32_t count
     run.duration = ms_to_ticks(duration_ms);
     run.gap = run.interval - run.duration;
     run.count = count;
-    run.next_on = tb_now() + ms_to_ticks(10);
+    stim_take(interval_ms, duration_ms);
     run.active = 1;
-    out("RUN;mode=mouse-move-latch;actuator=solenoid;interval_ms=%lu;duration_ms=%lu;count=%lu;capture=board-host",
-        (unsigned long)interval_ms, (unsigned long)duration_ms, (unsigned long)count);
+    char sb[200];
+    out("RUN;mode=mouse-move-latch;actuator=solenoid;interval_ms=%lu;duration_ms=%lu;count=%lu;capture=board-host%s",
+        (unsigned long)interval_ms, (unsigned long)duration_ms, (unsigned long)count, stim_run_fields(sb, sizeof sb, 1));
 }
 
 static const char *const wiring_name[] = {"gnd", "vcc", "matrix"};
@@ -227,12 +325,13 @@ static void click_start(uint32_t interval_ms, uint32_t hold_ms, uint32_t count)
     run.duration = ms_to_ticks(hold_ms);
     run.gap = run.interval - run.duration;
     run.count = count;
-    run.next_on = tb_now() + ms_to_ticks(10);
+    stim_take(interval_ms, hold_ms);
     run.active = 1;
+    char sb[200];
     out("RUN;mode=%s;actuator=closer;interval_ms=%lu;duration_ms=%lu;count=%lu;target=%c%u;wiring=%s;onset=%s;"
-        "capture=board-host",
+        "capture=board-host%s",
         cfg.kind == 'k' ? "key" : "click", (unsigned long)interval_ms, (unsigned long)hold_ms, (unsigned long)count,
-        cfg.kind, cfg.target, wiring_name[cfg.wiring], cfg.act ? "act" : "sense");
+        cfg.kind, cfg.target, wiring_name[cfg.wiring], cfg.act ? "act" : "sense", stim_run_fields(sb, sizeof sb, 1));
 }
 
 /* Click/key run: each cycle closes the closer (press window) for `duration`,
@@ -262,13 +361,14 @@ static void click_poll(uint64_t now)
     if (now < run.next_on) return;
     if (run.waiting) click_result(); /* release window timed out */
     if (run.index >= run.count) {
-        run.active = 0;
-        out("DONE;count=%lu;capture=board-host", (unsigned long)run.count);
+        run_done();
         return;
     }
     if (run.index > 0 && now < run.off_done + run.gap) return;
     run.index++;
+    cycle_plan(); /* this cycle's hold and the gap after it */
     run.t_act = port_closer(1);
+    cycle_on(run.t_act);
     run.closer_on = 1;
     run.off_at = run.t_act + run.duration; /* from the actual close */
     run.phase = PH_PRESS;
@@ -296,16 +396,19 @@ void ctl_poll(uint64_t now)
     if (now < run.next_on) return;
     if (run.waiting) sensor_result(); /* window timed out: flag 1, 2, 3 or 4 */
     if (run.index >= run.count) {
-        run.active = 0;
-        out("DONE;count=%lu;capture=board-host", (unsigned long)run.count);
+        run_done();
         return;
     }
     if (run.index > 0 && now < run.off_done + run.gap) return;
     run.index++;
     run.have_sense = 0;
+    cycle_plan(); /* run.duration (guard cutoff, off edge) and the gap after it */
     sol_drive(1);
+    cycle_on(run.t_cmd);
     window_open(run.t_cmd, 0, 0);
-    run.next_on += run.interval;
+    /* schedule from the nominal start (legacy: + interval); fixed cycles
+     * have iv = interval, phase = 0 */
+    run.next_on += us_to_ticks(run.cyc.iv_us) + us_to_ticks(run.cyc.phase_us);
 }
 
 static void matched(void)
@@ -364,6 +467,7 @@ static void ctl_stop(void)
     run.active = 0;
     run.waiting = 0;
     run.closer_on = 0; /* port_stop_board opens the closer */
+    memset(&stim_armed, 0, sizeof(stim_armed)); /* STOP also disarms STIM */
     actuators_off();
     port_stop_board();
     stop_ack_pending = 1;
@@ -389,19 +493,45 @@ static int click_cfg_parse(struct click_cfg *c, const char *tg, const char *wiri
     return 0;
 }
 
+static void stim_reply(const struct stim_cfg *c)
+{
+    if (c->mode == STIM_FIXED) {
+        out("STIM;mode=fixed");
+        return;
+    }
+    char sd[16];
+    if (c->seed_given) snprintf(sd, sizeof sd, "0x%08lx", (unsigned long)c->seed);
+    else snprintf(sd, sizeof sd, "hw");
+    out("STIM;mode=%s;block=%lu;iv_min_ms=%lu;iv_max_ms=%lu;hold_min_ms=%lu;hold_max_ms=%lu;phase_max_us=%u;seed=%s;"
+        "clamped=%u",
+        stim_mode_name(c->mode), (unsigned long)c->block, (unsigned long)c->iv_min_ms, (unsigned long)c->iv_max_ms,
+        (unsigned long)c->hold_min_ms, (unsigned long)c->hold_max_ms, STIM_PHASE_MAX_US, sd, c->clamped);
+}
+
+/* AB runs the A blocks with the run's own interval/hold: they must meet the
+ * same limits as the random ranges (hold <= 498 ms under the guard). */
+static int stim_base_ok(long du)
+{
+    return (stim_armed.mode != STIM_AB && stim_armed.mode != STIM_ABX) || du <= (long)STIM_HOLD_MAX_MS;
+}
+
+#define CMD_ARGS 9
 static void command(char *s)
 {
+    char *av[CMD_ARGS + 1] = {0};
+    int ac = 0;
     char *cmd = strtok(s, " ");
-    char *a1 = strtok(NULL, " ");
-    char *a2 = strtok(NULL, " ");
-    char *a3 = strtok(NULL, " ");
-    char *a4 = strtok(NULL, " ");
+    for (char *t; ac < CMD_ARGS + 1 && (t = strtok(NULL, " ")); ac++) av[ac] = t;
+    char *a1 = av[0], *a2 = av[1], *a3 = av[2], *a4 = av[3];
     if (!cmd) return;
     /* EMRUN: alias kept for older web pages; the jig is driven by the solenoid */
     if (!strcmp(cmd, "SOLRUN") || !strcmp(cmd, "EMRUN")) {
         long iv = a1 ? atol(a1) : 0, du = a2 ? atol(a2) : 0, n = a3 ? atol(a3) : 0;
-        if (iv <= 0 || du <= 0 || du >= iv || du > (long)(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS) || n <= 0 || n > 100000)
+        if (iv <= 0 || iv > (long)CTL_MAX_INTERVAL_MS || du <= 0 || du >= iv ||
+            du > (long)(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS) || n <= 0 || n > 100000)
             out("ERR;cmd=%s;reason=args", cmd);
+        else if (!stim_base_ok(du))
+            out("ERR;cmd=%s;reason=hold", cmd);
         else
             run_start((uint32_t)iv, (uint32_t)du, (uint32_t)n);
     } else if (!strcmp(cmd, "CLICKCH")) {
@@ -422,12 +552,27 @@ static void command(char *s)
     } else if (!strcmp(cmd, "CLICKRUN")) {
         /* CLICKRUN <interval_ms> <hold_ms> <count>   target and wiring set up by CLICKCH */
         long iv = a1 ? atol(a1) : 0, du = a2 ? atol(a2) : 0, n = a3 ? atol(a3) : 0;
-        if (iv <= 0 || iv > 60000 || du <= 0 || du >= iv || n <= 0 || n > 100000 || a4)
+        if (iv <= 0 || iv > (long)CTL_MAX_INTERVAL_MS || du <= 0 || du >= iv || n <= 0 || n > 100000 || a4)
             out("ERR;cmd=CLICKRUN;reason=args");
         else if (!cfg.kind)
             out("ERR;cmd=CLICKRUN;reason=unconfigured");
+        else if (!stim_base_ok(du))
+            out("ERR;cmd=CLICKRUN;reason=hold");
         else
             click_start((uint32_t)iv, (uint32_t)du, (uint32_t)n);
+    } else if (!strcmp(cmd, "STIM")) {
+        /* STIM [OFF | FIXED | RAND <iv_min> <iv_max> <hold_min> <hold_max> [seed]
+         *       | AB|ABX <block> <iv_min> <iv_max> <hold_min> <hold_max> [seed]]
+         * arms the stimulus timing of the next CLICKRUN / SOLRUN (stim.h);
+         * no argument: print what is armed */
+        struct stim_cfg c;
+        if (!a1) stim_reply(&stim_armed);
+        else if (stim_parse(&c, ac, av) < 0) out("ERR;cmd=STIM;reason=args");
+        else if (run.active) out("ERR;cmd=STIM;reason=busy");
+        else {
+            stim_armed = c;
+            stim_reply(&c);
+        }
     } else if (!strcmp(cmd, "EMOUT")) { /* EM OUT H-bridge, manual (use on the jig unknown) */
         int in1 = a1 && !strcmp(a1, "FWD"), in2 = a1 && !strcmp(a1, "REV");
         if (!in1 && !in2 && !(a1 && !strcmp(a1, "OFF"))) {
@@ -481,6 +626,7 @@ void ctl_reset(void)
 {
     memset(&run, 0, sizeof(run));
     memset(&cfg, 0, sizeof(cfg));
+    memset(&stim_armed, 0, sizeof(stim_armed));
     memset(&dut_last, 0, sizeof(dut_last));
     stop_ack_pending = 0;
     rx_dropped_reported = 0;

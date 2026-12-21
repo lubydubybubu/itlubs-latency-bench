@@ -28,12 +28,17 @@ void port_command(char *cmd, char *a1, char *a2, char *a3); /* every other comma
 void port_guard_pulse(uint32_t us);
 #define CTL_GUARD_MARGIN_MS 2u /* cutoff = commanded pulse width + this */
 #define CTL_MAX_ON_MS 500u     /* absolute limit for any continuous on period */
+#define CTL_MAX_INTERVAL_MS 60000u /* SOLRUN / CLICKRUN interval limit (plans are 32-bit us) */
+#define CTL_MIN_OFF_US 1000u   /* every solenoid off gap, whatever the plan says */
 uint64_t tb_now(void);
 void ev_push(const struct event *e);
 int port_dut_ready(void);          /* DUT enumerated and its HID endpoints polled */
 /* The closer (CTRL1, J7 "클릭·키 직결") on/off; returns the command timestamp
  * (taken with the pin write in one critical section, like the solenoid gate). */
 uint64_t port_closer(int on);
+/* 32-bit seed for a randomized run (STIM, stim.h): the STM32H7 hardware RNG;
+ * *hw = 0 when it failed and the seed was mixed from TIM2 and the UID. */
+uint32_t port_rng_seed(int *hw);
 
 /* ---- click/key channel (CLICKCH): one closer since board v0.9 ---- */
 /* How the closer's leads sit on the DUT switch (A = SENSE node = the

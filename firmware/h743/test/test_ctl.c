@@ -21,7 +21,7 @@
  * level in test_guard.c.)
  *
  *   ./test_ctl                 all cases
- *   ./test_ctl legacy|astra|sweep|guard|dut|drain|click   one group */
+ *   ./test_ctl legacy|astra|sweep|guard|dut|drain|click|state|stim   one group */
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -147,12 +147,23 @@ static void set_time(uint64_t t)
     now_t = t;
 }
 
-void port_sol(int on) { pin_set(P_SOL, on, now_t); }
+static uint64_t sol_off_write; /* ticks a port_sol(0) write takes; the pin is low at its end */
+void port_sol(int on)
+{
+    if (!on && pin_sol) now_t += sol_off_write;
+    pin_set(P_SOL, on, now_t);
+}
 void port_em(int in1, int in2) { pin_set(P_EM1, in1, now_t), pin_set(P_EM2, in2, now_t); }
 void port_marker(int on) { pin_set(P_MARKER, on, now_t); }
 void port_stop_board(void) { closers_open_calls++; }
 int dut_ready = 1;
 int port_dut_ready(void) { return dut_ready; }
+static uint32_t rng_next = 0xc0ffee01u; /* port_rng_seed: what the "hardware RNG" returns next */
+uint32_t port_rng_seed(int *hw)
+{
+    *hw = 1;
+    return rng_next;
+}
 int closer_state;
 uint64_t port_closer(int on)
 {
@@ -202,6 +213,10 @@ int port_write(const char *s, uint16_t n)
         const char *iv = strstr(line, ";interval_ms=");
         cur_duration = ms_to_ticks((uint32_t)atol(du + 13));
         cur_gap = ms_to_ticks((uint32_t)atol(iv + 13)) - cur_duration;
+        /* STIM rand/ab: the longest hold the run may command, minimum off 1 ms */
+        const char *hm = strstr(line, ";hold_max_ms=");
+        if (hm && ms_to_ticks((uint32_t)atol(hm + 13)) > cur_duration) cur_duration = ms_to_ticks((uint32_t)atol(hm + 13));
+        if (hm) cur_gap = ms_to_ticks(1);
         sol_last_off = 0; /* a new run: the gap rule starts again */
     }
     if (strlen(log_buf) + strlen(line) + 2 < sizeof log_buf) {
@@ -261,6 +276,7 @@ static void reset(void)
     isr_mode = ISR_NONE;
     ev_n = 0;
     closer_state = 0;
+    sol_off_write = 0;
 }
 
 static void drain(void)
@@ -485,7 +501,7 @@ static int legacy(void)
     struct hid_state st = {0};
     struct dut_report rp = {.t = t_cmd + 200 + 2000000 + 300000, .motion = 1, .dx = 3, .state = &st}; /* +1.5 ms */
     ctl_report(&rp);
-    assert(strstr(log_buf, "RES;1,1500,0;motion_us=10000.000;total_us=11500.000;drive=sense;drive_us=1.000|"));
+    assert(strstr(log_buf, "RES;1,1500,0;motion_us=10000.000;total_us=11500.000;drive=sense;drive_us=1.000;stim=fixed;"));
     n++;
 
     return n;
@@ -767,7 +783,7 @@ static int dut_cases(void)
     EXPECT("CLICKCH;target=b1;wiring=gnd;onset=sense|");
     feed("CLICKRUN 100 40 2\r\n");
     loop_pass();
-    EXPECT("RUN;mode=click;actuator=closer;interval_ms=100;duration_ms=40;count=2;target=b1;wiring=gnd;onset=sense;capture=board-host|");
+    EXPECT("RUN;mode=click;actuator=closer;interval_ms=100;duration_ms=40;count=2;target=b1;wiring=gnd;onset=sense;capture=board-host;stim=fixed|");
     advance_ms(10);
     loop_pass();
     if (closer_state != 1) fail("dut click", "closer not on");
@@ -776,14 +792,14 @@ static int dut_cases(void)
     edge(EV_SENSE, 0, 1, t_on + 2 * US);   /* switch node closes */
     report(t_on + 100 * US, 0, -1, 1, 0);  /* motion only, button up */
     report(t_on + 702 * US, 1, -1, 0, 0);  /* button 1 down */
-    EXPECT("RES;1,700,0;edge=press;onset=sense;onset_us=2.000;total_us=702.000;target=b1|");
+    EXPECT("RES;1,700,0;edge=press;onset=sense;onset_us=2.000;total_us=702.000;target=b1;stim=fixed;");
     advance_ms(40);
     loop_pass();
     if (closer_state != 0) fail("dut click", "closer not off");
     uint64_t t_off = now_t;
     edge(EV_SENSE, 0, 0, t_off + 3 * US);
     report(t_off + 253 * US, 0, -1, 0, 0);
-    EXPECT("RES;1,250,0;edge=release;onset=sense;onset_us=3.000;total_us=253.000;target=b1|");
+    EXPECT("RES;1,250,0;edge=release;onset=sense;onset_us=3.000;total_us=253.000;target=b1;stim=fixed;");
     /* cycle 2: no SENSE edge on press (flag 1); release window: the button
      * was never reported down, so it is already up at the onset (flag 5) */
     advance_ms(60);
@@ -791,12 +807,12 @@ static int dut_cases(void)
     report(now_t + 500 * US, 0, -1, 1, 0);
     advance_ms(40);
     loop_pass();
-    EXPECT("RES;2,0,1;edge=press;onset=sense;onset_us=-1.000;total_us=-1.000;target=b1|");
+    EXPECT("RES;2,0,1;edge=press;onset=sense;onset_us=-1.000;total_us=-1.000;target=b1;stim=fixed;");
     edge(EV_SENSE, 0, 0, now_t + 3 * US);
     advance_ms(60);
     loop_pass();
     EXPECT("RES;2,0,5;edge=release;");
-    EXPECT("DONE;count=2;capture=board-host|");
+    EXPECT("DONE;count=2;capture=board-host;stim=fixed|");
     if (ctl_run_active()) fail("dut click", "run still active");
     n++;
 
@@ -813,14 +829,14 @@ static int dut_cases(void)
     t_on = now_t;
     report(t_on + 400 * US, 0, 5, 0, 0);   /* another key */
     report(t_on + 1000 * US, 0, 4, 0, 0);
-    EXPECT("RES;1,1000,0;edge=press;onset=act;onset_us=0.000;total_us=1000.000;target=k4|");
+    EXPECT("RES;1,1000,0;edge=press;onset=act;onset_us=0.000;total_us=1000.000;target=k4;stim=fixed;");
     advance_ms(20);
     loop_pass();
     t_off = now_t;
     /* release: no report within the window -> flag 2 (timeout) */
     advance_ms(30);
     loop_pass();
-    EXPECT("RES;1,0,2;edge=release;onset=act;onset_us=0.000;total_us=-1.000;target=k4|");
+    EXPECT("RES;1,0,2;edge=release;onset=act;onset_us=0.000;total_us=-1.000;target=k4;stim=fixed;");
     n++;
 
     /* press report lost (gap) between onset and the match: flag 4 */
@@ -850,7 +866,7 @@ static int dut_cases(void)
     edge(EV_MOTION, 0, 1, t_cmd + 10000 * US);
     advance_ms(300);
     loop_pass();
-    EXPECT("RES;1,0,3;motion_us=10000.000;total_us=-1.000;drive=cmd;drive_us=-1.000|");
+    EXPECT("RES;1,0,3;motion_us=10000.000;total_us=-1.000;drive=cmd;drive_us=-1.000;stim=fixed;");
     dut_ready = 1;
     n++;
 
@@ -880,7 +896,7 @@ static int dut_cases(void)
     report(t_cmd + 9000 * US, 0, -1, 1, 0);
     report(t_cmd + 11000 * US, 0, -1, 1, 0);
     edge(EV_MOTION, 0, 1, t_cmd + 10000 * US);
-    EXPECT("RES;1,1000,0;motion_us=10000.000;total_us=11000.000;drive=cmd;drive_us=-1.000|");
+    EXPECT("RES;1,1000,0;motion_us=10000.000;total_us=11000.000;drive=cmd;drive_us=-1.000;stim=fixed;");
     n++;
 
     /* arguments */
@@ -1002,7 +1018,7 @@ static int drain_cases(void)
         q_edge(EV_SENSE, 0, 0, t_on + 40000 * US + 3 * US); /* release edge: after the press window */
         advance_ms(40); /* main loop late: the press window's end is due */
         main_pass();
-        EXPECT("RES;1,29998,0;edge=press;onset=sense;onset_us=2.000;total_us=30000.000;target=b1|");
+        EXPECT("RES;1,29998,0;edge=press;onset=sense;onset_us=2.000;total_us=30000.000;target=b1;stim=fixed;");
         if (strstr(log_buf, "RES;1,0,2;edge=press")) fail("drain", "press reported as timeout (burst %d)", burst);
         if (qev_t != 1 || qrp_t != qrp_h) fail("drain", "queue not drained up to now (burst %d)", burst);
         /* release: the edge stamped after `now` of the previous pass is taken now */
@@ -1101,7 +1117,7 @@ static int click_cases(void)
         reset();
         dev_reset();
         dut_ready = 1;
-        char line[32], want[128];
+        char line[32], want[192];
         snprintf(line, sizeof line, "CLICKCH b%d%s", tgt[c], c == 1 ? " gnd sense" : c == 2 ? " gnd" : "");
         cmd(line);
         snprintf(want, sizeof want, "CLICKCH;target=b%d;wiring=gnd;onset=sense|", tgt[c]);
@@ -1109,7 +1125,7 @@ static int click_cases(void)
         log_buf[0] = 0;
         cmd("CLICKRUN 20 8 2");
         snprintf(want, sizeof want, "RUN;mode=click;actuator=closer;interval_ms=20;duration_ms=8;count=2;target=b%d;"
-                 "wiring=gnd;onset=sense;capture=board-host|", tgt[c]);
+                 "wiring=gnd;onset=sense;capture=board-host;stim=fixed|", tgt[c]);
         EXPECT(want);
         uint8_t other = bit[(c + 1) & 3];
         for (int k = 0; k < 2; k++) {
@@ -1118,20 +1134,20 @@ static int click_cases(void)
             edge(EV_SENSE, 0, 1, t + 2 * US);
             RPT(0, t + 50 * US, 0, other, 0, 0);            /* another button down: no match */
             RPT(0, t + 402 * US + (uint64_t)k * US, 0, (uint8_t)(other | bit[c]), 0, 0);
-            snprintf(want, sizeof want, "RES;%d,%d,0;edge=press;onset=sense;onset_us=2.000;total_us=%d.000;target=b%d|",
+            snprintf(want, sizeof want, "RES;%d,%d,0;edge=press;onset=sense;onset_us=2.000;total_us=%d.000;target=b%d;stim=fixed;",
                      k + 1, 400 + k, 402 + k, tgt[c]);
             EXPECT(want);
             t = next_edge(&on);
             if (on) fail("click", "b%d cycle %d: expected release", tgt[c], k);
             edge(EV_SENSE, 0, 0, t + 3 * US);
             RPT(0, t + 203 * US, 0, other, 0, 0);           /* target up, the other still down */
-            snprintf(want, sizeof want, "RES;%d,200,0;edge=release;onset=sense;onset_us=3.000;total_us=203.000;target=b%d|",
+            snprintf(want, sizeof want, "RES;%d,200,0;edge=release;onset=sense;onset_us=3.000;total_us=203.000;target=b%d;stim=fixed;",
                      k + 1, tgt[c]);
             EXPECT(want);
             RPT(0, t + 300 * US, 0, 0, 0, 0);
         }
         next_edge(&on);
-        EXPECT("DONE;count=2;capture=board-host|");
+        EXPECT("DONE;count=2;capture=board-host;stim=fixed|");
         EXPECT_NOT("ch=");
         n++;
     }
@@ -1152,14 +1168,14 @@ static int click_cases(void)
     edge(EV_SENSE, 0, 0, t + 9 * US);
     edge(EV_SENSE, 0, 1, t + 12 * US);
     RPT(0, t + 505 * US, 0, 1, 0, 0);
-    EXPECT("RES;1,500,0;edge=press;onset=sense;onset_us=5.000;total_us=505.000;target=b1|");
+    EXPECT("RES;1,500,0;edge=press;onset=sense;onset_us=5.000;total_us=505.000;target=b1;stim=fixed;");
     t = next_edge(&on);
     edge(EV_SENSE, 0, 1, t + 1 * US);   /* glitch towards closed */
     edge(EV_SENSE, 0, 0, t + 4 * US);   /* real open */
     edge(EV_SENSE, 0, 1, t + 5 * US);
     edge(EV_SENSE, 0, 0, t + 8 * US);
     RPT(0, t + 304 * US, 0, 0, 0, 0);
-    EXPECT("RES;1,300,0;edge=release;onset=sense;onset_us=4.000;total_us=304.000;target=b1|");
+    EXPECT("RES;1,300,0;edge=release;onset=sense;onset_us=4.000;total_us=304.000;target=b1;stim=fixed;");
     n++;
 
     /* only wrong-direction edges in the window: no onset (flag 1); a
@@ -1173,7 +1189,7 @@ static int click_cases(void)
     edge(EV_SENSE, 0, 0, t + 1 * US);
     RPT(0, t + 300 * US, 0, 1, 0, 0);
     t = next_edge(&on);
-    EXPECT("RES;1,0,1;edge=press;onset=sense;onset_us=-1.000;total_us=-1.000;target=b1|");
+    EXPECT("RES;1,0,1;edge=press;onset=sense;onset_us=-1.000;total_us=-1.000;target=b1;stim=fixed;");
     n++;
 
     /* vcc wiring: closed = node high (level 0), open = node low (level 1) */
@@ -1215,12 +1231,12 @@ static int click_cases(void)
     edge(EV_SENSE, 0, 0, t + 1735 * US);
     RPT(0, t + 900 * US, 0, 0, 0, 0x05, 0x06, 0, 0, 0, 0);         /* B and C, not A */
     RPT(0, t + 1230 * US, 0, 0x02, 0, 0x05, 0x06, 0x04, 0, 0, 0);  /* A in slot 3, shift held */
-    EXPECT("RES;1,500,0;edge=press;onset=sense;onset_us=730.000;total_us=1230.000;target=k4|");
+    EXPECT("RES;1,500,0;edge=press;onset=sense;onset_us=730.000;total_us=1230.000;target=k4;stim=fixed;");
     t = next_edge(&on);
     edge(EV_SENSE, 0, 0, t + 100 * US);  /* the node: irrelevant for a matrix release */
     RPT(0, t + 400 * US, 0, 0, 0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01); /* ErrorRollOver: state held */
     RPT(0, t + 1800 * US, 0, 0, 0, 0x05, 0x06, 0, 0, 0, 0);        /* A gone, B/C still down */
-    EXPECT("RES;1,1800,0;edge=release;onset=act;onset_us=0.000;total_us=1800.000;target=k4|");
+    EXPECT("RES;1,1800,0;edge=release;onset=act;onset_us=0.000;total_us=1800.000;target=k4;stim=fixed;");
     EXPECT_NOT("RES;1,400,0;edge=release");
     RPT(0, t + 2000 * US, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     /* cycle 2: the key comes on the NKRO interface (report ID 4, bitmap
@@ -1228,10 +1244,10 @@ static int click_cases(void)
     t = next_edge(&on);
     edge(EV_SENSE, 0, 1, t + 200 * US);
     RPT(1, t + 600 * US, 0, 0x04, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    EXPECT("RES;2,400,0;edge=press;onset=sense;onset_us=200.000;total_us=600.000;target=k4|");
+    EXPECT("RES;2,400,0;edge=press;onset=sense;onset_us=200.000;total_us=600.000;target=k4;stim=fixed;");
     t = next_edge(&on);
     RPT(1, t + 700 * US, 0, 0x04, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    EXPECT("RES;2,700,0;edge=release;onset=act;onset_us=0.000;total_us=700.000;target=k4|");
+    EXPECT("RES;2,700,0;edge=release;onset=act;onset_us=0.000;total_us=700.000;target=k4;stim=fixed;");
     n++;
 
     /* NKRO Space (k0x2C) on a gnd-wired key, onset forced to act for both
@@ -1249,14 +1265,14 @@ static int click_cases(void)
     EXPECT("RES;1,0,4;edge=press;onset=act;");
     t = next_edge(&on);
     RPT(1, t + 300 * US, 0, 0x04, 0x00, 0, 0, 0, 0, 0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    EXPECT("RES;1,300,0;edge=release;onset=act;onset_us=0.000;total_us=300.000;target=k44|");
+    EXPECT("RES;1,300,0;edge=release;onset=act;onset_us=0.000;total_us=300.000;target=k44;stim=fixed;");
     ctl_dut_lost(now_t);               /* loss while idle between windows */
     t = next_edge(&on);
     RPT(1, t + 800 * US, 1, 0x04, 0x00, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0); /* gap on the match itself */
     EXPECT("RES;2,0,4;edge=press;");
     t = next_edge(&on);           /* release window: no report until it ends */
     next_edge(&on);
-    EXPECT("RES;2,0,2;edge=release;onset=act;onset_us=0.000;total_us=-1.000;target=k44|");
+    EXPECT("RES;2,0,2;edge=release;onset=act;onset_us=0.000;total_us=-1.000;target=k44;stim=fixed;");
     EXPECT("DONE;count=2;");
     n++;
 
@@ -1272,7 +1288,7 @@ static int click_cases(void)
     t = next_edge(&on);
     edge(EV_SENSE, 0, 1, t + 2 * US);
     t = next_edge(&on);
-    EXPECT("RES;1,0,2;edge=press;onset=sense;onset_us=2.000;total_us=-1.000;target=k5|");
+    EXPECT("RES;1,0,2;edge=press;onset=sense;onset_us=2.000;total_us=-1.000;target=k5;stim=fixed;");
     RPT(0, t + 50 * US, 0, 0, 0, 0x05, 0, 0, 0, 0, 0);            /* key down only now (late) */
     t = next_edge(&on);
     edge(EV_SENSE, 0, 1, t + 2 * US);
@@ -1311,7 +1327,7 @@ static int click_cases(void)
     }
     EXPECT_NOT("edge=release");         /* not timed out at the nominal 20 ms */
     RPT(0, t_open + 11000 * US, 0, 0, 0, 0);
-    EXPECT("RES;1,11000,0;edge=release;onset=act;onset_us=0.000;total_us=11000.000;target=b1|");
+    EXPECT("RES;1,11000,0;edge=release;onset=act;onset_us=0.000;total_us=11000.000;target=b1;stim=fixed;");
     t = next_edge(&on);
     if (!on || t < t_open + 12000 * US) fail("click slip", "next close %.3f ms after the open, gap 12 ms", tms(t - t_open));
     if (t > t_open + 12100 * US) fail("click slip", "next close late: %.3f ms after the open", tms(t - t_open));
@@ -1393,6 +1409,415 @@ static int state_cases(void)
     return 2;
 }
 
+/* ------------------------------------------------------------ STIM (stim.c through ctl.c)
+ * RUN/DONE echo mode and seed, each RES carries its cycle's plan, the
+ * actuator really follows the plan (hold, interval + phase), the guard and
+ * the off gap hold for every random cycle, AB blocks, one-shot arming, STOP
+ * disarms, busy, argument errors. */
+static uint32_t res_field(const char *res, const char *key)
+{
+    const char *p = strstr(res, key);
+    if (!p) fail("stim", "no %s in %.200s", key, res);
+    return (uint32_t)strtoul(p + strlen(key), NULL, 10);
+}
+
+/* Run the armed sensor run to the end in step_us steps and record every
+ * solenoid on/off edge (us resolution). Returns the number of pulses. */
+#define TRACE_MAX 8
+static uint64_t tr_on[TRACE_MAX], tr_off[TRACE_MAX];
+static int sol_trace(uint32_t step_us)
+{
+    int k = 0, prev = pin_sol;
+    while (ctl_run_active() || pin_sol) {
+        set_time(now_t + (uint64_t)step_us * US);
+        loop_pass();
+        if (pin_sol != prev) {
+            if (pin_sol && k < TRACE_MAX) tr_on[k] = now_t;
+            if (!pin_sol && k < TRACE_MAX) tr_off[k++] = now_t;
+            prev = pin_sol;
+        }
+    }
+    return k;
+}
+
+/* Review fixes (0.11.3): interval limits (no 32-bit us wrap, fixed and ABX
+ * separately), the reviewer's huge iv_min case at us resolution, firmware-
+ * side minimum off gap, block-only clamp flag, STOP while a RAND pulse is on. */
+static int stim_limits(void)
+{
+    int n = 0, k;
+
+    /* fixed: SOLRUN over the interval limit is refused (it used to wrap to
+     * 498.704 ms, 704 us off); CLICKRUN keeps its limit */
+    static const char *const too_long[] = {"SOLRUN 4295466 498 2", "SOLRUN 60001 498 2", "EMRUN 4295466 498 2",
+                                           "SOLRUN 4294967295 10 2"};
+    for (unsigned i = 0; i < sizeof too_long / sizeof too_long[0]; i++) {
+        reset();
+        log_buf[0] = 0;
+        cmd(too_long[i]);
+        if (!strstr(log_buf, "reason=args|") || ctl_run_active() || pin_sol)
+            fail("stim limits", "%s accepted: %s", too_long[i], log_buf);
+        n++;
+    }
+    reset();
+    cmd("CLICKCH b1");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 4295466 498 2");
+    EXPECT("ERR;cmd=CLICKRUN;reason=args|");
+    /* ABX (A = the exact fixed pattern): also refused over the limit */
+    reset();
+    cmd("STIM ABX 1 60 80 10 20 3");
+    log_buf[0] = 0;
+    cmd("SOLRUN 4295466 498 2");
+    EXPECT("ERR;cmd=SOLRUN;reason=args|");
+    n += 2;
+
+    /* fixed at the limit: 60 s interval, 498 ms on, off 59.502 s (us resolution) */
+    reset();
+    log_buf[0] = 0;
+    cmd("SOLRUN 60000 498 2");
+    EXPECT("interval_ms=60000;duration_ms=498;count=2;capture=board-host;stim=fixed|");
+    k = sol_trace(50);
+    if (k != 2 || tr_off[0] - tr_on[0] > 498000ull * US + 50 * US || tr_on[1] - tr_off[0] < 59502000ull * US ||
+        tr_on[1] - tr_on[0] < 60000000ull * US || tr_on[1] - tr_on[0] > 60000000ull * US + 100 * US)
+        fail("stim limits", "fixed 60000/498: %d pulses, on %.3f ms off %.3f ms", k, tms(tr_off[0] - tr_on[0]),
+             tms(tr_on[1] - tr_off[0]));
+    EXPECT(";stim=fixed;blk=0;iv_us=60000000;hold_us=498000;phase_us=0;dt_us=-1.000|");
+    EXPECT(";iv_us=60000000;hold_us=498000;phase_us=0;dt_us=600");
+    if (guard_trips || on_over) fail("stim limits", "fixed: guard trips %d over %d", guard_trips, on_over);
+    n++;
+
+    /* ABX at the limit: A cycles = the same fixed pattern, block 1 is B */
+    reset();
+    cmd("STIM ABX 1 600 700 10 20 4");
+    log_buf[0] = 0;
+    cmd("SOLRUN 60000 498 2");
+    EXPECT(";stim=abx;");
+    k = sol_trace(50);
+    {
+        const char *a = strstr(log_buf, ";stim=fixed;blk=");
+        int a_first = a && strstr(log_buf, "RES;1,") < a && (!strstr(log_buf, "RES;2,") || a < strstr(log_buf, "RES;2,"));
+        int ia = a_first ? 0 : 1;
+        if (!a || k != 2 || !strstr(a, ";iv_us=60000000;hold_us=498000;phase_us=0;") ||
+            tr_off[ia] - tr_on[ia] > 498000ull * US + 50 * US || (ia == 0 && tr_on[1] - tr_off[0] < 59502000ull * US))
+            fail("stim limits", "abx 60000/498: %d pulses %s", k, log_buf);
+    }
+    if (guard_trips || on_over) fail("stim limits", "abx: guard trips %d over %d", guard_trips, on_over);
+    n++;
+
+    /* the reviewer's case: STIM RAND 4295465 4295465 498 498 53 + SOLRUN
+     * 1000 40 2. Both interval endpoints are capped (60000), so the plan is
+     * 60 s / 498 ms, off >= 59.502 s at us resolution (was 1 us off). */
+    reset();
+    log_buf[0] = 0;
+    cmd("STIM RAND 4295465 4295465 498 498 53");
+    EXPECT("STIM;mode=rand;block=0;iv_min_ms=60000;iv_max_ms=60000;hold_min_ms=498;hold_max_ms=498;phase_max_us=999;"
+           "seed=0x00000035;clamped=1|");
+    log_buf[0] = 0;
+    cmd("SOLRUN 1000 40 2");
+    EXPECT(";stim=rand;seed=0x00000035;seed_src=cmd;block=0;iv_min_ms=60000;iv_max_ms=60000;hold_min_ms=498;"
+           "hold_max_ms=498;phase_max_us=999;clamped=1|");
+    k = sol_trace(1);
+    {
+        const char *r1 = strstr(log_buf, "RES;1,");
+        uint32_t ph = r1 ? res_field(r1, ";phase_us=") : 0;
+        if (k != 2 || !r1 || res_field(r1, ";iv_us=") != 60000000u || res_field(r1, ";hold_us=") != 498000u ||
+            tr_off[0] - tr_on[0] > 498000ull * US + US || tr_on[1] - tr_off[0] < (59502000ull + ph) * US ||
+            tr_on[1] - tr_on[0] != (60000000ull + ph) * US)
+            fail("stim limits", "huge iv_min: %d pulses, on %.3f ms, off %.3f ms, phase %u", k,
+                 tms(tr_off[0] - tr_on[0]), tms(tr_on[1] - tr_off[0]), ph);
+    }
+    if (guard_trips || on_over || gap_min_seen < 59502000ull * US)
+        fail("stim limits", "huge iv_min: trips %d over %d min gap %.3f ms", guard_trips, on_over, tms(gap_min_seen));
+    n++;
+
+    /* block-only clamp is flagged */
+    reset();
+    log_buf[0] = 0;
+    cmd("STIM AB 100001 60 140 20 40");
+    EXPECT("STIM;mode=ab;block=100000;iv_min_ms=60;iv_max_ms=140;hold_min_ms=20;hold_max_ms=40;phase_max_us=999;"
+           "seed=hw;clamped=1|");
+    log_buf[0] = 0;
+    cmd("SOLRUN 100 40 1");
+    EXPECT(";stim=ab;");
+    EXPECT(";block=100000;iv_min_ms=60;iv_max_ms=140;hold_min_ms=20;hold_max_ms=40;phase_max_us=999;clamped=1|");
+    feed("STOP\r\n");
+    loop_pass();
+    n++;
+
+    /* STOP while a RAND pulse is high: solenoid (every STOP arrival point
+     * in the loop) and closer */
+    for (int at = 0; at < 3; at++) {
+        reset();
+        cmd("STIM RAND 100 300 50 498 9");
+        cmd("SOLRUN 1000 400 1000");
+        for (int i = 0; i < 100000 && !pin_sol; i++) {
+            set_time(now_t + 10 * US);
+            loop_pass();
+        }
+        if (!pin_sol) fail("stim stop", "no pulse");
+        set_time(now_t + (uint64_t)at * 20000 * US); /* 0, 20, 40 ms into the >= 50 ms pulse */
+        if (!pin_sol) fail("stim stop", "pulse ended early");
+        log_buf[0] = 0;
+        feed("STOP\r\n");
+        loop_pass();
+        check_stopped("STOP during a RAND pulse");
+        for (int i = 0; i < 2000; i++) {
+            advance_ms(1);
+            loop_pass();
+            if (pin_sol || pin_marker || ctl_run_active()) fail("stim stop", "output or run after STOP");
+        }
+        log_buf[0] = 0;
+        cmd("STIM");
+        EXPECT("STIM;mode=fixed|");
+        n++;
+    }
+
+    /* the off gap runs from the moment the pin actually went low: a slow
+     * off write (300 us here) never counts towards it. SOLRUN 499 498 is the
+     * tightest fixed plan (1 ms off); the off time used to be taken before
+     * port_sol(0), which left 700 us. */
+    reset();
+    sol_off_write = 300 * US;
+    cmd("SOLRUN 499 498 3");
+    k = sol_trace(10);
+    if (k != 3 || gap_min_seen < 1000 * US || on_over || guard_trips)
+        fail("stim limits", "slow off write: %d pulses, min gap %.3f ms, over %d trips %d", k, tms(gap_min_seen),
+             on_over, guard_trips);
+    for (int i = 0; i + 1 < k; i++)
+        if (tr_on[i + 1] - tr_off[i] < 1000 * US)
+            fail("stim limits", "slow off write: gap %d = %.3f ms", i, tms(tr_on[i + 1] - tr_off[i]));
+    n++;
+
+    /* commanded hold vs hardware limit (STIMULUS.md): 498 ms is the commanded
+     * hold, the TIM1/TIM6 pulse cutoff is hold + 2 ms = 500 ms. A poll late by
+     * 1 ms leaves the pin high 499 ms (inside the cutoff, no trip); a poll late
+     * by more than 2 ms finds the pin already cut at exactly 500 ms (trip). */
+    for (int late = 0; late < 2; late++) {
+        reset();
+        cmd("SOLRUN 499 498 2");
+        for (int i = 0; i < 100000 && !pin_sol; i++) {
+            set_time(now_t + 10 * US);
+            loop_pass();
+        }
+        if (!pin_sol) fail("stim limits", "late poll: no pulse");
+        uint64_t t_on = now_t;
+        set_time(t_on + (late ? 505000ull : 499000ull) * US); /* main loop stalled until here */
+        loop_pass();
+        if (pin_sol) fail("stim limits", "late poll: still on after the poll");
+        uint64_t want = late ? 500000ull * US : 499000ull * US;
+        if (max_on[P_SOL] != want || guard_trips != late || on_over)
+            fail("stim limits", "late poll %d: on %.3f ms, trips %d, over %d", late, tms(max_on[P_SOL]), guard_trips,
+                 on_over);
+        feed("STOP\r\n");
+        loop_pass();
+        n++;
+    }
+
+    reset();
+    dev_reset();
+    cmd("CLICKCH b1 gnd act");
+    cmd("STIM RAND 100 300 50 200 9");
+    cmd("CLICKRUN 100 40 1000");
+    {
+        int on;
+        if (!next_edge(&on) || !on) fail("stim stop", "closer did not close");
+        int opened = closers_open_calls;
+        log_buf[0] = 0;
+        feed("STOP\r\n");
+        loop_pass();
+        EXPECT("STOPPED|");
+        if (ctl_run_active() || closers_open_calls != opened + 1) fail("stim stop", "click: run %d", ctl_run_active());
+        for (int i = 0; i < 1000; i++) {
+            advance_ms(1);
+            loop_pass();
+        }
+        if (strstr(log_buf, "RES;") || ctl_run_active()) fail("stim stop", "click run went on after STOP: %s", log_buf);
+    }
+    n++;
+    return n;
+}
+
+static int stim_cases(void)
+{
+    int n = 0, on;
+    char want[256];
+
+    /* arming, reply, one-shot, STOP, busy, errors */
+    reset();
+    cmd("STIM");
+    EXPECT("STIM;mode=fixed|");
+    log_buf[0] = 0;
+    cmd("STIM RAND 50 90 10 900 0x2a");
+    EXPECT("STIM;mode=rand;block=0;iv_min_ms=499;iv_max_ms=499;hold_min_ms=10;hold_max_ms=498;phase_max_us=999;"
+           "seed=0x0000002a;clamped=1|");
+    log_buf[0] = 0;
+    cmd("STIM RAND 90 50 10 20");
+    EXPECT("ERR;cmd=STIM;reason=args|");
+    cmd("STIM");
+    EXPECT("STIM;mode=rand;"); /* a bad line leaves the armed one */
+    feed("STOP\r\n");
+    loop_pass();
+    log_buf[0] = 0;
+    cmd("STIM");
+    EXPECT("STIM;mode=fixed|"); /* STOP disarms */
+    cmd("STIM AB 10 50 90 10 20");
+    cmd("SOLRUN 1000 600 1");
+    EXPECT("ERR;cmd=SOLRUN;reason=args|");
+    cmd("CLICKCH b1");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1000 600 1");
+    EXPECT("ERR;cmd=CLICKRUN;reason=hold|"); /* AB A blocks would exceed the guard */
+    cmd("STIM OFF");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1000 600 1");
+    EXPECT("RUN;mode=click;"); /* legacy form unchanged */
+    log_buf[0] = 0;
+    cmd("STIM RAND 50 90 10 20");
+    EXPECT("ERR;cmd=STIM;reason=busy|");
+    feed("STOP\r\n");
+    loop_pass();
+    n += 10;
+
+    /* click RAND with a given seed: the closer follows each RES plan */
+    reset();
+    dev_reset();
+    cmd("CLICKCH b1 gnd act");
+    cmd("STIM RAND 21 40 5 20 7");
+    log_buf[0] = 0;
+    cmd("CLICKRUN 30 10 40");
+    EXPECT("capture=board-host;stim=rand;seed=0x00000007;seed_src=cmd;block=0;iv_min_ms=21;iv_max_ms=40;hold_min_ms=5;"
+           "hold_max_ms=20;phase_max_us=999;clamped=0|");
+    uint64_t t_on = 0, t_prev_on = 0;
+    uint32_t hold = 0, prev_iv = 0, prev_ph = 0;
+    for (int k = 1; k <= 40; k++) {
+        t_on = next_edge(&on);
+        if (!on) fail("stim", "cycle %d: expected close", k);
+        uint64_t t_off = next_edge(&on);
+        if (on) fail("stim", "cycle %d: expected open", k);
+        /* press RES (timeout at the open, no DUT reports): the plan of this cycle */
+        snprintf(want, sizeof want, "RES;%d,0,2;edge=press;", k);
+        const char *r = strstr(log_buf, want);
+        if (!r) fail("stim", "cycle %d: no press RES", k);
+        if (!strstr(r, ";stim=rand;blk=0;")) fail("stim", "cycle %d: stim field", k);
+        hold = res_field(r, ";hold_us=");
+        uint32_t iv = res_field(r, ";iv_us="), ph = res_field(r, ";phase_us=");
+        if (hold < 5000 || hold > 20000 || iv < 21000 || iv > 40000 || ph > 999) fail("stim", "cycle %d: plan %u/%u/%u", k, iv, hold, ph);
+        /* closer held for the plan (+ one 10 us poll step) */
+        if (t_off - t_on < (uint64_t)hold * US || t_off - t_on > (uint64_t)(hold + 10) * US)
+            fail("stim", "cycle %d: held %.1f us, plan %u", k, (double)(t_off - t_on) / US, hold);
+        if (k > 1) {
+            /* close-to-close = previous iv + phase (+ poll steps); dt_us reports it */
+            uint64_t dt = t_on - t_prev_on;
+            if (dt < (uint64_t)(prev_iv + prev_ph) * US || dt > (uint64_t)(prev_iv + prev_ph + 20) * US)
+                fail("stim", "cycle %d: dt %.1f us, plan %u", k, (double)dt / US, prev_iv + prev_ph);
+            snprintf(want, sizeof want, ";dt_us=%.3f", (double)dt / US);
+            if (!strstr(r, want)) fail("stim", "cycle %d: dt_us %s", k, want);
+        } else if (!strstr(r, ";dt_us=-1.000")) {
+            fail("stim", "first cycle dt_us");
+        }
+            t_prev_on = t_on, prev_iv = iv, prev_ph = ph;
+        log_buf[0] = 0;
+    }
+    next_edge(&on);
+    EXPECT("DONE;count=40;capture=board-host;stim=rand;seed=0x00000007|");
+    n++;
+
+    /* replay: the same STIM line gives the same plans */
+    char first[2][4096];
+    for (int rep = 0; rep < 2; rep++) {
+        reset();
+        cmd("CLICKCH b1 gnd act");
+        cmd("STIM RAND 21 40 5 20 7");
+        log_buf[0] = 0;
+        cmd("CLICKRUN 30 10 5");
+        while (ctl_run_active()) next_edge(&on);
+        /* keep only the plan fields */
+        char *o = first[rep];
+        *o = 0;
+        for (const char *p = log_buf; (p = strstr(p, ";iv_us=")); p++) {
+            const char *e = strstr(p, ";dt_us=");
+            if (!e || strlen(o) + (size_t)(e - p) + 1 > sizeof first[0]) fail("stim", "replay log");
+            strncat(o, p, (size_t)(e - p));
+        }
+    }
+    if (strcmp(first[0], first[1]) || !first[0][0]) fail("stim", "replay differs");
+    n++;
+
+    /* sensor RAND, seed from the "hardware RNG": guard and off gap for
+     * every random hold, solenoid on time = plan */
+    reset();
+    rng_next = 0xc0ffee01u;
+    cmd("STIM RAND 100 300 50 498");
+    log_buf[0] = 0;
+    cmd("SOLRUN 1000 400 30");
+    EXPECT("stim=rand;seed=0xc0ffee01;seed_src=hw;");
+    while (ctl_run_active()) {
+        advance_ms(1);
+        loop_pass();
+    }
+    EXPECT("DONE;count=30;capture=board-host;stim=rand;seed=0xc0ffee01|");
+    if (on_over || guard_trips || gap_min_seen < ms_to_ticks(1) || max_on[P_SOL] > ms_to_ticks(498) + ms_to_ticks(1))
+        fail("stim sensor", "over=%d trips=%d gap %.3f ms max on %.3f ms", on_over, guard_trips, tms(gap_min_seen),
+             tms(max_on[P_SOL]));
+    n++;
+
+    /* AB blocks of 2: blk and stim per RES, blocks 2p/2p+1 one A and one B
+     * in the drawn order, A = the run's interval/hold */
+    reset();
+    cmd("STIM AB 2 60 80 10 20 5");
+    log_buf[0] = 0;
+    cmd("SOLRUN 50 20 16");
+    EXPECT(";stim=ab;seed=0x00000005;seed_src=cmd;block=2;");
+    while (ctl_run_active()) {
+        advance_ms(1);
+        loop_pass();
+    }
+    {
+        int blk_b[8], orders[2] = {0, 0};
+        for (int k = 1; k <= 16; k++) {
+            int blk = (k - 1) / 2;
+            snprintf(want, sizeof want, "RES;%d,0,1;", k); /* no MOTION edges here */
+            const char *r = strstr(log_buf, want);
+            if (!r) fail("stim ab", "no RES %d", k);
+            snprintf(want, sizeof want, ";blk=%d;", blk);
+            if (!strstr(r, want)) fail("stim ab", "RES %d: want %s", k, want);
+            int b = strncmp(strstr(r, ";stim=") + 6, "rand", 4) == 0;
+            if ((k - 1) % 2 == 0) blk_b[blk] = b;
+            else if (b != blk_b[blk]) fail("stim ab", "RES %d: block %d mixes A and B", k, blk);
+            if (!b && !strstr(r, ";iv_us=50000;hold_us=20000;phase_us=")) fail("stim ab", "RES %d: A plan", k);
+            if (blk & 1 && (k - 1) % 2 == 0) {
+                if (blk_b[blk] == blk_b[blk - 1]) fail("stim ab", "pair %d: not one A and one B", blk / 2);
+                orders[blk_b[blk - 1]]++;
+            }
+        }
+        if (!orders[0] || !orders[1]) fail("stim ab", "pair order never varies (%d A first, %d B first)", orders[0], orders[1]);
+    }
+    EXPECT("DONE;count=16;capture=board-host;stim=ab;seed=0x00000005|");
+    /* ABX: A blocks are the exact legacy pattern */
+    reset();
+    cmd("STIM ABX 2 60 80 10 20 3");
+    log_buf[0] = 0;
+    cmd("SOLRUN 50 20 4");
+    EXPECT(";stim=abx;seed=0x00000003;");
+    while (ctl_run_active()) {
+        advance_ms(1);
+        loop_pass();
+    }
+    /* seed 3: pair 0 runs A first */
+    EXPECT(";stim=fixed;blk=0;iv_us=50000;hold_us=20000;phase_us=0;dt_us=-1.000|");
+    EXPECT(";stim=fixed;blk=0;iv_us=50000;hold_us=20000;phase_us=0;dt_us=50000.000|");
+    EXPECT(";stim=rand;blk=1;");
+    EXPECT("DONE;count=4;capture=board-host;stim=abx;seed=0x00000003|");
+    /* one-shot: the next run is fixed again */
+    log_buf[0] = 0;
+    cmd("SOLRUN 50 20 1");
+    EXPECT("capture=board-host;stim=fixed|");
+    n++;
+    n += stim_limits();
+    return n;
+}
+
 int main(int argc, char **argv)
 {
     const char *g = argc > 1 ? argv[1] : "all";
@@ -1405,6 +1830,7 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "drain")) n += drain_cases();
     if (all || !strcmp(g, "click")) n += click_cases();
     if (all || !strcmp(g, "state")) n += state_cases();
+    if (all || !strcmp(g, "stim")) n += stim_cases();
     printf("test_ctl: %d cases passed (%s)\n", n, g);
     return 0;
 }
