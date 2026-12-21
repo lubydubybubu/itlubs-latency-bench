@@ -9,7 +9,24 @@ extern PCD_HandleTypeDef hpcd_fs;
 void SysTick_Handler(void) { HAL_IncTick(); }
 void OTG_FS_IRQHandler(void) { HAL_PCD_IRQHandler(&hpcd_fs); }
 void usbh_irq(void);
-void OTG_HS_IRQHandler(void) { usbh_irq(); } /* DUT host only: report timestamps (usbh.c) */
+/* DUT host only: report timestamps (usbh.c). The handler's longest run in CPU
+ * cycles (400 MHz, DWT enabled by guard.c) is reported by STATUS
+ * (usbh_isr_max_cyc) for the throughput check (hardware/README.md 4.3.6). */
+static volatile uint32_t usbh_isr_max, usbh_isr_n;
+static volatile uint64_t usbh_isr_sum;
+void OTG_HS_IRQHandler(void)
+{
+    uint32_t c0 = DWT->CYCCNT;
+    usbh_irq();
+    uint32_t d = DWT->CYCCNT - c0;
+    if (d > usbh_isr_max) usbh_isr_max = d;
+    usbh_isr_sum += d;
+    usbh_isr_n++;
+}
+uint32_t usbh_isr_max_cycles(void) { return usbh_isr_max; }
+/* entries and total cycles since boot (STATUS: usbh_isr_n, usbh_isr_cyc) */
+uint32_t usbh_isr_count(void) { return usbh_isr_n; }
+uint64_t usbh_isr_cycles(void) { return usbh_isr_sum; }
 
 /* NMI and fault handlers: guard.c (every actuator output and closer off, then halt) */
 

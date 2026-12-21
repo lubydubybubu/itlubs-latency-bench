@@ -23,7 +23,9 @@ struct usbh_ifc {
     uint8_t boot;          /* boot protocol in use (report descriptor not usable) */
     uint8_t polled;        /* has buttons, X/Y or keys and is usable: a channel polls it */
     const char *unusable;  /* not used, why (e.g. "set_protocol": boot refused, no usable descriptor) */
-    uint32_t period_us;    /* polling period from bInterval (hid_poll_period_us) */
+    uint32_t period_us;    /* service interval from bInterval (hid_poll_period_us) */
+    uint8_t hb;            /* transactions per service interval in use: 1, or mult+1 (HS high-bandwidth) */
+    uint8_t hb_unsupported; /* mult > 0 but one transaction is used (USBH_HB=0, reserved mult 3, RX FIFO) */
 };
 
 struct usbh_info {
@@ -37,7 +39,7 @@ struct usbh_info {
 };
 
 /* One captured IN report (ring filled by the OTG_HS ISR). */
-#define USBH_RPT_MAX 64
+#define USBH_RPT_MAX 64 /* bytes kept per report; a longer (high-bandwidth) packet is read whole, len says how long */
 struct usbh_rpt {
     uint64_t t;      /* TIM2 (64-bit) right after the GRXSTSP pop of the DATA packet (never early) */
     uint8_t ifc;     /* index into usbh_info.ifc */
@@ -55,5 +57,12 @@ int usbh_peek_t(uint64_t *t); /* timestamp of the oldest report, 0 if none */
 uint32_t usbh_lost(void);    /* reports lost (ring overflow, transfer errors) */
 uint32_t usbh_resync(void);  /* out of step, nothing lost: a DATA packet no request waited for (still
                               * reported on its own), a completion without a DATA packet */
+uint32_t usbh_pid_odd(void); /* accepted DATA packets with a DATA2/MDATA PID (not an interrupt PID) */
+uint32_t usbh_queue_max(void); /* report ring high-water mark (reports waiting for the main loop) */
+void usbh_queue_max_reset(void);
 const struct usbh_info *usbh_info(void);
+/* report period the host polls for: service interval (bInterval, or one
+ * (micro)frame with DUTPOLL FRAME) / transactions per interval, in ns */
+uint32_t usbh_period_ns(const struct usbh_ifc *f);
+const char *usbh_fmt_us(char *buf, unsigned size, uint32_t ns); /* ns -> "62.5", "125" */
 void usbh_set_poll_frame(int on);

@@ -169,12 +169,17 @@ void ev_push(const struct event *e)
     evq[ev_n++] = *e;
 }
 
+static char last_write[600];
+static unsigned last_write_n;
 int port_write(const char *s, uint16_t n)
 {
-    char line[300];
+    char line[600];
     assert(n < sizeof line);
     memcpy(line, s, n);
     line[n] = 0;
+    memcpy(last_write, s, n);
+    last_write[n] = 0;
+    last_write_n = n;
     line[strcspn(line, "\r\n")] = 0;
     if (!strcmp(line, "STOPPED")) {
         if (ack_fail > 0) {
@@ -1347,6 +1352,47 @@ static int click_cases(void)
     return n;
 }
 
+/* STATUS: the whole STATE line reaches the CDC through out(), last field
+ * included, with every counter at its 32-bit maximum and the longest strings
+ * (the 512-byte CDC buffer, CTL_LINE_MAX) */
+static int state_cases(void)
+{
+    struct ctl_state st = {
+        .fw = "0.11.2", .tb_hz = 200000000ul, .ctl = 255, .run = 1, .drops = 4294967295ul,
+        .guard_latched = 4294967295ul, .guard_crit_cyc = 4294967295ul, .dut = "configured", .vid = 0xffff,
+        .pid = 0xffff, .speed = "high", .binterval = 255, .period_us = 4096000ul, .lost = 4294967295ul,
+        .resync = 4294967295ul, .hb = "unsupported", .report_period_us = "1365333.333", .pid_odd = 4294967295ul,
+        .q_max = 4294967295ul, .isr_max_cyc = 4294967295ul, .isr_mean_cyc = 4294967295ul,
+        .rpt_max_cyc = 4294967295ul, .rptlog_skipped = 4294967295ul, .tx_refused = 4294967295ul,
+    };
+    char line[CTL_LINE_MAX + 1];
+    int len = ctl_format_state(line, sizeof line, &st);
+    if (len < 0 || len > CTL_LINE_MAX) {
+        fprintf(stderr, "FAIL state: worst-case STATE is %d characters (max %d)\n", len, CTL_LINE_MAX);
+        exit(1);
+    }
+    out("%s", line);
+    static const char tail[] = ";rptlog_skipped=4294967295;tx_refused=4294967295\r\n";
+    if (last_write_n != (unsigned)len + 2 || strcmp(last_write + len + 2 - (sizeof tail - 1), tail) ||
+        strncmp(last_write, "STATE;fw=itlubs-bench-0.11.2;tb_hz=200000000;", 45) ||
+        !strstr(last_write, ";dut_period_us=4096000;dut_lost=4294967295;dut_resync=4294967295;dut_hb=unsupported;"
+                            "dut_report_period_us=1365333.333;")) {
+        fprintf(stderr, "FAIL state: line cut or wrong (%u bytes): %s\n", last_write_n, last_write);
+        exit(1);
+    }
+    printf("state: worst-case STATE line %d characters (limit %d)\n", len, CTL_LINE_MAX);
+    /* out() itself: a line of exactly CTL_LINE_MAX characters goes out whole */
+    char big[CTL_LINE_MAX + 1];
+    memset(big, 'x', CTL_LINE_MAX);
+    big[CTL_LINE_MAX] = 0;
+    out("%s", big);
+    if (last_write_n != CTL_LINE_MAX + 2 || last_write[CTL_LINE_MAX - 1] != 'x' || last_write[CTL_LINE_MAX] != '\r') {
+        fprintf(stderr, "FAIL state: out() cut a %d-character line to %u\n", CTL_LINE_MAX, last_write_n);
+        exit(1);
+    }
+    return 2;
+}
+
 int main(int argc, char **argv)
 {
     const char *g = argc > 1 ? argv[1] : "all";
@@ -1358,6 +1404,7 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "dut")) n += dut_cases();
     if (all || !strcmp(g, "drain")) n += drain_cases();
     if (all || !strcmp(g, "click")) n += click_cases();
+    if (all || !strcmp(g, "state")) n += state_cases();
     printf("test_ctl: %d cases passed (%s)\n", n, g);
     return 0;
 }

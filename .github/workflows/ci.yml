@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential
-      - name: STOP ordering, on-time bounds, guard on simulated H7 registers, HID descriptor parser, latency matcher, click/key matcher (one closer, wiring, chatter, boot/NKRO keys), main-loop drain, USB host capture on a simulated OTG_HS core, POLLRATE capture and dump (host, ASan+UBSan)
+      - name: STOP ordering, on-time bounds, guard on simulated H7 registers, HID descriptor parser, latency matcher, click/key matcher (one closer, wiring, chatter, boot/NKRO keys), main-loop drain, USB host capture on a simulated OTG_HS core incl. high-bandwidth and 8/16/24 kHz throughput, POLLRATE capture and dump (host, ASan+UBSan)
         run: make -C firmware/h743/test
   web-test:
     runs-on: [self-hosted, infra]
@@ -174,3 +174,9 @@ jobs:
         run: |
           ngspice -v | head -2
           python3 run.py --generic --no-plots --check
+      - name: 실 폴링레이트 error budget (board noise vs latency sigma at 1-32 kHz and high-bandwidth)
+        working-directory: hardware/sim
+        run: python3 poll_error_budget.py --check
+      - name: high-bandwidth burst model unit tests (burst slots, phase independence)
+        working-directory: hardware/sim
+        run: python3 -m unittest -v test_poll_error_budget

@@ -14,6 +14,8 @@ hardware/sim/
   decks/scope_buf.cir      5. OPA365 버퍼 + R75 100R → 케이블/프로브, 루프 이득(AC)과 스텝 응답
   models/generic/     이 저장소에서 데이터시트 값으로 만든 모델 (커밋됨)
   models/vendor/      fetch_models.sh가 받는 TI 모델 (.gitignore)
+  poll_error_budget.py 실 폴링레이트(1e6/(√12·σ))에 보드 측정 오차가 주는 치우침, 1–32 kHz와 high-bandwidth
+                      장치(해석식 + 몬테카를로, 표준 라이브러리만) → results/poll_error_budget.md
   results/            summary.md, results.json, *.png (summary_v09.md = 변경 전 값)
 ```
 
@@ -28,7 +30,7 @@ python3 run.py --generic --no-plots --check   # CI와 같음: 공개 모델만, 
 python3 run.py --board v0.9           # 이 PR의 값 변경 전(R25/R26 100k, R74 1M, R76 없음) 결과 → results/summary_v09.md
 ```
 
-CI(`.github/workflows/ci.yml`의 `sim` 잡)는 `--generic --no-plots --check`를 돌립니다. 벤더 모델이 필요 없습니다.
+CI(`.github/workflows/ci.yml`의 `sim` 잡)는 `--generic --no-plots --check`를 돌립니다. 벤더 모델이 필요 없습니다. 같은 잡이 `python3 poll_error_budget.py --check`(약 5초)도 돌립니다: 8 kHz와 16 kHz 균등 간격에서 치우침 2 % 이하, high-bandwidth 장치(마이크로프레임당 2–3 트랜잭션, 시간순 전달, 1024바이트 트랜잭션 약 17.8 µs + 펌웨어 재활성화 **가정값** 0.3–2 µs)가 서비스 주기 8 kHz의 0.9배 이상이고 명목 리포트율(16/24 kHz)의 0.8배 이하로 읽히는지. 리포트 시각 지연 분포(U(0.1, 1), U(0, 6.5) µs)도 실측 전 가정값입니다. `python3 -m unittest test_poll_error_budget`는 버스트 자리 계산을 확인합니다: 2–3 트랜잭션에서 위상 범위 양쪽 절반 모두 마이크로프레임의 리포트가 서로 다른 자리(오래된 것부터 0, 1, 2)에 들어가고, 위상이 지연 기준 추정값을 0.5 % 넘게 움직이지 않는지.
 
 ## 모델
 

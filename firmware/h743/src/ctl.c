@@ -22,7 +22,7 @@ void ctl_test_isr_point(int where);
 
 int out(const char *fmt, ...)
 {
-    char buf[256];
+    char buf[CTL_LINE_MAX + 3];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
@@ -32,6 +32,21 @@ int out(const char *fmt, ...)
     buf[n++] = '\r';
     buf[n++] = '\n';
     return port_write(buf, (uint16_t)n);
+}
+
+/* The page pins the first two literals (web/benchmark/test/protocol.test.mjs);
+ * fields added later follow them. Longest line (32-bit counters at their
+ * maximum, hb=unsupported, a 4.096 s period / 3): test_ctl "state". */
+int ctl_format_state(char *buf, unsigned n, const struct ctl_state *s)
+{
+    return snprintf(buf, n,
+                    "STATE;fw=itlubs-bench-%s;tb_hz=%lu;ctl=%d;run=%d;drops=%lu;guard_latched=%lu;guard_crit_cyc=%lu;"
+                    "dut=%s;dut_vid=%04x;dut_pid=%04x;dut_speed=%s;dut_binterval=%u;dut_period_us=%lu;dut_lost=%lu;dut_resync=%lu"
+                    ";dut_hb=%s;dut_report_period_us=%s;dut_pid_odd=%lu;dut_q_max=%lu;usbh_isr_max_cyc=%lu;"
+                    "usbh_isr_mean_cyc=%lu;rpt_max_cyc=%lu;rptlog_skipped=%lu;tx_refused=%lu",
+                    s->fw, s->tb_hz, s->ctl, s->run, s->drops, s->guard_latched, s->guard_crit_cyc, s->dut, s->vid,
+                    s->pid, s->speed, s->binterval, s->period_us, s->lost, s->resync, s->hb, s->report_period_us,
+                    s->pid_odd, s->q_max, s->isr_max_cyc, s->isr_mean_cyc, s->rpt_max_cyc, s->rptlog_skipped, s->tx_refused);
 }
 
 uint64_t ms_to_ticks(uint32_t ms) { return (uint64_t)ms * (TB_HZ / 1000u); }

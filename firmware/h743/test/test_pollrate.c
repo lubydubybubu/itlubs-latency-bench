@@ -259,6 +259,33 @@ int main(void)
     CHECK(!strncmp(last(), "POLLRATE;state=done;n=4000;want=4000;", 37));
     n++;
 
+    /* --- 4000 intervals of a high-bandwidth (2 x 1024 per microframe, "16 kHz") device: the
+     * two reports of a microframe 18.5 us apart (a 1024-byte transaction is about 17.8 us on the
+     * bus, plus the re-arm), then 106.5 us to the next microframe: every interval is kept as stamped (the mean is
+     * 62.5 us; the page must not read the median as the period), and the dump still fits
+     * one PRD line of 20 values within ctl.c's 256-byte line --- */
+    reset();
+    pr_command("4000", 0, 1);
+    t = 0;
+    pr_report(0, 0, t, 1, 0);
+    const uint32_t a = 3700, uf = TB_HZ / 8000u; /* 18.5 us, 125 us */
+    for (uint32_t i = 0; i < PR_MAX; i++) {
+        t += i % 2 == 0 ? a : uf - a;
+        pr_report(0, 0, t, 1, 0);
+    }
+    mark = nl;
+    drain(0, PR_MAX / PR_PER_LINE + 2);
+    k = collect(mark, v, PR_MAX + 8);
+    CHECK(k == PR_MAX);
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < PR_MAX; i++) {
+        CHECK(v[i] == (i % 2 == 0 ? a : uf - a));
+        sum += v[i];
+    }
+    CHECK(sum == (uint64_t)PR_MAX * uf / 2); /* mean 62.5 us */
+    CHECK(!strncmp(last(), "POLLRATE;state=done;n=4000;want=4000;skipped=0;", 47));
+    n++;
+
     printf("test_pollrate: %d cases ok\n", n);
     return 0;
 }

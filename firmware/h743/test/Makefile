@@ -13,22 +13,29 @@
 #   test_usbh      src/usbh.c + src/hidparse.c on a simulated OTG_HS core/HAL HCD/device:
 #                  report stamp never early, RX FIFO before XFRC, losses counted,
 #                  one report per DATA packet wherever it lands in the handler
-#                  (interleave, sweep), SET_PROTOCOL(boot) refused
+#                  (interleave, sweep), SET_PROTOCOL(boot) refused, HS high-bandwidth
+#                  (HCCHAR.MC, one report per transaction, data PID), throughput at
+#                  8/16/24 kHz (4000 reports, 20 ms main-loop stall, ring overflow),
+#                  high-bandwidth halt/CHH before reuse, zero-length packets and the
+#                  data PID, cumulative CDC waits under src/txpace.c's per-pass budget
 #   test_pollrate  src/pollrate.c: POLLRATE capture (start at the first motion report, one
 #                  interface, lost reports skipped), interval dump retried while the CDC is
 #                  busy, held while a run is active, OFF, STOP discards
+#   test_dutrate   src/dutrate.c: DUTRATE lines of several interfaces stay pending while the
+#                  CDC is busy and go out round-robin as it frees (no interface starves)
 # Run: make -C firmware/h743/test
 CC ?= cc
 CFLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
 CTL_SRC = ../src/ctl.c ../src/cmdq.c ../src/match.c ../src/hidparse.c ../src/loop.c
 CTL_H = ../include/ctl.h ../include/cmdq.h ../include/events.h ../include/match.h ../include/hidparse.h ../include/loop.h
-test: test_ctl test_guard test_hidparse test_match test_usbh test_pollrate
+test: test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_dutrate
 	./test_ctl
 	./test_guard
 	./test_hidparse
 	./test_match
 	./test_usbh
 	./test_pollrate
+	./test_dutrate
 test_ctl: test_ctl.c $(CTL_SRC) $(CTL_H)
 	$(CC) $(CFLAGS) -DCTL_TEST_HOOKS -I../include -o $@ test_ctl.c $(CTL_SRC)
 GUARD_SRC ?= ../src/guard.c
@@ -39,10 +46,12 @@ test_hidparse: test_hidparse.c ../src/hidparse.c ../include/hidparse.h
 test_match: test_match.c ../src/match.c ../include/match.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_match.c ../src/match.c
 USBH_SRC ?= ../src/usbh.c
-test_usbh: test_usbh.c $(USBH_SRC) ../src/hidparse.c fake/stm32h7xx_hal.h ../include/usbh.h ../include/hidparse.h ../include/irq.h ../include/board.h
-	$(CC) $(CFLAGS) -Ifake -I../include -o $@ test_usbh.c $(USBH_SRC) ../src/hidparse.c
+test_usbh: test_usbh.c $(USBH_SRC) ../src/hidparse.c ../src/txpace.c ../include/txpace.h fake/stm32h7xx_hal.h ../include/usbh.h ../include/hidparse.h ../include/irq.h ../include/board.h
+	$(CC) $(CFLAGS) -Ifake -I../include -o $@ test_usbh.c $(USBH_SRC) ../src/hidparse.c ../src/txpace.c
 test_pollrate: test_pollrate.c ../src/pollrate.c ../include/pollrate.h ../include/ctl.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_pollrate.c ../src/pollrate.c
+test_dutrate: test_dutrate.c ../src/dutrate.c ../include/dutrate.h
+	$(CC) $(CFLAGS) -I../include -o $@ test_dutrate.c ../src/dutrate.c
 clean:
-	rm -f test_ctl test_guard test_hidparse test_match test_usbh test_pollrate
+	rm -f test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_dutrate
 .PHONY: test clean

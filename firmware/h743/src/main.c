@@ -22,7 +22,10 @@
  *                                                  first report with the target down; closer off
  *                                                  -> edge to the open level -> ... up
  *   DUTPOLL BINTERVAL | FRAME                      poll like a PC (default) or every (micro)frame
- *   RPTLOG ON | OFF                                print every DUT report (debug; CDC may drop lines)
+ *   RPTLOG ON | OFF                                print DUT reports (debug): a line is printed only
+ *                                                  when the CDC is free, else skipped and counted
+ *                                                  (STATE rptlog_skipped); never stalls the report
+ *                                                  queue (at 8-24k reports/s most are skipped)
  *   POLLRATE <n> | OFF                             polling-rate capture: timestamp n (10..4000) consecutive
  *                                                  reports of the moving interface, then print the
  *                                                  intervals (pollrate.h); OFF prints what is in; STOP
@@ -37,8 +40,13 @@
  *   ACT;on=<0|1>;t_us=<float>                      closer command edge
  *   SOL;n=<i>;on=<0|1>;t_us=<float>                solenoid gate command edge
  *   DUT;state=<attached|configured|detached|error>;...   DUT host state (configured: vid, pid, speed)
- *   DUTIF;if=<n>;ep=;mps=;binterval=;period_us=;proto=;polled=;xy=;buttons=;keys=   per HID interface
- *   DUTRATE;if=<n>;n=<reports>;mean_us=;min_us=;max_us=   measured report interval, once a second
+ *   DUTIF;if=<n>;ep=;mps=;mult=;binterval=;period_us=;svc_us=;hb=;proto=;polled=;xy=;buttons=;keys=
+ *                                                  per HID interface. period_us = report period polled for
+ *                                                  (svc_us / hb, may have decimals: 62.5); svc_us = service
+ *                                                  interval; hb = transactions per interval (1; 2 or 3 for HS
+ *                                                  high-bandwidth, mult+1) or "unsupported" (one is used)
+ *   DUTRATE;if=<n>;n=<reports>;mean_us=;min_us=;max_us=;period_us=<svc>;hb=;report_period_us=
+ *                                                  measured report interval, once a second
  *   RPT;if=<n>;len=<n>;t_us=<float>;data=<hex>     DUT report (RPTLOG ON)
  *   POLLRATE;state=<armed|dumping|idle>;n=<n>      POLLRATE replies
  *   PRD;i=<first index>;d=<ticks>,<ticks>,...      captured report intervals (timer ticks, tb_hz), 20 per line
@@ -63,18 +71,20 @@
 #include "cdc_if.h"
 #include "cmdq.h"
 #include "ctl.h"
+#include "dutrate.h"
 #include "events.h"
 #include "guard.h"
 #include "irq.h"
 #include "loop.h"
 #include "pollrate.h"
 #include "timebase.h"
+#include "txpace.h"
 #include "usbd_cdc.h"
 #include "usbd_core.h"
 #include "usbd_desc.h"
 #include "usbh.h"
 
-#define FW_VERSION "0.11.1"
+#define FW_VERSION "0.11.2"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 
@@ -83,7 +93,15 @@ USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
  * port_em, port_marker and port_guard_pulse are in guard.c. */
 uint32_t port_irq_save(void) { return irq_mask_save(); }
 void port_irq_restore(uint32_t s) { irq_mask_restore(s); }
-int port_write(const char *s, uint16_t n) { return cdc_write(s, n); }
+int port_write(const char *s, uint16_t n)
+{
+    /* every write of one main-loop pass shares one wait budget (txpace.h) */
+    uint32_t allow = txpace_allow_ms(), t0 = HAL_GetTick();
+    int r = cdc_write(s, n, allow);
+    txpace_spent_ms(HAL_GetTick() - t0);
+    if (r && !allow) txpace_refuse();
+    return r;
+}
 
 /* ------------------------------------------------------------ closer */
 static uint64_t closer_release_at;
@@ -108,6 +126,10 @@ uint64_t port_closer(int on) { return closer(on); }
 
 /* ------------------------------------------------------------ DUT host (usbh.c) */
 static int rpt_log;
+static uint32_t rpt_log_skipped, rpt_cyc_max;
+uint32_t usbh_isr_max_cycles(void); /* stm32h7xx_it.c */
+uint32_t usbh_isr_count(void);
+uint64_t usbh_isr_cycles(void);
 static struct hid_state dut_st[HID_MAX_IFACES], dut_merged;
 static uint32_t dut_lost_seen;
 static enum usbh_state dut_state_seen;
@@ -117,6 +139,7 @@ struct rate {
 };
 static struct rate dut_rate[HID_MAX_IFACES];
 static uint64_t dut_rate_at;
+static struct dutrate_sched dut_rate_sched;
 
 int port_dut_ready(void) { return usbh_info()->state == USBH_RUN; }
 
@@ -147,7 +170,9 @@ static void dut_report(const struct usbh_rpt *r)
     }
     k->last_t = r->t;
 
-    if (rpt_log) {
+    if (rpt_log && cdc_busy()) {
+        rpt_log_skipped++; /* waiting here would stall the report queue (8-24k reports/s) */
+    } else if (rpt_log) {
         char hex[2 * 16 + 1];
         uint16_t n = len > 16 ? 16 : len;
         for (uint16_t i = 0; i < n; i++) snprintf(hex + 2 * i, 3, "%02x", r->data[i]);
@@ -155,6 +180,28 @@ static void dut_report(const struct usbh_rpt *r)
         out("RPT;if=%u;len=%u;t_us=%.3f;gap=%u;dx=%ld;dy=%ld;buttons=%lx;data=%s", in->ifc[r->ifc].d.number, r->len,
             tb_us(r->t), r->gap, (long)d.dx, (long)d.dy, (unsigned long)dut_st[r->ifc].buttons, hex);
     }
+}
+
+static int dut_rate_busy(void *ctx)
+{
+    (void)ctx;
+    return cdc_busy();
+}
+
+static void dut_rate_send(void *ctx, int i)
+{
+    const struct usbh_info *in = ctx;
+    struct rate *k = &dut_rate[i];
+    if (!k->n) return;
+    char per[16];
+    /* period_us stays the service interval (bInterval) the page has always read;
+     * report_period_us = period_us / hb (high-bandwidth: 62.5) */
+    out("DUTRATE;if=%u;n=%lu;mean_us=%.3f;min_us=%lu;max_us=%lu;period_us=%lu"
+        ";hb=%u;report_period_us=%s",
+        in->ifc[i].d.number, (unsigned long)k->n, (double)k->sum / k->n, (unsigned long)k->min,
+        (unsigned long)k->max, (unsigned long)in->ifc[i].period_us, in->ifc[i].hb,
+        usbh_fmt_us(per, sizeof per, usbh_period_ns(&in->ifc[i])));
+    k->n = 0, k->sum = 0, k->min = k->max = 0;
 }
 
 static void dut_poll(uint64_t now)
@@ -166,6 +213,7 @@ static void dut_poll(uint64_t now)
         memset(dut_st, 0, sizeof(dut_st));
         memset(&dut_merged, 0, sizeof(dut_merged));
         memset(dut_rate, 0, sizeof(dut_rate));
+        dutrate_reset(&dut_rate_sched);
         ctl_dut_reset();
         pr_cancel();
     }
@@ -175,15 +223,15 @@ static void dut_poll(uint64_t now)
     }
     if (now >= dut_rate_at) {
         dut_rate_at = now + ms_to_ticks(1000);
-        for (int i = 0; i < in->nif && in->state == USBH_RUN; i++) {
-            struct rate *k = &dut_rate[i];
-            if (!k->n) continue;
-            out("DUTRATE;if=%u;n=%lu;mean_us=%.3f;min_us=%lu;max_us=%lu;period_us=%lu", in->ifc[i].d.number,
-                (unsigned long)k->n, (double)k->sum / k->n, (unsigned long)k->min, (unsigned long)k->max,
-                (unsigned long)in->ifc[i].period_us);
-            k->n = 0, k->sum = 0, k->min = k->max = 0;
-        }
+        uint32_t have = 0;
+        for (int i = 0; i < in->nif && in->state == USBH_RUN; i++)
+            if (dut_rate[i].n) have |= 1u << i;
+        dutrate_mark(&dut_rate_sched, have);
     }
+    /* telemetry never waits for a busy CDC: pending interfaces go out on later
+     * passes as it frees (round-robin, dutrate.c); the interval keeps accumulating */
+    if (in->state == USBH_RUN)
+        dutrate_service(&dut_rate_sched, in->nif, dut_rate_busy, dut_rate_send, (void *)in);
     pr_poll(ctl_run_active()); /* POLLRATE dump: one line per pass, never during a run */
 }
 
@@ -211,14 +259,38 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
         const struct usbh_ifc *f = 0; /* main interface: the first polled one */
         for (int i = 0; i < in->nif && !f; i++)
             if (in->ifc[i].polled) f = &in->ifc[i];
-        out("STATE;fw=itlubs-bench-%s;tb_hz=%lu;ctl=%d;run=%d;drops=%lu;guard_latched=%lu;guard_crit_cyc=%lu;"
-            "dut=%s;dut_vid=%04x;dut_pid=%04x;dut_speed=%s;dut_binterval=%u;dut_period_us=%lu;dut_lost=%lu;dut_resync=%lu",
-            FW_VERSION, (unsigned long)TB_HZ, usbd_ctl.dev_state,
-            ctl_run_active(), (unsigned long)ev_drops(), (unsigned long)guard_latched(),
-            (unsigned long)guard_crit_cycles(), dst[in->state], in->vid, in->pid,
-            in->state == USBH_RUN ? (in->speed == HID_SPEED_HIGH ? "high" : in->speed == HID_SPEED_FULL ? "full" : "low")
-                                  : "none",
-            f ? f->d.binterval : 0, (unsigned long)(f ? f->period_us : 0), (unsigned long)usbh_lost(), (unsigned long)usbh_resync());
+        char per[16], line[CTL_LINE_MAX + 1];
+        uint32_t isr_n = usbh_isr_count();
+        struct ctl_state st = {
+            .fw = FW_VERSION,
+            .tb_hz = TB_HZ,
+            .ctl = usbd_ctl.dev_state,
+            .run = ctl_run_active(),
+            .drops = ev_drops(),
+            .guard_latched = guard_latched(),
+            .guard_crit_cyc = guard_crit_cycles(),
+            .dut = dst[in->state],
+            .vid = in->vid,
+            .pid = in->pid,
+            .speed = in->state == USBH_RUN
+                         ? (in->speed == HID_SPEED_HIGH ? "high" : in->speed == HID_SPEED_FULL ? "full" : "low")
+                         : "none",
+            .binterval = f ? f->d.binterval : 0,
+            .period_us = f ? f->period_us : 0,
+            .lost = usbh_lost(),
+            .resync = usbh_resync(),
+            .hb = !f ? "0" : f->hb_unsupported ? "unsupported" : f->hb >= 3 ? "3" : f->hb == 2 ? "2" : "1",
+            .report_period_us = f ? usbh_fmt_us(per, sizeof per, usbh_period_ns(f)) : "0",
+            .pid_odd = usbh_pid_odd(),
+            .q_max = usbh_queue_max(),
+            .isr_max_cyc = usbh_isr_max_cycles(),
+            .isr_mean_cyc = isr_n ? (unsigned long)(usbh_isr_cycles() / isr_n) : 0,
+            .rpt_max_cyc = rpt_cyc_max,
+            .rptlog_skipped = rpt_log_skipped,
+            .tx_refused = txpace_refused(),
+        };
+        ctl_format_state(line, sizeof line, &st);
+        out("%s", line);
     } else if (!strcmp(cmd, "CLOSE") || !strcmp(cmd, "OPEN") || !strcmp(cmd, "PULSE")) {
         if (cmd[0] == 'C' && !a1) {
             closer_release_at = 0;
@@ -287,7 +359,11 @@ static int loop_rpt_peek_t(uint64_t *t) { return usbh_peek_t(t); }
 static void loop_rpt_take(void)
 {
     struct usbh_rpt r;
-    if (usbh_pop(&r)) dut_report(&r);
+    if (!usbh_pop(&r)) return;
+    uint32_t c0 = DWT->CYCCNT;
+    dut_report(&r); /* decode, matcher, POLLRATE (RPTLOG's line, if any, included) */
+    uint32_t d = DWT->CYCCNT - c0;
+    if (d > rpt_cyc_max) rpt_cyc_max = d;
 }
 static const struct loop_src loop_src = {ev_peek, ev_pop, loop_event, loop_rpt_peek_t, loop_rpt_take};
 
@@ -415,6 +491,7 @@ int main(void)
 
     for (;;) {
         uint64_t now = tb_now();
+        txpace_pass();
         ctl_commands(); /* STOP (all actuators off, then STOPPED) or one command line */
         if (closer_release_at && now >= closer_release_at) {
             closer_release_at = 0;

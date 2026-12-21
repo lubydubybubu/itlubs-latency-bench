@@ -280,13 +280,23 @@ HS 배선(ULPI 12가닥 60 MHz, D+/D− 90 Ω)과 연속된 GND면 때문에 PCB
 - **유효 폴링레이트** = 1 / (표본 표준편차 × √12) → 894 Hz. 균일 분포 폭 W의 표준편차가 W/√12인 것을 이용해 폴링 간격 W를 거꾸로 구한 값입니다.
 - **MAD 유효 폴링레이트** = 1 / (4 × MAD) → 1188 Hz. 균일 분포의 MAD가 W/4인 것을 이용합니다(이상치에 강함).
 
+**측정 오차가 주는 치우침(8 / 16 kHz).** 보드 잡음 e(온셋 입력, 리포트 시각, TIM2 5 ns 양자화)는 폴링 대기와 독립이라 분산이 더해집니다: σ² = T²/12 + σ_e², 추정값 = f / √(1 + 12σ_e²/T²). **잡음은 추정값을 낮추기만 합니다.** `sim/poll_error_budget.py`(결과 `sim/results/poll_error_budget.md`, CI `sim` 잡에서 `--check`)의 값:
+
+| 잡음 | σ_e | 8 kHz (T 125 µs, σ 36.1 µs) | 16 kHz 균등 간격 (T 62.5 µs, σ 18.0 µs) | 32 kHz (참고) |
+|---|---|---|---|---|
+| 센서(MOTION 폭 0.25 µs + 리포트 시각 U(0.1, 1) µs) | 0.29 µs | −0.00 % | −0.01 % | −0.2 % |
+| 클릭·키 최악(클로저 가변 오차 −0.45/+4.81 µs를 양 끝 두 점으로 + 리포트 시각 U(0, 6.5) µs) | 3.23 µs | −0.40 % | −1.57 % | −5.9 % |
+| 스트레스: σ_e = 5 µs | 5 µs | −0.95 % | −3.6 % | −12 % |
+
+표본 수에서 오는 흔들림(1 sd)은 N = 1010에서 1.4 %, N = 30에서 8 %로, 16 kHz까지는 보드 잡음보다 같거나 큽니다. 그래서 **지원 범위는 리포트 간격 62.5 µs(16 kHz)까지**이고, 그보다 촘촘하면 클릭·키 최악 조건에서 치우침이 수 %가 됩니다. 단, USB 2.0 HS 인터럽트 엔드포인트의 서비스 주기는 125 µs가 최소라, 16 kHz 균등 간격은 HS 장치로는 나올 수 없습니다. High-bandwidth "16/24 kHz" 장치는 리포트가 125 µs 서비스마다 몰려 나가, 모델에서 평균 약 10.1–10.2 kHz(2 × 1024 B) / 12.8–13.1 kHz(3 × 1024 B)로 읽힙니다. 한 측정(N = 1010)의 값은 9.8–10.6 / 12.5–13.5 kHz이고, 장치 틱과 호스트 마이크로프레임의 위상은 이 값을 0.5 % 미만 움직일 뿐이라 흔들림은 주로 표본 수에서 옵니다. 재활성화 지연과 리포트 시각 지연은 **가정값**입니다(4.3.2, 같은 스크립트, 실보드 확인 전). 장치 자체의 흔들림(디바운스, 센서 프레임, MCU 루프)은 이 표에 없고 같은 방향(낮게)으로 더해집니다.
+
 **주의**: 레거시 페이지 `web/benchmark-legacy/index.html`은 `1,000,000 ÷ (중앙값 + MAD)`처럼 다른 식을 씁니다. 지시에 따라 페이지는 고치지 않고 H743 프로토콜만 추가했으므로, 오너 페이지와 같은 숫자를 내려면 이 두 식으로 맞추는 작업이 따로 필요합니다.
 
 ---
 
 ## 4. 펌웨어와 웹
 
-### 4.1 펌웨어 골격 (`firmware/h743`, 0.11.1)
+### 4.1 펌웨어 골격 (`firmware/h743`, 0.11.2)
 
 STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = stm32cube`)로 작성했습니다. CI의 `h743` 잡이 `pio run`으로 빌드합니다.
 
@@ -302,10 +312,11 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 | 구동 출력 가드(SOL_IN, EM IN1/IN2 = TIM1 하드웨어 차단, TIM6 펄스 차단, TIM7 최대 ON 500 ms, 차단 래치) | 구현(실보드 검증 전, 아래 4.1.1 벤치 확인 항목) |
 | DUT 호스트 캡처(ULPI 호스트, HID 열거와 디스크립터 해석, bInterval 폴링, OTG_HS 인터럽트 타임스탬프, 4.3) | 구현(실보드 검증 전, 4.3.6) |
 | `POLLRATE` 폴링레이트 캡처(움직이는 인터페이스의 연속 리포트 n개를 TIM2로 찍어 간격을 `PRD` 줄로 출력, `src/pollrate.c`, 0.11.1) | 구현(실보드 검증 전) |
+| HS high-bandwidth 인터럽트 IN(mult 1, 2: 마이크로프레임당 2–3 트랜잭션, 패킷마다 리포트와 시각, `DUTIF` `hb`/`svc_us`, 0.11.2), 리포트 링 1024, RPTLOG 비차단, `STATUS`의 처리량 지표(4.3.7) | 구현(실보드 검증 전) |
 | `CLICKCH`/`CLICKRUN` 클릭/키 실행(타깃·배선·온셋, 클로저 → 배선 방향의 SENSE 엣지 → 해당 버튼/키 리포트, 누름과 뗌, 4.4) | 구현(실보드 검증 전, 4.4.6) |
 
-명령: `STATUS`, `CLOSE`, `OPEN`, `PULSE <ms>`, `SOLRUN <interval> <duration> <count>`(별칭 `EMRUN`), `CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]`, `CLICKRUN <interval> <hold> <count>`, `EMOUT FWD|REV|OFF`, `DUTPOLL BINTERVAL|FRAME`, `RPTLOG ON|OFF`, `POLLRATE <10..4000>|OFF`(0.11.1), `STOP`. (펌웨어 0.11.1. 0.10.0의 채널 인자, `HSMODE`, `HIDMOVE`, `HIDCLICK`은 v0.9 보드에 해당 하드웨어가 없어 뺐습니다.)
-출력: `EV;src=<sense|motion|sol>;node=<low|high>;t_us=`(`sol` = 솔레노이드 SW 노드, low = 구동 중), `ACT;on=;t_us=`, `SOL;n=;on=;t_us=`(게이트 명령), `EMOUT;…`, `DUT;…`, `DUTIF;…`, `DUTRATE;…`, `RPT;…`(`RPTLOG ON`일 때만), `POLLRATE;state=armed|dumping|idle|done;…`, `PRD;i=<첫 인덱스>;d=<틱>,…`(간격, 200 MHz 틱, 줄당 20개, 실행 중에는 미뤘다가 CDC가 받을 때까지 다시 보냄, `STOP`이 버림), `RES;…`, `CLICKCH;…`, `DONE;…`, `STOPPED`, `STATE;…`(`dut=`, `dut_vid`, `dut_pid`, `dut_speed`, `dut_binterval`, `dut_period_us`, `dut_lost`, `dut_resync` 포함), `ERR;…`(가드 동작 시 `ERR;cmd=GUARD;reason=pulse|max_on;trips=<n>`, 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio;irq=<n>`). `STATE;…`에는 `guard_latched`(0이 아니면 구동 거부 중)와 `guard_crit_cyc`(가드가 PRIMASK로 인터럽트를 막은 가장 긴 구간, 400 MHz CPU 사이클)가 붙습니다.
+명령: `STATUS`, `CLOSE`, `OPEN`, `PULSE <ms>`, `SOLRUN <interval> <duration> <count>`(별칭 `EMRUN`), `CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]`, `CLICKRUN <interval> <hold> <count>`, `EMOUT FWD|REV|OFF`, `DUTPOLL BINTERVAL|FRAME`, `RPTLOG ON|OFF`, `POLLRATE <10..4000>|OFF`(0.11.1), `STOP`. (펌웨어 0.11.2. 0.10.0의 채널 인자, `HSMODE`, `HIDMOVE`, `HIDCLICK`은 v0.9 보드에 해당 하드웨어가 없어 뺐습니다.)
+출력: `EV;src=<sense|motion|sol>;node=<low|high>;t_us=`(`sol` = 솔레노이드 SW 노드, low = 구동 중), `ACT;on=;t_us=`, `SOL;n=;on=;t_us=`(게이트 명령), `EMOUT;…`, `DUT;…`, `DUTIF;…`, `DUTRATE;…`, `RPT;…`(`RPTLOG ON`일 때만), `POLLRATE;state=armed|dumping|idle|done;…`, `PRD;i=<첫 인덱스>;d=<틱>,…`(간격, 200 MHz 틱, 줄당 20개, 실행 중에는 미뤘다가 CDC가 받을 때까지 다시 보냄, `STOP`이 버림), `RES;…`, `CLICKCH;…`, `DONE;…`, `STOPPED`, `STATE;…`(한 줄 최대 509자: `out()`은 CDC 송신 버퍼 512바이트에 맞춤, 예전 253자 제한으로 0.11.2의 뒤쪽 필드가 잘렸음. `dut=`, `dut_vid`, `dut_pid`, `dut_speed`, `dut_binterval`, `dut_period_us`(서비스 주기, 정수), `dut_lost`, `dut_resync`, 0.11.2부터 그 뒤에 `dut_hb`, `dut_report_period_us`(서비스 주기 / hb, 소수 가능), `dut_pid_odd`, `dut_q_max`, `usbh_isr_max_cyc`, `usbh_isr_mean_cyc`, `rpt_max_cyc`, `rptlog_skipped`, `tx_refused`(4.3.7) 포함), `ERR;…`(가드 동작 시 `ERR;cmd=GUARD;reason=pulse|max_on;trips=<n>`, 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio;irq=<n>`). `STATE;…`에는 `guard_latched`(0이 아니면 구동 거부 중)와 `guard_crit_cyc`(가드가 PRIMASK로 인터럽트를 막은 가장 긴 구간, 400 MHz CPU 사이클)가 붙습니다.
 
 명령 수신: USB 인터럽트가 줄을 4칸 큐에 넣고 메인 루프가 하나씩 처리합니다. `STOP`은 큐를 거치지 않고 인터럽트에서 바로 우선 플래그를 세우므로, 큐가 차 있거나 `STATUS` 등이 처리 대기 중이어도 버려지지 않습니다. 메인 루프는 STOP 확인과 줄 꺼내기를 **한 임계 구역**(`cmdq_next`)에서 하므로, 그 사이에 다른 줄과 STOP이 끼어들 수 없습니다. STOP을 받으면 STOP보다 먼저 받은 줄을 모두 버리고, 상태 플래그와 상관없이 **모든 구동 출력(솔레노이드 게이트, EM OUT IN1/IN2, MARKER)을 무조건 끄고**, 클로저를 연 뒤 `STOPPED`를 보냅니다. 호스트가 읽지 않아 전송이 실패하면 성공할 때까지 다시 보내며, 그동안 STOP 뒤에 온 줄은 실행하지 않습니다. 실행 중에 `SOLRUN`을 다시 받아도 먼저 솔레노이드를 끄고 시작합니다. 큐가 넘쳐 다른 줄을 버리면 `ERR;cmd=RX;reason=overflow;dropped=<n>`을 보냅니다.
 
@@ -390,14 +401,17 @@ PC 쪽 네이티브 코드는 없습니다. 선택적으로 웹 페이지가 `ev
 - **리포트 프로토콜**을 씁니다(PC와 같음. 8 kHz 등 고속 모드는 대부분 리포트 프로토콜에서만 동작). 리포트 디스크립터에서 버튼, X/Y, 키를 찾지 못한 부트 인터페이스만 부트 프로토콜과 고정 레이아웃으로 바꿉니다. 장치가 `SET_PROTOCOL boot`를 거부(STALL, 오류, 시간 초과)하면 부트 레이아웃을 쓰지 않습니다. 해석한 리포트 디스크립터에 쓸 것이 있으면 리포트 프로토콜 그대로 그것을 쓰고, 없으면 그 인터페이스를 쓰지 않습니다(`DUTIF;…;proto=none;polled=0;…;err=set_protocol`, 웹 페이지 "사용 불가"). 쓸 수 있는 인터페이스가 하나도 없으면 `DUT;state=error;step=start;reason=no_usable_iface`입니다.
 - 알트 세팅 0의 HID 인터페이스 중 인터럽트 IN 엔드포인트가 있는 것을 최대 4개까지, 그중 버튼/X/Y/키가 있는 것을 모두 동시에 폴링합니다(게이밍 마우스와 키보드는 인터페이스가 여러 개이고 키가 NKRO 인터페이스로 나오는 경우가 많음). 버튼과 키 상태는 인터페이스를 합쳐(OR) 판정합니다.
 - 리포트 디스크립터 해석(`hidparse.c`): Input 항목만, 리포트 ID별 비트 위치. Button 페이지(버튼 1–32), Generic Desktop X/Y/휠(크기 1–32비트, 12비트 묶음 포함, 논리 최소값이 음수면 부호 있음. X/Y는 Relative 항목만 움직임으로 봅니다. 조이스틱, 태블릿, 디지타이저의 Absolute X/Y는 위치라서 움직임 판정에 쓰지 않습니다), Keyboard 페이지의 비트맵(수식키, NKRO)과 배열(6KRO, ErrorRollOver면 이전 상태 유지). 확장(4바이트) usage, Push/Pop, long item. Consumer와 벤더 페이지는 건너뜁니다. 리포트는 앞 64바이트까지 해석합니다.
-- 범위 밖: 허브, HS high-bandwidth 엔드포인트(mult > 0, 마이크로프레임당 한 트랜잭션만 씀), 등시 전송, 서스펜드/원격 깨우기, Output 리포트(LED).
+- **HS high-bandwidth 인터럽트 IN**(wMaxPacketSize 비트 12..11 = mult 1, 2, 펌웨어 0.11.2): 서비스 주기(bInterval)마다 한 마이크로프레임 안에서 mult+1개 트랜잭션을 씁니다(4.3.2). mult 3(예약값), FS/LS의 mult 비트(예약), `-DUSBH_HB=0` 빌드에서는 한 트랜잭션만 쓰고 `DUTIF`에 `hb=unsupported`로 밝힙니다(조용히 덜 폴링하지 않음).
+- 범위 밖: 허브, 등시 전송, 서스펜드/원격 깨우기, Output 리포트(LED).
 
 #### 4.3.2 폴링
 
 - **PC와 같은 주기**(기본, `DUTPOLL BINTERVAL`): HS는 2^(bInterval−1) × 125 µs(bInterval 1 = 8 kHz), FS/LS는 bInterval ms를 2의 거듭제곱으로 내린 값(최대 32 ms, EHCI/xHCI와 같음). `DUTPOLL FRAME`은 매 (마이크로)프레임 폴링합니다(PC보다 빠름, 비교용).
-- 다음 IN 요청은 완료나 NAK 직후 **인터럽트 안에서** 냅니다(다음 프레임이 차례면 바로, 아니면 그 한 프레임 전 SOF 인터럽트에서). 메인 루프가 바빠도 폴링이 밀리지 않습니다. HAL은 URB_DONE 콜백 뒤에 데이터 토글을 바꾸므로 재요청은 HAL 처리기가 끝난 뒤에 합니다.
+- 다음 IN 요청은 완료나 NAK 직후 **인터럽트 안에서** 냅니다(다음 프레임이 차례면 바로, 아니면 그 한 프레임 전 SOF 인터럽트에서). 메인 루프가 바빠도 폴링이 밀리지 않습니다. 재요청은 HAL 처리기가 끝난 뒤에 하고, 요청의 데이터 PID는 HAL이 요청마다 한 번 바꾸는 토글이 아니라 **코어가 마지막으로 받은 패킷의 PID**(GRXSTSP.DPID: DATA0 다음은 DATA1, DATA1 다음은 DATA0)로 정합니다. 한 요청에 패킷이 0–3개 와도 순서가 맞습니다.
+- **High-bandwidth**(HS, mult > 0): 요청 하나 = 서비스 주기 하나 = 한 마이크로프레임 안의 트랜잭션 최대 mult+1개. 채널에 `HCCHAR.MC = mult+1`, `PKTCNT = mult+1`(XFRSIZ = (mult+1) × MPS)을 걸면 코어가 IN 토큰을 연달아 냅니다. MPS를 꽉 채운 패킷 뒤에 트랜잭션이 남았으면 `rx_drain`이 pop하자마자 채널을 다시 켭니다(HAL의 RXFLVL 처리와 같음). 짧은 패킷, NAK, 또는 mult+1개째에서 그 마이크로프레임은 끝납니다(EHCI/xHCI와 같음). **패킷 하나 = 리포트 하나**이고 각자 자기 pop 직후 TIM2로 찍혀 짝짓기, `POLLRATE`, `RPTLOG`에 따로 들어갑니다. 데이터 PID: USB 2.0 5.9.1에서 high-bandwidth **인터럽트** 엔드포인트는 트랜잭션마다 DATA0/DATA1 토글을 그대로 씁니다(DATA2/MDATA는 등시 방식). 코어가 받아들인 DATA2/MDATA 패킷은 리포트로 내고 `STATE`의 `dut_pid_odd`로 셉니다. RX FIFO는 시작할 때 3200바이트(0x320 워드)로 늘려(쓰지 않는 주기 TX FIFO 몫, 합계는 HAL이 쓰던 0x3E0 워드 그대로) 한 마이크로프레임의 1024바이트 × 3이 처리기가 늦어도 들어갑니다.
+- **주의(지연 기준)**: high-bandwidth 장치의 트랜잭션은 125 µs 서비스마다 연달아(오래된 리포트부터) 나갑니다. 1024바이트 트랜잭션 하나가 버스에서 약 17.8 µs(토큰 + DATA 1032바이트 + ACK, 비트 스터핑 전)이고, 그 사이에 펌웨어의 채널 재활성화(GRXSTSP pop 시점, 가정 0.3–2 µs)가 들어갑니다. 자극은 다음 장치 틱, 다음 서비스, 버스트 안의 자리를 차례로 기다리므로 지연 폭은 U(0, 125 µs)보다 좁지만 U(0, 125/n µs)보다 훨씬 넓습니다. `sim/poll_error_budget.py` 모델에서 지연으로 구한 실 폴링레이트(3.7)는 평균 약 10.1–10.2 kHz(2 × 1024 B, "16 kHz") / 12.8–13.1 kHz(3 × 1024 B, "24 kHz")이고, 한 측정(N = 1010)은 9.8–10.6 / 12.5–13.5 kHz입니다(장치 틱과 호스트 마이크로프레임의 위상에 따른 차이는 0.5 % 미만). 이때 지연 분포는 균일하지 않아 1e6/(√12·σ)는 주기가 아니라 요약값일 뿐입니다. 재활성화 지연과 리포트 시각 지연 분포는 실측 전 가정값입니다. 리포트 간격 측정(`POLLRATE`)에는 짧은 간격(같은 마이크로프레임, 1024바이트면 약 18–20 µs)과 긴 간격이 번갈아 보이고 평균이 125/(mult+1) µs입니다.
 - 장치는 보드의 프레임 시계와 상관없이 움직임/클릭을 만들므로, PC에서처럼 폴링 대기(0 ~ 주기)가 결과에 균일하게 섞입니다. 3.7의 유효 폴링레이트 식이 기대는 성질 그대로입니다.
-- **설정 주기**는 `DUTIF`의 `binterval`, `period_us`로, **잰 리포트 간격**은 `DUTRATE`(1초마다 인터페이스별 리포트 수, 평균, 최소, 최대 µs)로 보냅니다. 마우스는 움직일 때만 리포트를 보내므로(멈춰 있으면 NAK) 잰 간격은 계속 움직이는 동안의 값입니다.
+- **설정 주기**는 `DUTIF`의 `binterval`, `period_us`(리포트 주기 = `svc_us` / `hb`, 소수 가능: 62.5, 41.666), `svc_us`(서비스 주기), `hb`(서비스 주기당 트랜잭션 1–3 또는 `unsupported`)로, **잰 리포트 간격**은 `DUTRATE`(1초마다 인터페이스별 리포트 수, 평균, 최소, 최대 µs, `period_us` = 서비스 주기(정수, 페이지가 읽던 그대로), 0.11.2부터 `hb`, `report_period_us`)로 보냅니다. `STATE`와 `DUTRATE`의 기존 필드는 형식을 바꾸지 않았고(페이지 테스트가 형식 문자열을 확인), 새 필드는 뒤에 붙였습니다. 마우스는 움직일 때만 리포트를 보내므로(멈춰 있으면 NAK) 잰 간격은 계속 움직이는 동안의 값입니다.
 
 #### 4.3.3 타임스탬프 위치와 남는 오차
 
@@ -414,6 +428,8 @@ RX FIFO를 먼저 비우는 이유: HAL은 채널 인터럽트(HCINT)를 RXFLVL�
 | RXFLVL → 처리기 진입 | 보통 0.1 µs 미만, 최악 수 µs(실측 필요) | 진입 12사이클(400 MHz). 더 높은 우선순위(가드 0, TIM2 캡처 1, EXTI 2)의 짧은 처리기와 `irq_mask_save`(BASEPRI) 구간이 앞서면 그만큼 늦어집니다. OTG_HS 처리기가 HAL 부분(SOF, 채널 인터럽트, 재요청)을 실행하는 중에 들어온 패킷은 그 처리기가 끝나고 다시 진입할 때까지(한 번 실행 시간, 약 1–3 µs 추정) 늦어집니다. |
 | 진입 → pop 뒤 TIM2 읽기 | 약 0.05–0.1 µs, 같은 인터럽트에서 앞선 항목이 있으면 그 FIFO 읽기만큼 더(64바이트 약 0.1 µs) | GINTSTS 읽기, GRXSTSP pop, `tb_now`. 늦어지는 쪽으로만 작용합니다. |
 | 장치가 리포트를 준비한 시각 → 토큰 | 0 ~ 폴링 주기 | 오차가 아니라 측정하려는 값(장치 + 폴링 대기)의 일부입니다. PC도 같은 대기를 겪습니다. |
+
+High-bandwidth의 둘째, 셋째 패킷도 위 표와 같습니다. 채널은 앞 패킷의 GRXSTSP pop 직후, FIFO를 읽기 **전에** 다시 켜므로 다음 IN 토큰이 그 FIFO 읽기(최대 1024바이트, 256워드, 약 6.4 µs 이하로 추정)를 기다리지 않고, 그 읽기는 다음 패킷이 버스에 실리는 시간(1024바이트 약 17.3 µs)보다 짧아 뒤 패킷의 시각을 밀지 않습니다(실측 확인 대상, 4.3.6의 9). XFRC 뒤 high-bandwidth 채널은 **halt를 요청하고 CHH를 받은 뒤에만** 다시 씁니다(RM0433: 코어는 high-bandwidth 주기 IN 채널을 XFRC에서 끄지 않음. 예: 첫 패킷이 짧아 PKTCNT가 남은 경우. CubeH7 HAL의 인터럽트 XFRC 경로는 halt 없이 URB_DONE만 알림). CHH가 늦으면 SOF가 와도 다시 걸지 않고, 요청 감시 시간(주기 + 8 마이크로프레임)이 지나면 halt를 다시 요청하고 손실 하나로 셉니다(살아 있는 채널은 절대 다시 프로그래밍하지 않음). 받아들여진 0바이트 패킷(ZLP)도 트랜잭션이므로 데이터 PID를 넘깁니다(리포트는 아님). 예전에는 ZLP를 먼저 걸러 PID가 그대로 남아, 다음 요청이 방금 쓴 PID를 요구해 장치의 다음 리포트가 중복으로 버려질 수 있었습니다(보통 장치도 해당).
 
 `OTG_HS`는 호스트 모드에서 우선순위 3(`IRQ_PRIO_USBH`, `irq.h`)입니다. EXTI(2)보다 낮게 두어 긴 USB 처리기가 SOL_SENSE의 엣지 시각을 밀지 않게 했고, CDC(OTG_FS, 6)보다 높습니다. MOTION과 SENSE1은 TIM2 하드웨어 캡처라 인터럽트 지연과 상관없습니다.
 
@@ -432,7 +448,9 @@ RX FIFO를 먼저 비우는 이유: HAL은 채널 인터럽트(HCINT)를 RXFLVL�
 
 #### 4.3.5 호스트 테스트 (CI, 하드웨어 없이)
 
-- `test_usbh`(`usbh.c` + `hidparse.c` 그대로, `fake/stm32h7xx_hal.h` 위의 OTG_HS 코어/HAL HCD/장치 시뮬레이터. HAL 처리 순서는 실제와 같게 SOF → 채널 인터럽트 → RXFLVL): `stamp` = 처리기의 k번째 타이머 읽기 직후에 패킷이 들어와도 리포트 시각 ≥ 패킷 시각, `order` = XFRC와 RXFLVL이 함께 서 있어도 리포트가 남음, `drop` = 한 요청에 온 두 번째 패킷은 따로 리포트(합쳐지지 않음, `resync`로 셈), 담을 수 없는 패킷은 손실로 세어지고 다음 리포트에 gap, `interleave` = 진입 시 비운 뒤 HAL 진입에서 DATA+XFRC가 들어와도 3바이트 리포트 두 개(합쳐지지 않음), `sweep` = 패킷 B를 처리기의 모든 시험 지점(진입 비움 후, HAL 진입, SOF 후, HCINT 읽은 뒤 콜백 전, 콜백 안 비움 후, HCINT 후, HAL 복귀 후, 파이프 재요청 직전, 다음 SOF 인터럽트들)에 넣어도 패킷마다 리포트 하나, 크기 정확, gap·손실 0(물리 모드: 장치는 걸린 요청에만 응답, resync 0 / 원시 모드: 상태와 상관없이 그 지점에 넣음; XFRC 동시/마커 pop 시; 앞선 패킷 A 있음/없음), `boot` = `SET_PROTOCOL boot` 수락(부트 레이아웃), 거부(인터페이스 사용 불가, `no_usable_iface`), 한 인터페이스만 거부(나머지는 리포트 프로토콜로 폴링). `stamp`/`order`/`drop`/`boot`는 해당 수정 전 `usbh.c`에서, `interleave`/`sweep`은 ea5da6c의 `usbh.c`에서 실패하는 것을 확인했습니다(6바이트로 합쳐진 리포트).
+- `test_usbh`(`usbh.c` + `hidparse.c` 그대로, `fake/stm32h7xx_hal.h` 위의 OTG_HS 코어/HAL HCD/장치 시뮬레이터. HAL 처리 순서는 실제와 같게 SOF → 채널 인터럽트 → RXFLVL): `stamp` = 처리기의 k번째 타이머 읽기 직후에 패킷이 들어와도 리포트 시각 ≥ 패킷 시각, `order` = XFRC와 RXFLVL이 함께 서 있어도 리포트가 남음, `drop` = 한 요청에 온 두 번째 패킷은 따로 리포트(합쳐지지 않음, `resync`로 셈), 담을 수 없는 패킷은 손실로 세어지고 다음 리포트에 gap, `interleave` = 진입 시 비운 뒤 HAL 진입에서 DATA+XFRC가 들어와도 3바이트 리포트 두 개(합쳐지지 않음), `sweep` = 패킷 B를 처리기의 모든 시험 지점(진입 비움 후, HAL 진입, SOF 후, HCINT 읽은 뒤 콜백 전, 콜백 안 비움 후, HCINT 후, HAL 복귀 후, 파이프 재요청 직전, 다음 SOF 인터럽트들)에 넣어도 패킷마다 리포트 하나, 크기 정확, gap·손실 0(물리 모드: 장치는 걸린 요청에만 응답, resync 0 / 원시 모드: 상태와 상관없이 그 지점에 넣음; XFRC 동시/마커 pop 시; 앞선 패킷 A 있음/없음), `boot` = `SET_PROTOCOL boot` 수락(부트 레이아웃), 거부(인터페이스 사용 불가, `no_usable_iface`), 한 인터페이스만 거부(나머지는 리포트 프로토콜로 폴링), `hb` = high-bandwidth: 디스크립터 → `HCCHAR.MC`·`PKTCNT`·`DUTIF`(`period_us=62.5;svc_us=125;hb=2`, mult 2 → 41.666/`hb=3`, bInterval 4 → 500/1000, mult 3과 FS → 한 트랜잭션), 시뮬레이터 코어가 MPS를 채운 패킷 뒤 채널을 멈추고 처리기가 다시 켜야 다음 패킷을 받는 모델에서 2 × 1024 / 1024+짧은 패킷 / 짧은 패킷 하나 / 1024+NAK / NAK의 200 마이크로프레임과 3 × 1024의 100 마이크로프레임: 패킷마다 리포트 하나, 순서, 시각 증가, 요청마다 호스트 PID = 장치 PID, resync·손실 0, DATA2 패킷은 리포트 + `pid_odd`. `rate` = 8 kHz(bInterval 1), 16 kHz(2 × 1024), 24 kHz(3 × 1024)에서 메인 루프가 매 마이크로프레임 비울 때 4000개 연속 리포트(gap 0), 메인 루프가 20 ms 멈춰도(`cdc_write`의 최대 대기) 큐 160/320/480개로 손실 0, 링(1023개)을 넘기면 손실로 세고 다음 리포트에 gap. 채널 재활성화, PID 갱신, 트랜잭션 수 판정, MC 설정을 하나씩 되돌리면 `hb`가 실패하는 것을 확인했습니다. `stamp`/`order`/`drop`/`boot`는 해당 수정 전 `usbh.c`에서, `interleave`/`sweep`은 ea5da6c의 `usbh.c`에서 실패하는 것을 확인했습니다(6바이트로 합쳐진 리포트).
+- `test_pollrate`에 high-bandwidth 간격(18.5 µs / 106.5 µs 번갈아) 4000개 캡처와 덤프 추가(평균 62.5 µs, 값 그대로).
+- `test_usbh chh` = high-bandwidth XFRC(짧은 첫 패킷, 1024 × 2, 1024 + 짧은 패킷) 뒤 halt 요청, CHH를 SOF 4번 늦춰도 재요청 없음(시뮬레이터 코어는 살아 있는 채널에 요청을 걸면 실패), CHH 뒤 재요청과 PID, CHH가 아주 늦으면 halt 재요청 + 손실 1 + CHH 뒤 회복. `zlp` = 보통 8 kHz 엔드포인트의 ZLP(DATA0) → 다음 요청 DATA1 → 리포트, 리포트 → ZLP → DATA0; high-bandwidth 1024 + ZLP, ZLP 단독. `stall` = 위 대기 예산. `test_ctl state` = 모든 카운터가 32비트 최댓값이고 문자열이 가장 긴 `STATE` 줄(488자)이 `out()`을 지나 마지막 필드(`tx_refused`)까지 그대로 나감, 509자 줄도 잘리지 않음. 각각 수정 전 코드(halt 없음, ZLP를 PID 갱신 전에 거름, 예산 없음, `out()` 256바이트)에서 실패하는 것을 확인했습니다.
 - `test_hidparse`(`hidparse.c` 그대로): HID 1.11 부록의 부트 마우스와 부트 키보드, 조이스틱과 상대/절대 포인터 혼합 장치(절대 X/Y는 움직임 아님), 리포트 ID와 16비트 X/Y·16버튼·휠·Consumer가 섞인 게이밍 마우스, 12비트 묶음 X/Y, NKRO 비트맵 키보드(실행 병합), 확장 usage·Push/Pop·long item, 잘린 항목·ID 0·짝 없는 Pop·거꾸로 된 범위·벤더 전용 디스크립터, 짧은 리포트, ErrorRollOver, 복합 장치 구성 디스크립터(OUT 엔드포인트, 알트 세팅, 벤더 인터페이스, wTotalLength, mult), bInterval → 주기(HS/FS/LS).
 - `test_match`(`match.c` 그대로): 온셋-리포트 짝짓기, 온셋보다 이른 리포트, 큐 순서가 뒤바뀐 경우, 첫 온셋만 인정, 누름/뗌(상태형), 이미 그 상태(플래그 5)와 그 판정을 뒤집는 리포트, 리포트 손실(짝 전/후, 온셋 전/후, 손실 목록 넘침), 타임아웃(플래그 1, 2).
 - `test_ctl`의 `dut` 그룹(`ctl.c` + `match.c`): `CLICKRUN` 2주기의 누름/뗌 `RES` 줄과 값, 온셋 없음, 이미 놓임, `act` 온셋의 키 실행과 뗌 타임아웃, 손실(플래그 4), DUT 없음(플래그 3), 큐 순서가 뒤바뀐 센서 짝짓기, 인자 검사, 누름 창 중 `STOP`. `drain` 그룹(`loop.c`): 창 끝 시점에 SENSE 엣지와 짝 리포트(앞에 리포트 0개 또는 150개)가 아직 큐에 있어도 타임아웃이 아니라 결과가 나옴(예전 순서에서는 플래그 1, 순서만 고치고 64개 제한을 두면 플래그 2).
@@ -450,6 +468,27 @@ RX FIFO를 먼저 비우는 이유: HAL은 채널 인터럽트(HCINT)를 RXFLVL�
 6. **종단 비교**: 같은 유선 마우스의 클릭을 `CLICKCH b1` + `CLICKRUN`과 XLAT로 각각 재서 분포가 맞는지(폴링 대기만큼의 폭, 평균 차이). 센서 지그(PAW3950)로 `SOLRUN`을 돌려 과거 `rawinput` 결과보다 작거나 같은지(3.5).
 7. **클로저와 SENSE 극성**: 4.4.6.
 8. **DUT 전원**: 고전력 키보드에서 VBUS 500 mA 제한(8장 6번)과 열거 안정성.
+9. **High-bandwidth(0.11.2)**: mult 1/2 엔드포인트를 가진 장치(없으면 개발 보드로 만든 HS HID 장치, 예: wMaxPacketSize 0x0C00, 1024바이트 리포트 2개/마이크로프레임)로 (a) 분석기에서 마이크로프레임마다 IN 토큰이 mult+1개 연달아 나가고 짧은 패킷/NAK 뒤에 멈추는지, PID 순서(DATA0/DATA1 토글)가 맞는지, (b) 슬레이브 모드에서 MPS 패킷 뒤 채널 재활성화가 같은 마이크로프레임 안에 일어나는지(아니면 `FRMOR`), (c) `DUTRATE` 평균이 62.5/41.7 µs, `dut_lost`·`dut_resync`·`dut_pid_odd` 0, (d) RX FIFO 크기 변경(`GRXFSIZ` 0x320, NPTX 0x80 @0x320, PTX 0x40 @0x3A0) 뒤 제어 전송과 FS/LS 장치가 그대로 되는지.
+10. **처리량(4.3.7)**: 8 kHz 마우스와 high-bandwidth 장치로 `SOLRUN`/`CLICKRUN` 1010회와 `POLLRATE 4000`을 돌리는 동안 `STATUS`의 `usbh_isr_max_cyc`, `usbh_isr_mean_cyc`, `rpt_max_cyc`, `dut_q_max`, `dut_lost`, `rptlog_skipped`를 읽어 4.3.7의 추정과 비교.
+
+#### 4.3.7 처리량과 CPU 여유 (8 / 16 / 24 kHz)
+
+CPU 400 MHz. 아래 사이클 수는 코드에서 낸 **추정**이고, 실측값은 `STATUS`의 `usbh_isr_max_cyc`·`usbh_isr_mean_cyc`(OTG_HS 처리기 한 번의 최대·평균, DWT), `rpt_max_cyc`(메인 루프가 리포트 하나를 해석·짝짓기·`POLLRATE`에 넣는 최대 사이클), `dut_q_max`(리포트 링 최고 수위)로 봅니다(4.3.6의 10).
+
+| 항목 | 8 kHz (bInterval 1, 8–64 B) | 16 kHz (mult 1, 2 × 1024 B) | 24 kHz (mult 2, 3 × 1024 B) |
+|---|---|---|---|
+| OTG_HS 진입 / 마이크로프레임 | SOF 1 + RXFLVL 1 + XFRC 1 ≈ 3 | ≈ 4 | ≈ 5 |
+| 처리기 사이클 / 마이크로프레임 (추정) | ≈ 3 × 600 = 1.8 k (FIFO 읽기 16 워드 포함) | ≈ 2.4 k + FIFO 512 워드 × 약 10 = 7.5 k | ≈ 3 k + 768 워드 × 10 = 10.7 k |
+| 인터럽트 CPU 사용 | ≈ 3.6 % | ≈ 15 % | ≈ 21 % |
+| 메인 루프 / 리포트 (`hid_apply` + 짝짓기 + `POLLRATE`, 추정 1–2 k 사이클) | ≈ 2–4 % | ≈ 4–8 % | ≈ 6–12 % |
+| 여유 | > 90 % | > 75 % | > 65 % |
+| 링 1023개가 버티는 메인 루프 정지 | 128 ms | 64 ms | 42 ms |
+
+- 1024바이트 리포트는 FIFO에서 전부 읽어야 하므로(다음 패킷과 섞이지 않게) 비용 대부분이 FIFO 읽기입니다. 링에는 앞 64바이트만 넣습니다(`USBH_RPT_MAX`, `len`은 실제 길이).
+- **링 크기**: 128 → **1024**(80 KB, AXI SRAM). 메인 루프가 멈추는 곳은 CDC가 바쁠 때 `cdc_write`가 줄을 기다리는 곳(`RES`, `PRD`, `DUTRATE`, `STATE`, `EV`/`ACT`/`SOL` 줄)이고, 128개는 16 kHz에서 8 ms라 그 사이 리포트를 잃을 수 있었습니다. 1024개면 24 kHz에서도 42 ms입니다(`test_usbh rate`).
+- **한 바퀴의 대기 예산**(`src/txpace.c`): 예전에는 줄마다 최대 20 ms를 기다려, 한 바퀴에 여러 줄(인터페이스 셋의 `DUTRATE`, 이벤트, `RES`, `PRD`)을 쓰면 PC가 읽지 않을 때 100 ms 넘게 링을 비우지 못했습니다(24 kHz에서 링 3배). 이제 메인 루프 한 바퀴의 모든 줄이 **합쳐서 20 ms**까지만 기다리고, 예산을 다 쓴 뒤 CDC가 바쁘면 그 줄은 기다리지 않고 실패합니다(예전에 20 ms 시간 초과로 버려지던 것과 같은 처리. `STOPPED`과 `PRD`는 다음 바퀴에 다시 보냄, `STATE`의 `tx_refused`로 셈). `DUTRATE`는 CDC가 바쁘면 아예 쓰지 않고 다음 초에 누적값을 보냅니다. `test_usbh stall`: 24 kHz, 한 바퀴 7줄, PC가 읽지 않음/느림(줄당 4 ms) 50바퀴에서 큐 최대 480, 손실 0(예산 없이: 140 ms = 3360개).
+- **RPTLOG**: 예전에는 리포트마다 `RPT` 줄을 기다려 보냈습니다. CDC(FS 벌크)는 줄을 초당 약 1000개 정도만 내보내므로 8 kHz에서 메인 루프가 막혀 링이 넘쳤습니다. 이제 CDC가 바쁘면 그 줄을 건너뛰고 `STATE`의 `rptlog_skipped`로 셉니다(디버그용, 측정값에는 영향 없음).
+- **출력량**: `RES` 1010줄은 측정 주기(수백 ms)마다 한 줄이라 부담이 없습니다. `POLLRATE 4000`의 `PRD` 200줄(줄당 20값, 200바이트 이하)은 메인 루프 한 바퀴에 한 줄, 측정 중에는 보내지 않고, 줄마다 CDC를 기다리지만 링이 그 시간을 버팁니다. 4000개 캡처는 8 kHz에서 0.5 s, 16 kHz에서 0.25 s입니다.
 
 ### 4.4 클릭/키 직결 측정 (`CLICKCH`, `CLICKRUN`)
 

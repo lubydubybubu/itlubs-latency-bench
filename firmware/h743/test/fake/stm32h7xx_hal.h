@@ -118,6 +118,9 @@ typedef enum { HAL_OK = 0, HAL_ERROR = 1 } HAL_StatusTypeDef;
 
 typedef struct {
     __IO uint32_t GOTGCTL, GOTGINT, GAHBCFG, GUSBCFG, GRSTCTL, GINTSTS, GINTMSK, GRXSTSR, GRXSTSP;
+    __IO uint32_t GRXFSIZ, DIEPTXF0_HNPTXFSIZ;
+    uint32_t Reserved2C[(0x100 - 0x2C) / 4];
+    __IO uint32_t HPTXFSIZ;
 } USB_OTG_GlobalTypeDef;
 typedef struct {
     __IO uint32_t HCCHAR, HCSPLT, HCINT, HCINTMSK, HCTSIZ, HCDMA, Reserved[2];
@@ -136,11 +139,16 @@ extern uint32_t fake_otg_mem[0x800 / 4];
 #define USB_OTG_GRXSTSP_EPNUM 0xFu
 #define USB_OTG_GRXSTSP_BCNT (0x7FFu << 4)
 #define USB_OTG_GRXSTSP_PKTSTS (0xFu << 17)
+#define USB_OTG_GRXSTSP_DPID_Pos 15u
+#define USB_OTG_GRXSTSP_DPID (0x3u << 15)
 #define GRXSTS_PKTSTS_IN 2u
 #define GRXSTS_PKTSTS_IN_XFER_COMP 3u
 #define GRXSTS_PKTSTS_DATA_TOGGLE_ERR 5u
 #define GRXSTS_PKTSTS_CH_HALTED 7u
 #define USB_OTG_HCTSIZ_PKTCNT (0x3FFu << 19)
+#define USB_OTG_HCCHAR_MC_Pos 20u
+#define USB_OTG_HCCHAR_MC (0x3u << 20)
+#define USB_OTG_HCCHAR_MC_0 (0x1u << 20)
 #define USB_OTG_HCCHAR_CHDIS (1u << 30)
 #define USB_OTG_HCCHAR_CHENA (1u << 31)
 #define USB_OTG_HPRT_PCDET (1u << 1)
@@ -194,6 +202,9 @@ void HAL_HCD_PortEnabled_Callback(HCD_HandleTypeDef *h);
 void HAL_HCD_PortDisabled_Callback(HCD_HandleTypeDef *h);
 void HAL_HCD_HC_NotifyURBChange_Callback(HCD_HandleTypeDef *h, uint8_t ch, HCD_URBStateTypeDef u);
 void HAL_HCD_MspInit(HCD_HandleTypeDef *h);
+HAL_StatusTypeDef USB_HC_Halt(const USB_OTG_GlobalTypeDef *USBx, uint8_t hc_num);
+HAL_StatusTypeDef USB_FlushTxFifo(USB_OTG_GlobalTypeDef *USBx, uint32_t num);
+HAL_StatusTypeDef USB_FlushRxFifo(USB_OTG_GlobalTypeDef *USBx);
 void *USB_ReadPacket(const USB_OTG_GlobalTypeDef *USBx, uint8_t *dest, uint16_t len);
 /* usbh.c test seam: reading GRXSTSP pops the RX FIFO entry */
 uint32_t fake_otg_grxstsp_pop(void);

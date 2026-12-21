@@ -37,13 +37,20 @@ static int8_t cdc_tx_done(uint8_t *buf, uint32_t *len, uint8_t ep)
 
 USBD_CDC_ItfTypeDef cdc_fops = {cdc_init, cdc_deinit, cdc_control, cdc_receive, cdc_tx_done};
 
-int cdc_write(const char *s, uint16_t n)
+int cdc_busy(void)
+{
+    USBD_CDC_HandleTypeDef *h = usbd_ctl.pClassData;
+    return h == NULL || usbd_ctl.dev_state != USBD_STATE_CONFIGURED || h->TxState != 0;
+}
+
+int cdc_write(const char *s, uint16_t n, uint32_t max_wait_ms)
 {
     USBD_CDC_HandleTypeDef *h = usbd_ctl.pClassData;
     if (h == NULL || usbd_ctl.dev_state != USBD_STATE_CONFIGURED) return -1;
     uint32_t t0 = HAL_GetTick();
     while (h->TxState != 0) {
-        if (HAL_GetTick() - t0 > 20) return -1; /* host not reading: drop */
+        /* host not reading: drop (main.c gives each main-loop pass one budget, txpace.h) */
+        if (HAL_GetTick() - t0 >= max_wait_ms) return -1;
     }
     if (n > sizeof(tx_buf)) n = sizeof(tx_buf);
     memcpy(tx_buf, s, n);

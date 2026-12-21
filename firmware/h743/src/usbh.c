@@ -33,11 +33,34 @@
  * next (micro)frame is due, else from the SOF interrupt one frame before.
  * DUTPOLL FRAME polls every (micro)frame instead (faster than a PC would).
  *
- * Out of scope: hubs (a hub is refused with reason=hub), HS high-bandwidth
- * endpoints (mult > 0: one transaction per microframe is used), isochronous,
+ * High-bandwidth interrupt IN (HS, wMaxPacketSize bits 12..11 = mult > 0):
+ * one request is one service interval with up to mult+1 transactions in the
+ * same microframe. HCCHAR.MC = mult+1 and PKTCNT = mult+1 (XFRSIZ =
+ * (mult+1) x MPS); the core issues the IN tokens back to back and stops at a
+ * short packet, a NAK or after mult+1 packets, like an EHCI/xHCI host. Every
+ * DATA packet is its own report, stamped at its own GRXSTSP pop (the RX
+ * FIFO holds one entry per packet), so the matcher, POLLRATE and RPTLOG see
+ * each one. Data PIDs: USB 2.0 5.9.1 keeps DATA0/DATA1 toggle sequencing per
+ * transaction for high-bandwidth interrupt endpoints (DATA2/MDATA are the
+ * isochronous scheme); the host's next PID is taken from the PID of the last
+ * packet the core accepted (GRXSTSP.DPID), not from HAL's one flip per
+ * request, so 2 or 3 packets in a microframe keep the sequence; an accepted
+ * zero-length packet advances it too (it is a transaction, not a report).
+ * At XFRC a high-bandwidth channel is halted and reused only after its CHH
+ * (RM0433: the core does not disable it, e.g. after a short first packet). A DATA2 or
+ * MDATA packet is still reported and counted (usbh_pid_odd). The RX FIFO is
+ * resized at start (3200 bytes) so 3 x 1024-byte packets of one microframe
+ * fit even if the handler is late. Built with -DUSBH_HB=0 the old single
+ * transaction is used and DUTIF says hb=unsupported (never silent).
+ * All transactions of a microframe go out back to back at the service, so
+ * the latency-derived rate (1e6/(sqrt(12) sigma)) of a 2 x 8 kHz device is
+ * far below 16 kHz (hardware/sim/poll_error_budget.py, README).
+ *
+ * Out of scope: hubs (a hub is refused with reason=hub), isochronous,
  * remote wakeup, suspend. */
 #include "usbh.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "board.h"
@@ -51,9 +74,12 @@ HCD_HandleTypeDef hhcd;
 static struct usbh_info info;
 
 /* ------------------------------------------------------------ report ring (ISR -> main loop) */
-#define RING 128u
+/* 1024 x 80 bytes: 42 ms of reports at 24 kHz (mult 2), 64 ms at 16 kHz,
+ * longer than the worst main-loop stall: all CDC writes of one pass wait
+ * at most 20 ms together (txpace.h) */
+#define RING 1024u
 static struct usbh_rpt ring[RING];
-static volatile uint32_t r_head, r_tail, lost, resync;
+static volatile uint32_t r_head, r_tail, lost, resync, pid_odd, q_max;
 static uint8_t gap_next;
 
 static void ring_push(uint8_t ifc, uint64_t t, const uint8_t *d, uint32_t len)
@@ -73,6 +99,8 @@ static void ring_push(uint8_t ifc, uint64_t t, const uint8_t *d, uint32_t len)
     gap_next = 0;
     __DMB();
     r_head = n;
+    uint32_t depth = (n + RING - r_tail) % RING;
+    if (depth > q_max) q_max = depth;
 }
 
 int usbh_peek_t(uint64_t *t)
@@ -95,6 +123,9 @@ int usbh_pop(struct usbh_rpt *r)
 
 uint32_t usbh_lost(void) { return lost; }
 uint32_t usbh_resync(void) { return resync; }
+uint32_t usbh_pid_odd(void) { return pid_odd; }
+uint32_t usbh_queue_max(void) { return q_max; }
+void usbh_queue_max_reset(void) { q_max = 0; }
 const struct usbh_info *usbh_info(void) { return &info; }
 
 /* ------------------------------------------------------------ interrupt pipes (ISR) */
@@ -113,15 +144,18 @@ const struct usbh_info *usbh_info(void) { return &info; }
 #define CH_OUT0 0u
 #define CH_IN0 1u
 #define CH_INT0 2u
-#define PIPE_BUF 1024u
+#define PIPE_BUF 1024u /* HAL never writes it (the ISR reads the FIFO): length only */
 
 struct pipe {
     volatile uint8_t active, busy, resubmit, stalled;
     uint8_t ifc, ch;
     uint16_t mps;
+    uint8_t ntx;                /* transactions per request: 1, or mult+1 (high-bandwidth) */
+    uint8_t toggle;             /* next IN data PID: 0 = DATA0, 1 = DATA1 */
     uint32_t period;            /* (micro)frames */
     uint32_t sched, next_due;   /* SOF counts */
-    uint8_t got;                /* the current request has received its DATA packet */
+    uint8_t got;                /* DATA packets (zero-length ones too) the current request has received */
+    uint8_t halting;            /* high-bandwidth XFRC seen, halt requested: wait for CHH before reuse (2: overdue) */
 };
 static struct pipe pipes[HID_MAX_IFACES];
 static uint8_t pipe_buf[HID_MAX_IFACES][PIPE_BUF] __attribute__((aligned(32)));
@@ -149,7 +183,11 @@ static void pipe_submit(struct pipe *p)
     p->sched = now + 1u; /* StartXfer targets the next (micro)frame (ODDFRM) */
     p->busy = 1;
     p->got = 0;
-    HAL_HCD_HC_SubmitRequest(&hhcd, p->ch, 1, EP_TYPE_INTR, 1, pipe_buf[p - pipes], p->mps, 0);
+    /* multi count: HAL_HCD_HC_Init writes MC = 1; StartXfer keeps it */
+    uint32_t c = HC_REG(p->ch)->HCCHAR & ~(USB_OTG_HCCHAR_MC | USB_OTG_HCCHAR_CHENA | USB_OTG_HCCHAR_CHDIS);
+    HC_REG(p->ch)->HCCHAR = c | ((uint32_t)p->ntx << USB_OTG_HCCHAR_MC_Pos);
+    hhcd.hc[p->ch].toggle_in = p->toggle; /* data PID from the last accepted packet */
+    HAL_HCD_HC_SubmitRequest(&hhcd, p->ch, 1, EP_TYPE_INTR, 1, pipe_buf[p - pipes], (uint16_t)(p->mps * p->ntx), 0);
 }
 
 void HAL_HCD_SOF_Callback(HCD_HandleTypeDef *h)
@@ -159,11 +197,25 @@ void HAL_HCD_SOF_Callback(HCD_HandleTypeDef *h)
     for (int i = 0; i < HID_MAX_IFACES; i++) {
         struct pipe *p = &pipes[i];
         if (!p->active) continue;
+        if (p->busy && p->halting && (int32_t)(sof_count - p->sched) > (int32_t)(p->period + 8u)) {
+            /* high-bandwidth halt without its CHH (should not happen): the
+             * channel may still be live, so never reprogram it; ask again,
+             * count it once as a possible loss */
+            if (p->halting == 1u) {
+                lost++;
+                gap_next = 1;
+                p->halting = 2;
+            }
+            (void)USB_HC_Halt(USB1_OTG_HS, p->ch);
+            p->sched = sof_count;
+            continue;
+        }
         if (p->busy && (int32_t)(sof_count - p->sched) > (int32_t)(p->period + 8u)) {
             /* no completion, NAK or error for this request (should not
              * happen): halt and start over, count it as a possible loss */
             HAL_HCD_HC_Halt(&hhcd, p->ch);
             p->busy = 0;
+            p->halting = 0;
             lost++;
             gap_next = 1;
             p->next_due = sof_count + 1u;
@@ -181,11 +233,32 @@ void HAL_HCD_HC_NotifyURBChange_Callback(HCD_HandleTypeDef *h, uint8_t ch, HCD_U
      * it has been popped (and accounted to this request) */
     rx_drain_all();
     USBH_TEST_POINT("cb_drained");
+    if (p->halting) {
+        /* the CHH of the halt requested at XFRC (HAL reports it as URB_DONE
+         * again): the channel is disabled now and may be reprogrammed */
+        p->halting = 0;
+        p->busy = 0;
+        p->next_due = p->sched + p->period;
+        p->resubmit = 1;
+        return;
+    }
+    if (u == URB_DONE && p->ntx > 1u) {
+        /* RM0433 (OTG host, halting a channel): a high-bandwidth periodic IN
+         * channel is not disabled by the core at XFRC (e.g. a short first
+         * packet with PKTCNT left); CubeH7's interrupt XFRC path reports
+         * URB_DONE without a halt. Disable it and recycle it only at CHH, so
+         * HCTSIZ/HCCHAR of the next service are never written while the
+         * channel is live. */
+        if (!p->got) resync++;
+        p->halting = 1;
+        (void)USB_HC_Halt(USB1_OTG_HS, p->ch);
+        return;
+    }
     p->busy = 0;
     p->next_due = p->sched + p->period;
     switch (u) {
     case URB_DONE:
-        /* the report went to the ring at the pop (rx_drain); a completion
+        /* the reports went to the ring at their pops (rx_drain); a completion
          * without a DATA packet is out of step (or a zero-length packet) */
         if (!p->got) resync++;
         p->resubmit = 1;
@@ -218,21 +291,43 @@ static int rx_drain(int max)
         uint32_t ch = st & USB_OTG_GRXSTSP_EPNUM;
         uint32_t pktsts = (st & USB_OTG_GRXSTSP_PKTSTS) >> 17;
         uint32_t bcnt = (st & USB_OTG_GRXSTSP_BCNT) >> 4;
-        if (pktsts != GRXSTS_PKTSTS_IN || !bcnt) continue; /* XFRC/halt markers, toggle errors */
+        if (pktsts != GRXSTS_PKTSTS_IN) continue; /* XFRC/halt markers, toggle errors */
         HCD_HCTypeDef *hc = &hhcd.hc[ch];
         struct pipe *p = pipe_of((uint8_t)ch);
         if (p) {
+            /* the core ACKed this packet with this PID, zero-length or not:
+             * the endpoint's next one is the other toggle (DATA2/MDATA: not
+             * an interrupt PID, keep the toggle). Before the ZLP filter, or
+             * the next submit would ask for the PID just used and the
+             * device's next report would be dropped as a repeat. */
+            uint32_t dpid = (st & USB_OTG_GRXSTSP_DPID) >> USB_OTG_GRXSTSP_DPID_Pos;
+            if (dpid == 0u) p->toggle = 1;
+            else if (dpid == 2u) p->toggle = 0;
+            else pid_odd++;
+            int mine = p->busy && !p->halting && p->got < p->ntx; /* a transaction of the request in flight */
+            if (mine) {
+                p->got++;
+                hc->xfer_count += bcnt;
+                if (bcnt == p->mps && p->got < p->ntx && (HC_REG(ch)->HCTSIZ & USB_OTG_HCTSIZ_PKTCNT) >> 19) {
+                    /* high-bandwidth: more transactions in this microframe,
+                     * re-activate the channel (HAL's RXFLVL handler does, after
+                     * the read; here before it, so the next IN token is not
+                     * held back by up to 256 FIFO word reads: the RX FIFO has
+                     * room for the next packet) */
+                    uint32_t c = HC_REG(ch)->HCCHAR;
+                    c &= ~USB_OTG_HCCHAR_CHDIS;
+                    c |= USB_OTG_HCCHAR_CHENA;
+                    HC_REG(ch)->HCCHAR = c;
+                }
+            }
+            if (!bcnt) continue; /* zero-length packet: a transaction, no report */
             /* interrupt IN: this packet is one report, on its own */
             (void)USB_ReadPacket(USB1_OTG_HS, rx_pkt, (uint16_t)bcnt);
-            if (p->busy && !p->got) { /* the packet of the request in flight */
-                p->got = 1;
-                hc->xfer_count = bcnt;
-            } else {
-                resync++; /* no request waiting for it: still reported, never merged */
-            }
+            if (!mine) resync++; /* no request waiting for it: still reported, never merged */
             ring_push(p->ifc, t, rx_pkt, bcnt);
             continue;
         }
+        if (!bcnt) continue;
         if (ch >= CH_INT0 || !hc->xfer_buff || hc->xfer_count + bcnt > hc->xfer_len) {
             (void)USB_ReadPacket(USB1_OTG_HS, rx_pkt, (uint16_t)bcnt); /* keep the FIFO in step */
             if (ch >= CH_INT0) { /* a report we cannot keep (pipe stopped): flag 4, never silent */
@@ -417,6 +512,7 @@ static void pipes_stop(void)
         if (pipes[i].active) HAL_HCD_HC_Halt(&hhcd, pipes[i].ch);
         pipes[i].active = 0;
         pipes[i].busy = 0;
+        pipes[i].halting = 0;
     }
     irq_mask_restore(m);
 }
@@ -458,6 +554,55 @@ static void if_start(uint64_t now)
     step = E_IF_IDLE;
 }
 
+/* RX FIFO layout set by usbh_start (words; the OTG_HS FIFO RAM HAL already
+ * uses is 0x3E0 words: RX 0x200, NPTX 0x100, PTX 0xE0). Interrupt IN needs
+ * no TX FIFO space and control OUT packets are at most 64 bytes, so RX gets
+ * the room for one microframe of 3 x 1024 bytes plus status entries. */
+#define RXF_WORDS 0x320u
+#define NPTXF_WORDS 0x80u
+#define PTXF_WORDS 0x40u
+
+#ifndef USBH_HB
+#define USBH_HB 1 /* 0: one transaction per microframe, DUTIF says hb=unsupported */
+#endif
+
+/* transactions per service interval for an interface (main loop, before the pipes start) */
+static void hb_plan(struct usbh_ifc *f)
+{
+    f->hb = 1;
+    f->hb_unsupported = 0;
+    if (info.speed != HID_SPEED_HIGH || !f->d.mult) return; /* FS/LS: bits 12..11 are reserved */
+    uint32_t n = f->d.mult + 1u, mps = f->d.mps ? f->d.mps : 1u;
+    /* mult 3 is reserved (USB 2.0 9.6.6); data plus one status word per packet, plus the
+     * completion and halt entries */
+    uint32_t words = n * ((mps + 3u) / 4u + 1u) + 2u;
+    if (!USBH_HB || n > 3u || words > RXF_WORDS) {
+        f->hb_unsupported = 1;
+        return;
+    }
+    f->hb = (uint8_t)n;
+}
+
+static uint32_t svc_us(const struct usbh_ifc *f)
+{
+    return info.poll_frame ? (info.speed == HID_SPEED_HIGH ? 125u : 1000u) : f->period_us;
+}
+
+uint32_t usbh_period_ns(const struct usbh_ifc *f) { return svc_us(f) * 1000u / (f->hb ? f->hb : 1u); }
+
+const char *usbh_fmt_us(char *buf, unsigned size, uint32_t ns)
+{
+    unsigned long us = ns / 1000u, frac = ns % 1000u;
+    if (!frac) {
+        snprintf(buf, size, "%lu", us);
+    } else {
+        int w = 3;
+        while (frac % 10u == 0) frac /= 10u, w--;
+        snprintf(buf, size, "%lu.%0*lu", us, w, frac);
+    }
+    return buf;
+}
+
 static void pipes_start(void)
 {
     uint32_t us_per = info.speed == HID_SPEED_HIGH ? 125u : 1000u;
@@ -472,10 +617,12 @@ static void pipes_start(void)
         p->ifc = (uint8_t)i;
         p->ch = (uint8_t)(CH_INT0 + k);
         p->mps = f->d.mps > PIPE_BUF ? PIPE_BUF : f->d.mps;
+        p->ntx = f->hb ? f->hb : 1u;
         p->period = info.poll_frame ? 1u : f->period_us / us_per;
         if (!p->period) p->period = 1;
         HAL_HCD_HC_Init(&hhcd, p->ch, f->d.ep, dev_addr, (uint8_t)info.speed, EP_TYPE_INTR, p->mps);
         hhcd.hc[p->ch].toggle_in = 0;
+        p->toggle = 0;
         p->next_due = sof_count + 1u;
         p->active = 1;
         pipe_submit(p);
@@ -490,8 +637,13 @@ static void report_configured(void)
         speed_name(info.speed), info.nif, info.poll_frame ? "frame" : "binterval");
     for (int i = 0; i < info.nif; i++) {
         const struct usbh_ifc *f = &info.ifc[i];
-        out("DUTIF;if=%u;ep=0x%02x;mps=%u;mult=%u;binterval=%u;period_us=%lu;proto=%s;polled=%u;xy=%u;buttons=%u;keys=%u;ids=%u%s%s%s",
-            f->d.number, f->d.ep, f->d.mps, f->d.mult, f->d.binterval, (unsigned long)f->period_us,
+        char per[16], hb[4];
+        snprintf(hb, sizeof hb, "%u", f->hb);
+        /* period_us: report period the host polls for (service interval / transactions);
+         * svc_us: service interval (bInterval); hb: transactions per service interval */
+        out("DUTIF;if=%u;ep=0x%02x;mps=%u;mult=%u;binterval=%u;period_us=%s;svc_us=%lu;hb=%s;proto=%s;polled=%u;xy=%u;buttons=%u;keys=%u;ids=%u%s%s%s",
+            f->d.number, f->d.ep, f->d.mps, f->d.mult, f->d.binterval, usbh_fmt_us(per, sizeof per, usbh_period_ns(f)),
+            (unsigned long)svc_us(f), f->hb_unsupported ? "unsupported" : hb,
             f->unusable ? "none" : f->boot ? "boot" : "report", f->polled, f->layout.has_xy, f->layout.has_buttons,
             f->layout.has_keys, f->layout.uses_ids ? f->layout.nid : 0, f->layout.truncated ? ";truncated=1" : "",
             f->unusable ? ";err=" : "", f->unusable ? f->unusable : "");
@@ -625,6 +777,7 @@ void usbh_poll(uint64_t now)
         for (int i = 0; i < cfg.n; i++) {
             info.ifc[i].d = cfg.ifc[i];
             info.ifc[i].period_us = hid_poll_period_us(info.speed, cfg.ifc[i].binterval);
+            hb_plan(&info.ifc[i]);
         }
         ct_start(0x00, 9, cfg.value, 0, 0, now); /* SET_CONFIGURATION */
         step = E_SETCFG;
@@ -726,6 +879,7 @@ void usbh_start(void)
     memset(&info, 0, sizeof(info));
     memset(pipes, 0, sizeof(pipes));
     r_head = r_tail = 0;
+    q_max = 0;
     gap_next = 0;
     step = E_NONE;
     ev_connect = ev_disconnect = ev_enabled = 0;
@@ -744,6 +898,12 @@ void usbh_start(void)
         info.err = "init";
         return;
     }
+    /* FIFO RAM: RX takes the room the unused periodic TX FIFO had (see RXF_WORDS) */
+    USB1_OTG_HS->GRXFSIZ = RXF_WORDS;
+    USB1_OTG_HS->DIEPTXF0_HNPTXFSIZ = (NPTXF_WORDS << 16) | RXF_WORDS;
+    USB1_OTG_HS->HPTXFSIZ = (PTXF_WORDS << 16) | (RXF_WORDS + NPTXF_WORDS);
+    (void)USB_FlushTxFifo(USB1_OTG_HS, 0x10u);
+    (void)USB_FlushRxFifo(USB1_OTG_HS);
     info.state = USBH_IDLE;
     HAL_HCD_Start(&hhcd); /* port power on, interrupts on */
 }

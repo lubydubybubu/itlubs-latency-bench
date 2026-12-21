@@ -29,7 +29,7 @@
  *     descriptors; SET_PROTOCOL(boot) can be made to STALL.
  *
  *   ./test_usbh                         all groups
- *   ./test_usbh stamp|order|drop|interleave|sweep|boot   one group
+ *   ./test_usbh stamp|order|drop|interleave|sweep|boot|hb|rate|chh|zlp|stall   one group
  *   TEST_USBH_V=1 ./test_usbh sweep     list every sweep case */
 #include <stdarg.h>
 #include <stdio.h>
@@ -39,6 +39,7 @@
 #include "ctl.h"
 #include "stm32h7xx_hal.h"
 #include "timebase.h"
+#include "txpace.h"
 #include "usbh.h"
 
 extern HCD_HandleTypeDef hhcd;
@@ -104,27 +105,34 @@ uint32_t fake_otg_mem[0x800 / 4];
 struct rxe {
     uint32_t st;
     uint8_t raise; /* transfer-completed marker: popping it raises XFRC */
-    uint8_t d[64];
+    uint8_t d[1024];
 };
-static struct rxe rxq[64];
+static struct rxe rxq[64]; /* 64 x 1 KB */
 static int rxq_h, rxq_t;
 static struct rxe rx_cur;
 static uint32_t rx_cur_off;
 static uint32_t xfrc_pending; /* channel bit mask */
+static uint32_t nak_pending;  /* channel bit mask: NAK -> halt -> URB_NOTREADY */
+static uint32_t chh_pending;  /* channel bit mask: channel halted (after a halt request) */
+static int chh_hold;          /* halt requests wait for the test to release their CHH */
+static int halt_req[16];      /* CHDIS written, no CHH yet */
+static int xfrc_state[16];    /* HAL hc state HC_XFRC (CHH then reports URB_DONE again) */
+static int ch_live[16];       /* the core still owns the channel (enabled, not halted) */
 static int xfrc_on_marker = 1;
+static uint32_t rx_pid; /* DPID of the next DATA entry pushed: 0 DATA0, 2 DATA1, 1 DATA2, 3 MDATA */
 
 static void gint_update(void)
 {
     uint32_t g = USB1_OTG_HS->GINTSTS & ~(USB_OTG_GINTSTS_RXFLVL | USB_OTG_GINTSTS_HCINT);
     if (rxq_h != rxq_t) g |= USB_OTG_GINTSTS_RXFLVL;
-    if (xfrc_pending) g |= USB_OTG_GINTSTS_HCINT;
+    if (xfrc_pending | nak_pending | chh_pending) g |= USB_OTG_GINTSTS_HCINT;
     USB1_OTG_HS->GINTSTS = g;
 }
 
 static void rx_push(uint32_t ch, uint32_t pktsts, const uint8_t *d, uint32_t n)
 {
     struct rxe *e = &rxq[rxq_h++ % 64];
-    e->st = ch | n << 4 | pktsts << 17;
+    e->st = ch | n << 4 | pktsts << 17 | (pktsts == GRXSTS_PKTSTS_IN ? rx_pid << 15 : 0u);
     e->raise = (uint8_t)xfrc_on_marker;
     if (n) memcpy(e->d, d, n);
     gint_update();
@@ -153,7 +161,22 @@ void *USB_ReadPacket(const USB_OTG_GlobalTypeDef *USBx, uint8_t *dest, uint16_t 
 /* ------------------------------------------------------------ HAL HCD */
 static uint32_t speed = 0; /* HCD speed of the attached device (0 = HS) */
 static int submits[16];
-static int armed[16]; /* interrupt IN request out, no packet has answered it yet */
+static int armed[16]; /* interrupt IN request out: transactions it may still take (HCCHAR.MC) */
+static uint32_t sub_mc[16], sub_toggle[16], sub_len[16]; /* at the last submit */
+static int flushes;
+HAL_StatusTypeDef USB_FlushTxFifo(USB_OTG_GlobalTypeDef *USBx, uint32_t num)
+{
+    (void)USBx, (void)num;
+    flushes++;
+    return HAL_OK;
+}
+HAL_StatusTypeDef USB_FlushRxFifo(USB_OTG_GlobalTypeDef *USBx)
+{
+    (void)USBx;
+    flushes++;
+    return HAL_OK;
+}
+#define HCR(ch) ((USB_OTG_HostChannelTypeDef *)(USB1_OTG_HS_PERIPH_BASE + USB_OTG_HOST_CHANNEL_BASE + (ch) * USB_OTG_HOST_CHANNEL_SIZE))
 static void tpoint(const char *where);
 void fake_usbh_point(const char *name) { tpoint(name); }
 static void dev_control(uint8_t ch, uint8_t dir, uint8_t token, uint8_t *buf, uint16_t len);
@@ -186,12 +209,31 @@ HAL_StatusTypeDef HAL_HCD_HC_Init(HCD_HandleTypeDef *h, uint8_t ch, uint8_t epnu
     memset(c, 0, sizeof *c);
     c->ch_num = ch, c->ep_num = epnum & 0x7F, c->ep_is_in = (epnum & 0x80) != 0;
     c->dev_addr = dev_address, c->speed = spd, c->ep_type = ep_type, c->max_packet = mps;
+    HCR(ch)->HCCHAR = USB_OTG_HCCHAR_MC_0 | mps; /* USB_HC_Init: MC = 1 */
+    /* re-initialised after a port reset: the old request is gone */
+    halt_req[ch] = ch_live[ch] = xfrc_state[ch] = 0;
+    chh_pending &= ~(1u << ch);
     return HAL_OK;
 }
-HAL_StatusTypeDef HAL_HCD_HC_Halt(HCD_HandleTypeDef *h, uint8_t ch)
+static int halts;
+/* USB_HC_Halt: CHDIS (+CHENA); the core halts the channel and raises CHH */
+HAL_StatusTypeDef USB_HC_Halt(const USB_OTG_GlobalTypeDef *USBx, uint8_t ch)
 {
-    (void)h, (void)ch;
+    (void)USBx;
+    halts++;
+    HCR(ch)->HCCHAR |= USB_OTG_HCCHAR_CHDIS | USB_OTG_HCCHAR_CHENA;
+    halt_req[ch] = 1;
+    if (!chh_hold) chh_pending |= 1u << ch;
+    gint_update();
     return HAL_OK;
+}
+HAL_StatusTypeDef HAL_HCD_HC_Halt(HCD_HandleTypeDef *h, uint8_t ch) { return USB_HC_Halt(h->Instance, ch); }
+static void chh_release(void)
+{
+    chh_hold = 0;
+    for (int ch = 0; ch < 16; ch++)
+        if (halt_req[ch]) chh_pending |= 1u << ch;
+    gint_update();
 }
 HAL_StatusTypeDef HAL_HCD_HC_SubmitRequest(HCD_HandleTypeDef *h, uint8_t ch, uint8_t direction, uint8_t ep_type,
                                            uint8_t token, uint8_t *pbuff, uint16_t length, uint8_t do_ping)
@@ -204,12 +246,21 @@ HAL_StatusTypeDef HAL_HCD_HC_SubmitRequest(HCD_HandleTypeDef *h, uint8_t ch, uin
     c->xfer_count = 0;
     c->urb_state = URB_IDLE;
     submits[ch]++;
-    if (ep_type == EP_TYPE_INTR) armed[ch] = 1;
-    /* one packet per request: PKTCNT 1, so a full packet completes it */
-    USB_OTG_HostChannelTypeDef *r =
-        (USB_OTG_HostChannelTypeDef *)(USB1_OTG_HS_PERIPH_BASE + USB_OTG_HOST_CHANNEL_BASE + ch * USB_OTG_HOST_CHANNEL_SIZE);
-    r->HCTSIZ = 0;
-    r->HCCHAR = USB_OTG_HCCHAR_CHENA;
+    USB_OTG_HostChannelTypeDef *r = HCR(ch);
+    if (ep_type == EP_TYPE_INTR)
+        CHECK(!ch_live[ch] && !halt_req[ch], "channel %u reprogrammed while the core still owns it (live %d, halt %d)",
+              ch, ch_live[ch], halt_req[ch]);
+    if (ep_type == EP_TYPE_INTR) ch_live[ch] = 1;
+    xfrc_state[ch] = 0;
+    sub_mc[ch] = (r->HCCHAR & USB_OTG_HCCHAR_MC) >> USB_OTG_HCCHAR_MC_Pos;
+    sub_toggle[ch] = c->toggle_in;
+    sub_len[ch] = length;
+    if (ep_type == EP_TYPE_INTR) armed[ch] = (int)sub_mc[ch];
+    /* USB_HC_StartXfer: PKTCNT = ceil(len / MPS); keeps MC, sets CHENA */
+    uint32_t mps = c->max_packet ? c->max_packet : 64u;
+    uint32_t np = length ? (length + mps - 1u) / mps : 1u;
+    r->HCTSIZ = np << 19;
+    r->HCCHAR = (r->HCCHAR & ~USB_OTG_HCCHAR_CHDIS) | USB_OTG_HCCHAR_CHENA;
     if (ep_type == EP_TYPE_CTRL) dev_control(ch, direction, token, pbuff, length);
     return HAL_OK;
 }
@@ -248,12 +299,37 @@ void HAL_HCD_IRQHandler(HCD_HandleTypeDef *h)
     }
     tpoint("hal_after_sof");
     if (g->GINTSTS & g->GINTMSK & USB_OTG_GINTSTS_HCINT) {
-        uint32_t m = xfrc_pending;
+        uint32_t m = xfrc_pending, nk = nak_pending, hh = chh_pending;
         xfrc_pending = 0;
+        nak_pending = 0;
+        chh_pending = 0;
         gint_update();
         for (uint8_t ch = 0; ch < 16; ch++) {
+            if (hh & (1u << ch)) { /* CHH: HAL's CHH branch (state XFRC -> URB_DONE again) */
+                HCR(ch)->HCCHAR &= ~(USB_OTG_HCCHAR_CHENA | USB_OTG_HCCHAR_CHDIS);
+                halt_req[ch] = 0;
+                ch_live[ch] = 0;
+                if (xfrc_state[ch]) h->hc[ch].urb_state = URB_DONE;
+                xfrc_state[ch] = 0;
+                HAL_HCD_HC_NotifyURBChange_Callback(h, ch, h->hc[ch].urb_state);
+                continue;
+            }
+            if (nk & (1u << ch)) { /* NAK: HAL halts, then URB_NOTREADY (no toggle change) */
+                ch_live[ch] = 0;
+                HCR(ch)->HCCHAR &= ~USB_OTG_HCCHAR_CHENA;
+                h->hc[ch].urb_state = URB_NOTREADY;
+                HAL_HCD_HC_NotifyURBChange_Callback(h, ch, URB_NOTREADY);
+                continue;
+            }
             if (!(m & (1u << ch))) continue;
             tpoint("hal_hcint_read");
+            /* the core disables a channel at XFRC only when it is not
+             * high-bandwidth (RM0433: software halts a high-bandwidth one) */
+            if (sub_mc[ch] <= 1u) {
+                HCR(ch)->HCCHAR &= ~USB_OTG_HCCHAR_CHENA;
+                ch_live[ch] = 0;
+            }
+            xfrc_state[ch] = 1;
             h->hc[ch].urb_state = URB_DONE;
             HAL_HCD_HC_NotifyURBChange_Callback(h, ch, URB_DONE);
             h->hc[ch].toggle_in ^= 1u;
@@ -295,6 +371,8 @@ struct dif {
     uint8_t subclass, protocol;
     const uint8_t *rd;
     uint16_t rd_len;
+    uint16_t wmps;  /* wMaxPacketSize (0 = 8): bits 12..11 = mult */
+    uint8_t binterval; /* 0 = 1 */
 };
 static struct dif difs[2];
 static int ndif;
@@ -311,7 +389,9 @@ static void build_cfg(void)
     for (int i = 0; i < ndif; i++) {
         const uint8_t ifd[9] = {9, 4, (uint8_t)i, 0, 1, 3, difs[i].subclass, difs[i].protocol, 0};
         const uint8_t hid[9] = {9, 0x21, 0x11, 0x01, 0, 1, 0x22, (uint8_t)difs[i].rd_len, (uint8_t)(difs[i].rd_len >> 8)};
-        const uint8_t ep[7] = {7, 5, (uint8_t)(0x81 + i), 3, 8, 0, 1};
+        uint16_t w = difs[i].wmps ? difs[i].wmps : 8u;
+        const uint8_t ep[7] = {7, 5, (uint8_t)(0x81 + i), 3, (uint8_t)w, (uint8_t)(w >> 8),
+                               difs[i].binterval ? difs[i].binterval : 1};
         memcpy(p, ifd, 9), p += 9;
         memcpy(p, hid, 9), p += 9;
         memcpy(p, ep, 7), p += 7;
@@ -435,6 +515,13 @@ static void reset_all(void)
     memset(fake_otg_mem, 0, sizeof fake_otg_mem);
     rxq_h = rxq_t = 0;
     xfrc_pending = 0;
+    nak_pending = 0;
+    chh_pending = 0;
+    chh_hold = 0;
+    memset(halt_req, 0, sizeof halt_req);
+    memset(xfrc_state, 0, sizeof xfrc_state);
+    memset(ch_live, 0, sizeof ch_live);
+    rx_pid = 0;
     xfrc_on_marker = 1;
     clk = 1000;
     tb_calls = arrive_at_call = 0;
@@ -444,6 +531,8 @@ static void reset_all(void)
     memset(boot_set, 0, sizeof boot_set);
     memset(submits, 0, sizeof submits);
     memset(armed, 0, sizeof armed);
+    memset(sub_mc, 0, sizeof sub_mc);
+    memset(difs, 0, sizeof difs);
     tp_reset();
     speed = 0;
     now_ms = 0;
@@ -499,7 +588,7 @@ static void start_mouse(void)
 {
     reset_all();
     ndif = 1;
-    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse};
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0};
     attach();
     CHECK(usbh_info()->state == USBH_RUN, "mouse not configured");
     CHECK(submits[CH_INT0] == 1, "interrupt IN not submitted (%d)", submits[CH_INT0]);
@@ -721,7 +810,7 @@ static void boot(void)
      * only way to read it; accepted -> boot layout */
     reset_all();
     ndif = 1;
-    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor};
+    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor, 0, 0};
     attach();
     CHECK(usbh_info()->state == USBH_RUN && boot_set[0], "boot accepted: not running");
     CHECK(strstr(log_buf, "DUTIF;if=0;") && strstr(log_buf, ";proto=boot;polled=1;xy=1;buttons=1;"), "boot layout");
@@ -731,7 +820,7 @@ static void boot(void)
      * is reported as an error (not configured with a wrong layout) */
     reset_all();
     ndif = 1;
-    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor};
+    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor, 0, 0};
     boot_stall = 1;
     attach();
     const struct usbh_info *in = usbh_info();
@@ -747,8 +836,8 @@ static void boot(void)
      * polls only the usable one */
     reset_all();
     ndif = 2;
-    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor};
-    difs[1] = (struct dif){1, 1, rd_kbd, sizeof rd_kbd};
+    difs[0] = (struct dif){1, 2, rd_vendor, sizeof rd_vendor, 0, 0};
+    difs[1] = (struct dif){1, 1, rd_kbd, sizeof rd_kbd, 0, 0};
     boot_stall = 1;
     attach();
     in = usbh_info();
@@ -757,6 +846,372 @@ static void boot(void)
     CHECK(strstr(log_buf, "DUTIF;if=1;") && strstr(log_buf, ";proto=report;polled=1;xy=0;buttons=0;keys=1;"),
           "keyboard interface");
     n_ok++;
+}
+
+/* ------------------------------------------------------------ high-bandwidth interrupt IN (mult > 0) */
+static uint8_t big[1024];
+static uint32_t dev_toggle; /* the device's next data PID: 0 DATA0, 1 DATA1 */
+static int hb_sent;         /* packets the device sent (report ids) */
+
+static void start_dev(uint16_t wmps, uint8_t binterval, uint32_t spd)
+{
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, wmps, binterval};
+    speed = spd;
+    attach();
+    dev_toggle = 0;
+    hb_sent = 0;
+    CHECK(usbh_info()->state == USBH_RUN, "not configured (wMaxPacketSize %04x)", wmps);
+}
+
+/* one service interval: the device answers the armed request with the
+ * packets in lens[] (0 ends the list), back to back in one microframe, like
+ * the core: a full packet with transactions left pauses the channel until
+ * the handler re-activates it (HAL's slave-mode behaviour), a short packet or
+ * the last allowed transaction completes it (XFRC), nak: the next IN token
+ * is NAKed (halt, URB_NOTREADY). Returns the packets delivered. */
+static int uframe(const uint16_t *lens, int nak)
+{
+    USB_OTG_HostChannelTypeDef *r = HCR(CH_INT0);
+    uint32_t mps = hhcd.hc[CH_INT0].max_packet;
+    int k = 0;
+    CHECK(armed[CH_INT0] > 0 && (r->HCCHAR & USB_OTG_HCCHAR_CHENA), "no request armed");
+    for (; lens[k]; k++) {
+        CHECK(armed[CH_INT0] > 0, "packet %d: more transactions than HCCHAR.MC %u", k + 1, sub_mc[CH_INT0]);
+        CHECK(r->HCCHAR & USB_OTG_HCCHAR_CHENA, "packet %d: channel not re-activated after packet %d", k + 1, k);
+        memset(big, 0, sizeof big);
+        big[0] = (uint8_t)hb_sent, big[1] = (uint8_t)(hb_sent >> 8), big[2] = 0xA5;
+        rx_pid = dev_toggle ? 2u : 0u;
+        rx_push(CH_INT0, GRXSTS_PKTSTS_IN, big, lens[k]);
+        rx_pid = 0;
+        hb_sent++;
+        dev_toggle ^= 1u;
+        armed[CH_INT0]--;
+        uint32_t pc = ((r->HCTSIZ >> 19) & 0x3FFu) - 1u;
+        r->HCTSIZ = pc << 19;
+        int last = lens[k] < mps || !pc || !lens[k + 1];
+        if (lens[k] == mps && pc && lens[k + 1]) r->HCCHAR &= ~USB_OTG_HCCHAR_CHENA; /* waits for the handler */
+        if (last && (lens[k] < mps || !pc)) {
+            rx_push(CH_INT0, GRXSTS_PKTSTS_IN_XFER_COMP, 0, 0);
+            armed[CH_INT0] = 0;
+        }
+        irq_run(16);
+        if (last) {
+            k++;
+            break;
+        }
+    }
+    if (armed[CH_INT0] > 0) { /* transactions left: the next IN token was NAKed (or none came) */
+        CHECK(nak || !k, "request left open");
+        nak_pending |= 1u << CH_INT0;
+        armed[CH_INT0] = 0;
+        gint_update();
+        irq_run(16);
+    }
+    return k;
+}
+
+/* the reports of packets first..first+n-1: one each, in order, stamps increasing */
+static void expect_big(const char *ctx, int first, int n, const uint16_t *lens)
+{
+    struct usbh_rpt r;
+    uint64_t t_prev = 0;
+    for (int i = 0; i < n; i++) {
+        CHECK(usbh_pop(&r), "%s: report %d of %d missing (lost %lu)", ctx, i + 1, n, (unsigned long)LOST());
+        int id = r.data[0] | r.data[1] << 8;
+        CHECK(id == first + i && r.data[2] == 0xA5 && r.len == lens[i] && !r.gap, "%s: report %d: id %d len %u gap %u",
+              ctx, i + 1, id, r.len, r.gap);
+        CHECK(r.t > t_prev, "%s: report %d stamp not after the previous one", ctx, i + 1);
+        t_prev = r.t;
+    }
+    CHECK(!usbh_pop(&r), "%s: extra report", ctx);
+    CHECK(LOST() == 0, "%s: lost %lu", ctx, (unsigned long)LOST());
+}
+
+static void sof1(void)
+{
+    sof();
+}
+
+/* #4: high-bandwidth endpoints: HCCHAR.MC = mult+1, one report per
+ * transaction with its own stamp, data PID sequence kept across 1..3 packets
+ * per microframe, DUTIF says what is polled */
+static void hb(void)
+{
+    /* descriptor -> DUTIF and the channel */
+    static const struct {
+        uint16_t wmps;
+        uint8_t bi;
+        uint32_t spd;
+        const char *dutif;
+        uint32_t mc;
+    } dc[] = {
+        {8, 1, 0, ";mps=8;mult=0;binterval=1;period_us=125;svc_us=125;hb=1;", 1},
+        {0x0800 | 1024, 1, 0, ";mps=1024;mult=1;binterval=1;period_us=62.5;svc_us=125;hb=2;", 2},
+        {0x1000 | 1024, 1, 0, ";mps=1024;mult=2;binterval=1;period_us=41.666;svc_us=125;hb=3;", 3},
+        {0x0800 | 600, 4, 0, ";mps=600;mult=1;binterval=4;period_us=500;svc_us=1000;hb=2;", 2},
+        {0x1800 | 1024, 1, 0, ";mps=1024;mult=3;binterval=1;period_us=125;svc_us=125;hb=unsupported;", 1},
+        {0x0800 | 64, 1, 1, ";mps=64;mult=1;binterval=1;period_us=1000;svc_us=1000;hb=1;", 1}, /* FS: reserved bits */
+    };
+    for (unsigned i = 0; i < sizeof dc / sizeof dc[0]; i++) {
+        start_dev(dc[i].wmps, dc[i].bi, dc[i].spd);
+        CHECK(strstr(log_buf, dc[i].dutif), "case %u: DUTIF, want %s", i, dc[i].dutif);
+        CHECK(sub_mc[CH_INT0] == dc[i].mc, "case %u: HCCHAR.MC %u, want %u", i, sub_mc[CH_INT0], dc[i].mc);
+        uint32_t mps = dc[i].wmps & 0x7FF;
+        CHECK(sub_len[CH_INT0] == mps * dc[i].mc && (HCR(CH_INT0)->HCTSIZ >> 19) == dc[i].mc,
+              "case %u: length %u PKTCNT %u", i, sub_len[CH_INT0], HCR(CH_INT0)->HCTSIZ >> 19);
+        CHECK(fake_otg_mem[0x24 / 4] == 0x320 && flushes >= 2, "RX FIFO not resized (%x)", fake_otg_mem[0x24 / 4]);
+        n_ok++;
+    }
+
+    /* mult 1 (2 x 1024): full microframes, then every way a microframe can end */
+    start_dev(0x0800 | 1024, 1, 0);
+    static const uint16_t two[] = {1024, 1024, 0}, full_short[] = {1024, 40, 0}, one_short[] = {40, 0},
+                          full_nak[] = {1024, 0}, none[] = {0};
+    for (int f = 0; f < 200; f++) {
+        CHECK(sub_toggle[CH_INT0] == dev_toggle, "microframe %d: host PID DATA%u, device DATA%u", f,
+              sub_toggle[CH_INT0], dev_toggle);
+        int first = hb_sent;
+        const uint16_t *l = f % 5 == 0 ? two : f % 5 == 1 ? full_short : f % 5 == 2 ? one_short : f % 5 == 3 ? full_nak : none;
+        int n = uframe(l, l == full_nak || l == none);
+        expect_big("mult 1", first, n, l);
+        sof1();
+        CHECK(armed[CH_INT0] == 2, "microframe %d: not re-armed for 2 transactions", f);
+    }
+    CHECK(usbh_resync() == resync0 && usbh_pid_odd() == 0, "resync %lu pid_odd %lu",
+          (unsigned long)(usbh_resync() - resync0), (unsigned long)usbh_pid_odd());
+    n_ok++;
+
+    /* mult 2 (3 x 1024): three reports per microframe */
+    start_dev(0x1000 | 1024, 1, 0);
+    static const uint16_t three[] = {1024, 1024, 1024, 0};
+    for (int f = 0; f < 100; f++) {
+        CHECK(sub_toggle[CH_INT0] == dev_toggle, "mult 2 microframe %d: PID", f);
+        int first = hb_sent;
+        CHECK(uframe(three, 0) == 3, "3 packets");
+        expect_big("mult 2", first, 3, three);
+        sof1();
+    }
+    n_ok++;
+
+    /* a DATA2 packet (isochronous PID on an interrupt endpoint): still its own
+     * report, counted; a packet past MC: its own report, out of step */
+    uint32_t odd0 = usbh_pid_odd();
+    rx_pid = 1;
+    big[0] = 0x77, big[1] = 0, big[2] = 0xA5;
+    rx_push(CH_INT0, GRXSTS_PKTSTS_IN, big, 64);
+    rx_pid = 0;
+    irq_run(16);
+    struct usbh_rpt r;
+    CHECK(usbh_pop(&r) && r.data[0] == 0x77 && usbh_pid_odd() == odd0 + 1, "DATA2 packet");
+    n_ok++;
+}
+
+/* #5: throughput at 8, 16 and 24 kHz: the main loop drains the ring every
+ * pass; POLLRATE n=4000 needs 4000 consecutive reports with no gap. A main
+ * loop stalled 20 ms (cdc_write's longest wait for a busy CDC) loses nothing;
+ * only a stall longer than the ring is a loss, flagged on the next report. */
+static void rate(void)
+{
+    static const struct {
+        uint16_t wmps;
+        const char *name;
+        int per;
+    } rc[] = {{8, "8 kHz (bInterval 1)", 1}, {0x0800 | 1024, "16 kHz (2 x 1024)", 2}, {0x1000 | 1024, "24 kHz (3 x 1024)", 3}};
+    static const uint16_t l8[] = {8, 0}, l16[] = {1024, 1024, 0}, l24[] = {1024, 1024, 1024, 0};
+    const uint16_t *ls[] = {l8, l16, l24};
+    for (int c = 0; c < 3; c++) {
+        start_dev(rc[c].wmps, 1, 0);
+        usbh_queue_max_reset();
+        int got = 0, uf = 0;
+        struct usbh_rpt r;
+        uint64_t t_prev = 0;
+        /* 4000 reports drained every microframe, then a 20 ms stall (160 microframes) */
+        for (; got < 4000; uf++) {
+            uframe(ls[c], 0);
+            sof1();
+            while (usbh_pop(&r)) {
+                CHECK(!r.gap && r.t > t_prev && (r.data[0] | r.data[1] << 8) == got, "%s: report %d", rc[c].name, got);
+                t_prev = r.t;
+                got++;
+            }
+        }
+        CHECK(LOST() == 0 && usbh_resync() == resync0, "%s: lost %lu", rc[c].name, (unsigned long)LOST());
+        CHECK(uf == 4000 / rc[c].per + (4000 % rc[c].per != 0), "%s: %d microframes", rc[c].name, uf);
+        int want = got + 160 * rc[c].per;
+        for (int i = 0; i < 160; i++) {
+            uframe(ls[c], 0);
+            sof1();
+        }
+        CHECK((int)usbh_queue_max() == 160 * rc[c].per, "%s: queue max %lu", rc[c].name, (unsigned long)usbh_queue_max());
+        while (usbh_pop(&r)) {
+            CHECK(!r.gap && (r.data[0] | r.data[1] << 8) == (got & 0xFFFF), "%s: after the stall, report %d", rc[c].name, got);
+            got++;
+        }
+        CHECK(got == want && LOST() == 0, "%s: %d of %d after a 20 ms stall, lost %lu", rc[c].name, got, want,
+              (unsigned long)LOST());
+        printf("rate: %s: 4000 reports in %d microframes, 20 ms stall -> queue %lu of 1023, lost 0\n", rc[c].name, uf,
+               (unsigned long)usbh_queue_max());
+        n_ok++;
+    }
+    /* past the ring (1023 waiting): counted and flagged on the next report, never silent */
+    start_dev(0x1000 | 1024, 1, 0);
+    for (int i = 0; i < 400; i++) {
+        uframe(l24, 0);
+        sof1();
+    }
+    CHECK(LOST() == 1200 - 1023, "ring overflow: lost %lu", (unsigned long)LOST());
+    struct usbh_rpt r;
+    while (usbh_pop(&r)) CHECK(!r.gap, "queued reports carry no gap");
+    uframe(l24, 0);
+    CHECK(usbh_pop(&r) && r.gap, "the report after the loss must carry the gap (flag 4)");
+    n_ok++;
+}
+
+/* #6: a high-bandwidth channel is halted at XFRC and reprogrammed only after
+ * its CHH (RM0433), whatever ends the microframe: a short first packet with
+ * PKTCNT left, two full packets; with the CHH held back over several SOFs
+ * (the submit check of the simulated core fails if a live channel is reused) */
+static void chh(void)
+{
+    static const uint16_t short1[] = {40, 0}, two[] = {1024, 1024, 0}, full_short[] = {1024, 40, 0};
+    const uint16_t *cases[] = {short1, two, full_short};
+    for (int c = 0; c < 3; c++) {
+        start_dev(0x0800 | 1024, 1, 0);
+        for (int rep = 0; rep < 3; rep++) {
+            int sub0 = submits[CH_INT0], first = hb_sent, h0 = halts;
+            chh_hold = 1;
+            int n = uframe(cases[c], 0);
+            CHECK(halts == h0 + 1 && halt_req[CH_INT0], "case %d: no halt requested at XFRC", c);
+            CHECK(HCR(CH_INT0)->HCCHAR & USB_OTG_HCCHAR_CHDIS, "case %d: CHDIS not written", c);
+            for (int k = 0; k < 4; k++) sof1(); /* CHH late: SOFs must not recycle the channel */
+            CHECK(submits[CH_INT0] == sub0, "case %d: resubmitted before CHH (%d)", c, submits[CH_INT0] - sub0);
+            chh_release();
+            irq_run(16);
+            sof1();
+            CHECK(submits[CH_INT0] == sub0 + 1 && ch_live[CH_INT0], "case %d: not resubmitted after CHH", c);
+            CHECK(sub_toggle[CH_INT0] == dev_toggle, "case %d: PID after CHH", c);
+            expect_big("chh", first, n, cases[c]);
+            CHECK(usbh_resync() == resync0, "case %d: resync %lu", c, (unsigned long)(usbh_resync() - resync0));
+        }
+        n_ok++;
+    }
+    /* a CHH that is very late: the watchdog asks again (never reuses the live channel), counts one
+     * possible loss, and the pipe recovers at the CHH */
+    start_dev(0x0800 | 1024, 1, 0);
+    chh_hold = 1;
+    uframe(short1, 0);
+    int sub0 = submits[CH_INT0];
+    for (int k = 0; k < 30; k++) sof1();
+    CHECK(LOST() == 1 && submits[CH_INT0] == sub0, "lost CHH: lost %lu, submits %d", (unsigned long)LOST(),
+          submits[CH_INT0] - sub0);
+    chh_release();
+    irq_run(16);
+    sof1();
+    CHECK(submits[CH_INT0] == sub0 + 1, "no recovery after the late CHH");
+    n_ok++;
+}
+
+/* #7: an accepted zero-length packet is a transaction: the data PID moves on
+ * (ordinary and high-bandwidth endpoints), no report, no resync */
+static void zlp_push(uint32_t pid, uint32_t n, int marker)
+{
+    rx_pid = pid ? 2u : 0u;
+    memset(big, 0, sizeof big);
+    big[0] = (uint8_t)hb_sent, big[2] = 0xA5;
+    rx_push(CH_INT0, GRXSTS_PKTSTS_IN, big, n);
+    rx_pid = 0;
+    if (n) hb_sent++;
+    dev_toggle = pid ^ 1u;
+    USB_OTG_HostChannelTypeDef *r = HCR(CH_INT0);
+    r->HCTSIZ = (((r->HCTSIZ >> 19) & 0x3FFu) - 1u) << 19;
+    if (marker) {
+        rx_push(CH_INT0, GRXSTS_PKTSTS_IN_XFER_COMP, 0, 0);
+        armed[CH_INT0] = 0;
+    }
+    irq_run(16);
+}
+
+static void zlp(void)
+{
+    struct usbh_rpt r;
+    /* ordinary 8 kHz endpoint: ZLP (DATA0), then a report must be asked for with DATA1 */
+    start_dev(8, 1, 0);
+    CHECK(sub_toggle[CH_INT0] == 0, "first PID");
+    zlp_push(0, 0, 1);
+    sof1();
+    CHECK(sub_toggle[CH_INT0] == 1, "after a DATA0 ZLP the host asks DATA%u", sub_toggle[CH_INT0]);
+    CHECK(!usbh_pop(&r), "a ZLP is not a report");
+    zlp_push(1, 3, 1); /* payload DATA1 */
+    sof1();
+    CHECK(usbh_pop(&r) && r.len == 3 && sub_toggle[CH_INT0] == 0, "payload after ZLP: report, then DATA0");
+    zlp_push(0, 3, 1); /* payload DATA0, then ZLP DATA1 */
+    sof1();
+    zlp_push(1, 0, 1);
+    sof1();
+    CHECK(usbh_pop(&r) && !usbh_pop(&r) && sub_toggle[CH_INT0] == 0, "payload -> ZLP: one report, then DATA0");
+    CHECK(usbh_resync() == resync0 && LOST() == 0, "resync %lu", (unsigned long)(usbh_resync() - resync0));
+    n_ok++;
+    /* high-bandwidth: full packet (DATA0) then ZLP (DATA1) in one microframe -> next DATA0;
+     * ZLP alone -> next DATA1 */
+    start_dev(0x0800 | 1024, 1, 0);
+    zlp_push(0, 1024, 0);
+    CHECK(HCR(CH_INT0)->HCCHAR & USB_OTG_HCCHAR_CHENA, "not re-armed after the full packet");
+    zlp_push(1, 0, 1);
+    sof1();
+    CHECK(sub_toggle[CH_INT0] == 0, "HB full -> ZLP: DATA%u", sub_toggle[CH_INT0]);
+    CHECK(usbh_pop(&r) && r.len == 1024 && !usbh_pop(&r), "HB: one report");
+    zlp_push(0, 0, 1);
+    sof1();
+    CHECK(sub_toggle[CH_INT0] == 1 && !usbh_pop(&r), "HB ZLP alone");
+    CHECK(usbh_resync() == resync0 && LOST() == 0, "HB resync %lu", (unsigned long)(usbh_resync() - resync0));
+    n_ok++;
+}
+
+/* #8: cumulative CDC waits. A main-loop pass writes several lines (DUTRATE for
+ * three interfaces, events, RES, PRD: 7 here); with the host not reading, each
+ * used to wait 20 ms: 140 ms without draining = 3360 reports at 24 kHz, three
+ * times the ring. With the per-pass budget (txpace.c) a pass waits at most
+ * 20 ms whatever it writes: 50 passes, no loss, queue <= 160 microframes. A
+ * slow host (each write 4 ms) is capped the same way. */
+static void stall(void)
+{
+    static const uint16_t l24[] = {1024, 1024, 1024, 0};
+    for (int slow = 0; slow < 2; slow++) {
+        start_dev(0x1000 | 1024, 1, 0);
+        usbh_queue_max_reset();
+        struct usbh_rpt r;
+        int got = 0, sent = 0;
+        for (int pass = 0; pass < 50; pass++) {
+            while (usbh_pop(&r)) {
+                CHECK(!r.gap && (r.data[0] | r.data[1] << 8) == (got & 0xFFFF), "stall: report %d", got);
+                got++;
+            }
+            txpace_pass();
+            uint32_t waited = 0;
+            for (int w = 0; w < 7; w++) {
+                uint32_t allow = txpace_allow_ms();
+                uint32_t ms = slow ? (allow < 4u ? allow : 4u) : allow; /* stuck host: the whole allowance */
+                txpace_spent_ms(ms);
+                waited += ms;
+                for (uint32_t u = 0; u < 8u * ms; u++) { /* 8 microframes per ms, the ISR keeps polling */
+                    uframe(l24, 0);
+                    sof1();
+                    sent += 3;
+                }
+            }
+            CHECK(waited <= TXPACE_PASS_MS, "pass %d waited %u ms", pass, waited);
+        }
+        while (usbh_pop(&r)) got++;
+        CHECK(got == sent && LOST() == 0, "%s host: %d of %d reports, lost %lu", slow ? "slow" : "stuck", got, sent,
+              (unsigned long)LOST());
+        CHECK(usbh_queue_max() <= 3u * 8u * TXPACE_PASS_MS, "queue max %lu", (unsigned long)usbh_queue_max());
+        printf("stall: %s CDC, 7 writes per pass, 24 kHz: queue max %lu of 1023, lost 0 (unpaced: %u ms = %u reports)\n",
+               slow ? "slow (4 ms per line)" : "stuck", (unsigned long)usbh_queue_max(), slow ? 28u : 140u,
+               (slow ? 28u : 140u) * 24u);
+        n_ok++;
+    }
 }
 
 int main(int argc, char **argv)
@@ -769,6 +1224,11 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "interleave")) interleave();
     if (all || !strcmp(g, "sweep")) sweep();
     if (all || !strcmp(g, "boot")) boot();
+    if (all || !strcmp(g, "hb")) hb();
+    if (all || !strcmp(g, "rate")) rate();
+    if (all || !strcmp(g, "chh")) chh();
+    if (all || !strcmp(g, "zlp")) zlp();
+    if (all || !strcmp(g, "stall")) stall();
     printf("test_usbh: %d cases passed (%s)\n", n_ok, g);
     return 0;
 }

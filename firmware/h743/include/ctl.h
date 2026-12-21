@@ -52,7 +52,30 @@ struct click_cfg {
 };
 
 /* ---- core ---- */
+/* out(): one text line, at most CTL_LINE_MAX characters before the CR LF
+ * (the CDC transmit buffer is 512 bytes, usbd_cdc_if.c); longer is cut. */
+#define CTL_LINE_MAX 509
 int out(const char *fmt, ...);
+
+/* STATUS reply (main.c fills it; formatted here so the host test sees the
+ * whole serialized line). Integers are 32-bit on the board. */
+struct ctl_state {
+    const char *fw;
+    unsigned long tb_hz;
+    int ctl, run;
+    unsigned long drops, guard_latched, guard_crit_cyc;
+    const char *dut;          /* off | idle | enum | configured | error */
+    unsigned vid, pid;
+    const char *speed;        /* high | full | low | none */
+    unsigned binterval;
+    unsigned long period_us, lost, resync;
+    const char *hb;           /* 0..3 | unsupported */
+    const char *report_period_us;
+    unsigned long pid_odd, q_max, isr_max_cyc, isr_mean_cyc, rpt_max_cyc, rptlog_skipped;
+    unsigned long tx_refused; /* lines not sent: the pass's CDC wait budget was spent (txpace.h) */
+};
+/* STATE;... into buf (n >= CTL_LINE_MAX + 1); returns its length */
+int ctl_format_state(char *buf, unsigned n, const struct ctl_state *s);
 uint64_t ms_to_ticks(uint32_t ms);
 /* One command step of the main loop: takes STOP or one queued line from the
  * command queue in a single critical section, stops (all actuators off) before
