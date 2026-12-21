@@ -2,7 +2,7 @@
  *
  * It speaks the firmware's line protocol, built from the real format strings (firmware/h743/src/ctl.c,
  * main.c, usbh.c, guard.c; expected lines in test/test_ctl.c), with the firmware's argument checks:
- *   STATUS -> STATE;fw=itlubs-bench-0.11.1;...
+ *   STATUS -> STATE;fw=itlubs-bench-0.11.3;...  (0.11.2+: dut_hb, dut_report_period_us and the diagnostics fields)
  *   CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act] -> CLICKCH;target=..;wiring=..;onset=..  | ERR;cmd=CLICKCH;reason=args|busy
  *   CLICKRUN <interval> <hold> <count> -> RUN;mode=click|key;... ACT/EV lines, RES per edge, DONE  | ERR;cmd=CLICKRUN;reason=args|unconfigured
  *   SOLRUN (EMRUN) <interval> <duration> <count> -> RUN;mode=mouse-move-latch;... SOL/EV lines, RES, DONE  | ERR;cmd=SOLRUN;reason=args
@@ -12,7 +12,15 @@
  *     occasional poll with nothing to send (pollMissRate: that interval is two periods). A stand-alone capture
  *     simulates a user moving the mouse in strokes with idle gaps between them; during SOLRUN each solenoid push
  *     makes one short burst of reports. The dump waits while a run is active, STOP discards the capture.
+ *   STIM [OFF|FIXED | RAND a b c d [seed] | AB|ABX block a b c d [seed]] (fw 0.11.3+, src/stim.c): same parsing,
+ *     clamp, one-shot arming, STOP disarm and busy rule; the same splitmix64 / xorshift64* draws in the same order,
+ *     so a seed replays the firmware's schedule. RES lines get ;stim=;blk=;iv_us=;hold_us=;phase_us=;dt_us=, RUN and
+ *     DONE the stim / seed fields. Older fw: ERR;cmd=STIM;reason=unknown and no suffixes.
  *   DUTPOLL FRAME|BINTERVAL, RPTLOG ON|OFF, EMOUT, CLOSE, OPEN, PULSE, STOP -> STOPPED, unknown -> ERR;cmd=X;reason=unknown
+ * Virtual DUTs (opts.preset, PRESETS below): 1 kHz full speed, 4 / 8 kHz high speed and high-bandwidth 16 / 24 kHz
+ * (2 or 3 transactions per microframe: reports in pairs / triples ~18 µs apart, latency U(0, 125 µs)).
+ * opts.detect = a "benchmark-detecting" DUT: after DETECT_RUN cycles with the same whole-ms interval and hold it
+ * answers faster and tighter (as if it switched to a faster mode); randomized cycles never trigger it.
  * The latencies are made up (seeded PRNG): this is a protocol double, not a model of any real mouse.
  *
  * scheduler: { now() ms, setTimeout(fn, ms), clearTimeout(id) }; the browser uses real timers, the unit
@@ -46,17 +54,153 @@
   const GUARD_MARGIN_MS = 2; // CTL_GUARD_MARGIN_MS
   const LINE_MAX = 63; // CMDQ_LINE_MAX - 1
 
+  // virtual DUTs: descriptor values the board would report (DUTIF / STATE)
+  const PRESETS = {
+    "fs-1k": { label: "1 kHz (full speed)", dutSpeed: "full", dutBinterval: 1, dutPeriodUs: 1000, dutHb: 1, dutMps: 8 },
+    "hs-4k": { label: "4 kHz (high speed, bInterval 2)", dutSpeed: "high", dutBinterval: 2, dutPeriodUs: 250, dutHb: 1, dutMps: 16 },
+    "hs-8k": { label: "8 kHz (high speed)", dutSpeed: "high", dutBinterval: 1, dutPeriodUs: 125, dutHb: 1, dutMps: 16 },
+    "hs-hb2": { label: "16 kHz 고대역 2× (high speed, mult 1)", dutSpeed: "high", dutBinterval: 1, dutPeriodUs: 62.5, dutHb: 2, dutMps: 1024 },
+    "hs-hb3": { label: "24 kHz 고대역 3× (high speed, mult 2)", dutSpeed: "high", dutBinterval: 1, dutPeriodUs: 125 / 3, dutHb: 3, dutMps: 1024 },
+  };
+  const HB_GAP_US = 18; // one 1024-byte transaction + re-arm inside a microframe (PR #18 error budget)
+  const DETECT_RUN = 8; // benchmark-detecting DUT: identical whole-ms cycles before it "notices"
+
+  // usbh_fmt_us: µs with up to 3 decimals (truncated), no trailing zeros (62.5, 41.666, 1000)
+  function fmtUs(us) {
+    const t = Math.floor(us * 1000 + 1e-6) / 1000;
+    return String(t);
+  }
+
+  // ---- STIM (src/stim.c): parsing, clamp and the seeded draws, bit for bit
+  const STIM_HOLD_MAX_MS = MAX_ON_MS - GUARD_MARGIN_MS;
+  const STIM_IV_MAX_MS = 60000;
+  const STIM_PHASE_MAX_US = 999;
+  const STIM_BLOCK_MAX = 100000;
+  const M64 = (1n << 64n) - 1n;
+  function parseU32(s, base) {
+    if (!s || s[0] === "-" || s[0] === "+") return null;
+    const ok = base === 10 ? /^\d+$/.test(s) : /^(0x[0-9a-f]+|0[0-7]*|[1-9]\d*)$/i.test(s);
+    if (!ok) return null;
+    const v = /^0x/i.test(s) ? parseInt(s, 16) : base === 0 && /^0\d/.test(s) ? parseInt(s, 8) : parseInt(s, 10);
+    return v <= 0xffffffff ? v : null;
+  }
+  function stimParse(args) {
+    const c = { mode: "fixed", block: 0, ivMin: 0, ivMax: 0, holdMin: 0, holdMax: 0, seed: 0, seedGiven: false, clamped: 0 };
+    if (!args.length) return null;
+    if (args[0] === "OFF" || args[0] === "FIXED") return args.length === 1 ? c : null;
+    let i = 1;
+    if (args[0] === "RAND") c.mode = "rand";
+    else if (args[0] === "AB" || args[0] === "ABX") {
+      c.mode = args[0].toLowerCase();
+      c.block = parseU32(args[1], 10);
+      if (args.length < 2 || c.block === null || c.block < 1) return null;
+      i = 2;
+    } else return null;
+    if (args.length !== i + 4 && args.length !== i + 5) return null;
+    const v = args.slice(i, i + 4).map((a) => parseU32(a, 10));
+    if (v.some((x) => x === null)) return null;
+    [c.ivMin, c.ivMax, c.holdMin, c.holdMax] = v;
+    if (c.ivMin < 1 || c.holdMin < 1 || c.ivMin > c.ivMax || c.holdMin > c.holdMax) return null;
+    if (args.length === i + 5) {
+      const sd = parseU32(args[i + 4], 0);
+      if (sd === null) return null;
+      c.seed = sd;
+      c.seedGiven = true;
+    }
+    let hmin = c.holdMin, hmax = c.holdMax, imin = c.ivMin, imax = c.ivMax, blk = c.block;
+    hmin = Math.min(Math.max(hmin, 1), STIM_HOLD_MAX_MS);
+    hmax = Math.min(hmax, STIM_HOLD_MAX_MS);
+    imin = Math.min(imin, STIM_IV_MAX_MS);
+    imax = Math.min(imax, STIM_IV_MAX_MS);
+    if (hmin > hmax) hmin = hmax;
+    if (imin <= hmax) imin = hmax + 1;
+    if (imin > imax) imax = imin;
+    if (c.mode !== "rand" && blk > STIM_BLOCK_MAX) blk = STIM_BLOCK_MAX;
+    if (hmin !== c.holdMin || hmax !== c.holdMax || imin !== c.ivMin || imax !== c.ivMax || blk !== c.block) c.clamped = 1;
+    Object.assign(c, { holdMin: hmin, holdMax: hmax, ivMin: imin, ivMax: imax, block: blk });
+    return c;
+  }
+  function splitmix64(x) {
+    x = (BigInt(x) + 0x9e3779b97f4a7c15n) & M64;
+    x = ((x ^ (x >> 30n)) * 0xbf58476d1ce4e5b9n) & M64;
+    x = ((x ^ (x >> 27n)) * 0x94d049bb133111ebn) & M64;
+    return x ^ (x >> 31n);
+  }
+  class StimRng {
+    constructor(seed) {
+      this.s = splitmix64(seed >>> 0) || 0x9e3779b97f4a7c15n;
+    }
+    u32() {
+      let x = this.s;
+      x ^= x >> 12n;
+      x = (x ^ (x << 25n)) & M64;
+      x ^= x >> 27n;
+      this.s = x;
+      return Number(((x * 0x2545f4914f6cdd1dn) & M64) >> 32n);
+    }
+    // Lemire's unbiased range (stim_range)
+    range(lo, hi) {
+      const span = hi - lo + 1;
+      for (;;) {
+        const x = this.u32();
+        if (span > 0xffffffff) return x;
+        const m = BigInt(x) * BigInt(span);
+        const l = Number(m & 0xffffffffn);
+        if (l < span) {
+          const t = (0x100000000 - span) % span;
+          if (l < t) continue;
+        }
+        return lo + Number(m >> 32n);
+      }
+    }
+  }
+  // stim_start / stim_next: plan of cycle index (1-based) -> { rnd, blk, ivUs, holdUs, phaseUs }
+  function stimPlanner(c, ivMs, holdMs, seed) {
+    const g = new StimRng(seed);
+    const fixedIv = Math.min(ivMs, STIM_IV_MAX_MS) * 1000, fixedHold = Math.min(holdMs, STIM_IV_MAX_MS) * 1000;
+    const phase0 = c.mode !== "fixed" ? g.range(0, STIM_PHASE_MAX_US) : 0;
+    let bFirst = 0;
+    const ab = c.mode === "ab" || c.mode === "abx";
+    return {
+      phase0,
+      next(index) {
+        const o = { rnd: 0, blk: 0, ivUs: 0, holdUs: 0, phaseUs: 0 };
+        if (ab && c.block) {
+          o.blk = Math.floor((index - 1) / c.block);
+          if ((index - 1) % c.block === 0 && !(o.blk & 1)) bFirst = g.range(0, 1);
+          o.rnd = (o.blk & 1) ^ bFirst;
+        }
+        if (c.mode === "rand") o.rnd = 1;
+        if (!o.rnd) {
+          o.ivUs = fixedIv;
+          o.holdUs = fixedHold;
+          if (c.mode === "ab") o.phaseUs = g.range(0, STIM_PHASE_MAX_US);
+          return o;
+        }
+        o.ivUs = g.range(c.ivMin * 1000, c.ivMax * 1000);
+        o.holdUs = g.range(c.holdMin * 1000, c.holdMax * 1000);
+        o.phaseUs = g.range(0, STIM_PHASE_MAX_US);
+        return o;
+      },
+    };
+  }
+  const hex8 = (n) => `0x${(n >>> 0).toString(16).padStart(8, "0")}`;
+
   class MockBoard {
     constructor(opts = {}) {
+      const preset = PRESETS[opts.preset] || {};
       this.o = {
-        fw: "0.11.1",
+        fw: "0.11.3",
         seed: 1,
         dut: "configured", // STATE dut=: off | idle | enum | configured | error
         dutVid: "1209",
         dutPid: "7d00",
         dutSpeed: "full",
         dutBinterval: 1,
-        dutPeriodUs: 1000,
+        dutPeriodUs: 1000, // report period polled for (svc / hb)
+        dutHb: 1, // transactions per service interval (high-bandwidth: 2 or 3); "unsupported" also allowed
+        dutMps: 8,
+        detect: false, // benchmark-detecting DUT (see DETECT_RUN)
         flagRate: 0.04, // share of windows that time out (flag 2)
         replyDelayMs: {}, // tests: { CLICKCH: 800 } delivers lines with that tag late (already sent, STOP cannot recall them)
         dropReplies: [], // tests: ["RUN"] loses lines with that tag on the way (the board still does the work)
@@ -64,8 +208,10 @@
         pollMissRate: 0.01, // share of polls with nothing new to send (that interval is two periods)
         latencyJitterUs: 4, // extra MCU jitter on top of the U(0, poll period) wait (µs, uniform 0..x)
         pollStandaloneMs: 1200, // stand-alone capture: deliver the dump after at most this long (a test double)
+        ...preset,
         ...opts,
       };
+      delete this.o.label;
       this.sched = this.o.scheduler || realScheduler;
       this.boot = this.sched.now() - 1000; // board has been up for a second
       this.rng = mulberry32(this.o.seed);
@@ -83,6 +229,17 @@
       this.lost = 0;
       this.pr = null; // POLLRATE capture { state: armed|capture|dump, want, d: ticks[], lastUs, pending }
       this.sent = []; // every line received (tests)
+      this.stim = null; // armed STIM config (one-shot), null = fixed
+      this.hbSlot = 0;
+    }
+
+    // switch the virtual DUT (page: the 가상 DUT select) while no run is active
+    setDut(opts) {
+      if (this.run) return false;
+      const preset = PRESETS[opts.preset] || {};
+      Object.assign(this.o, preset, opts);
+      delete this.o.label;
+      return true;
     }
 
     // ---- host side
@@ -123,7 +280,7 @@
       this.emit("DUT;state=attached");
       this.at(this.sched.now() + 200, () => {
         this.emit(`DUT;state=configured;vid=${this.o.dutVid};pid=${this.o.dutPid};speed=${this.o.dutSpeed};ifaces=1;poll=${this.dutPoll}`);
-        this.emit(`DUTIF;if=0;ep=0x81;mps=8;mult=0;binterval=${this.o.dutBinterval};period_us=${this.o.dutPeriodUs};proto=report;polled=1;xy=1;buttons=1;keys=0;ids=0`);
+        this.emit(this.dutif());
       });
     }
     detachDut() {
@@ -164,28 +321,61 @@
     dutReady() {
       return this.o.dut === "configured";
     }
+    fwPatch() {
+      const m = /^0\.11\.(\d+)/.exec(this.o.fw);
+      return m ? Number(m[1]) : -1;
+    }
+    hasStim() {
+      return this.fwPatch() >= 3;
+    }
+    hb() {
+      const h = Number(this.o.dutHb);
+      return Number.isInteger(h) && h > 1 ? h : 1;
+    }
+    // service interval (µs): bInterval period; high-bandwidth: period x hb
+    svcUs() {
+      return Math.round(this.o.dutPeriodUs * this.hb());
+    }
+    // what the latency waits for: one service interval (all reports of a microframe go out together)
     pollPeriodUs() {
-      return this.dutPoll === "frame" ? (this.o.dutSpeed === "high" ? 125 : 1000) : this.o.dutPeriodUs;
+      return this.dutPoll === "frame" ? (this.o.dutSpeed === "high" ? 125 : 1000) : this.svcUs();
+    }
+    // report period (POLLRATE / DUTRATE)
+    reportPeriodUs() {
+      return this.dutPoll === "frame" && this.o.dutSpeed !== "high" ? 1000 : this.dutPoll === "frame" ? 125 / this.hb() : this.o.dutPeriodUs;
+    }
+    dutif() {
+      const hb = this.o.dutHb === "unsupported" ? "unsupported" : String(this.hb());
+      const mult = this.o.dutHb === "unsupported" ? 1 : this.hb() - 1;
+      if (this.fwPatch() < 2)
+        return `DUTIF;if=0;ep=0x81;mps=${this.o.dutMps};mult=${mult};binterval=${this.o.dutBinterval};period_us=${this.o.dutPeriodUs};proto=report;polled=1;xy=1;buttons=1;keys=0;ids=0`;
+      return `DUTIF;if=0;ep=0x81;mps=${this.o.dutMps};mult=${mult};binterval=${this.o.dutBinterval};period_us=${fmtUs(this.o.dutPeriodUs)};svc_us=${this.svcUs()};hb=${hb};proto=report;polled=1;xy=1;buttons=1;keys=0;ids=0`;
     }
 
     state() {
       const ok = this.dutReady();
-      return (
+      let line =
         `STATE;fw=itlubs-bench-${this.o.fw};tb_hz=200000000;ctl=3;run=${this.run ? 1 : 0};drops=0;guard_latched=${this.guardLatched};guard_crit_cyc=21;` +
         `dut=${this.o.dut};dut_vid=${ok ? this.o.dutVid : "0000"};dut_pid=${ok ? this.o.dutPid : "0000"};dut_speed=${ok ? this.o.dutSpeed : "none"};` +
-        `dut_binterval=${ok ? this.o.dutBinterval : 0};dut_period_us=${ok ? this.o.dutPeriodUs : 0};dut_lost=${this.lost};dut_resync=0`
-      );
+        `dut_binterval=${ok ? this.o.dutBinterval : 0};dut_period_us=${ok ? this.svcUs() : 0};dut_lost=${this.lost};dut_resync=0`;
+      if (this.fwPatch() >= 2) {
+        const hb = !ok ? "0" : this.o.dutHb === "unsupported" ? "unsupported" : String(this.hb());
+        line += `;dut_hb=${hb};dut_report_period_us=${ok ? fmtUs(this.o.dutPeriodUs) : "0"};dut_pid_odd=0;dut_q_max=3;usbh_isr_max_cyc=900;usbh_isr_mean_cyc=310;rpt_max_cyc=1200;rptlog_skipped=0;tx_refused=0`;
+      }
+      return line;
     }
 
     command(line) {
       const [cmd, a1, a2, a3, a4] = line.split(" ").filter(Boolean);
       if (!cmd) return;
+      if (cmd === "STIM" && this.hasStim()) return this.stimCmd(line.split(" ").filter(Boolean).slice(1));
       const atol = (s) => (s === undefined ? 0 : parseInt(s, 10) || 0);
       if (cmd === "STOP") return this.stop();
       if (cmd === "STATUS") return this.emit(this.state());
       if (cmd === "SOLRUN" || cmd === "EMRUN") {
         const iv = atol(a1), du = atol(a2), n = atol(a3);
         if (iv <= 0 || iv > 60000 || du <= 0 || du >= iv || du > MAX_ON_MS - GUARD_MARGIN_MS || n <= 0 || n > 100000) return this.emit(`ERR;cmd=${cmd};reason=args`);
+        if (!this.stimBaseOk(du)) return this.emit(`ERR;cmd=${cmd};reason=hold`);
         return this.startSensor(iv, du, n);
       }
       if (cmd === "CLICKCH") {
@@ -203,6 +393,7 @@
         const iv = atol(a1), du = atol(a2), n = atol(a3);
         if (iv <= 0 || iv > 60000 || du <= 0 || du >= iv || n <= 0 || n > 100000 || a4) return this.emit("ERR;cmd=CLICKRUN;reason=args");
         if (!this.cfg) return this.emit("ERR;cmd=CLICKRUN;reason=unconfigured");
+        if (!this.stimBaseOk(du)) return this.emit("ERR;cmd=CLICKRUN;reason=hold");
         return this.startClick(iv, du, n);
       }
       if (cmd === "EMOUT") {
@@ -234,7 +425,68 @@
       this.emit(`ERR;cmd=${cmd};reason=unknown`);
     }
 
+    // ---- STIM (src/ctl.c stim_reply, command "STIM")
+    stimCmd(args) {
+      if (!args.length) return this.stimReply(this.stim || { mode: "fixed" });
+      const c = stimParse(args);
+      if (!c) return this.emit("ERR;cmd=STIM;reason=args");
+      // tests: a tighter interval limit than the firmware's, to see the page handle clamped=1
+      if (this.o.stimIvMaxMs && c.mode !== "fixed" && c.ivMax > this.o.stimIvMaxMs) {
+        c.ivMax = Math.max(c.ivMin, this.o.stimIvMaxMs);
+        c.clamped = 1;
+      }
+      if (this.run) return this.emit("ERR;cmd=STIM;reason=busy");
+      this.stim = c.mode === "fixed" ? null : c;
+      this.stimReply(c);
+    }
+    stimReply(c) {
+      if (c.mode === "fixed") return this.emit("STIM;mode=fixed");
+      this.emit(
+        `STIM;mode=${c.mode};block=${c.block};iv_min_ms=${c.ivMin};iv_max_ms=${c.ivMax};hold_min_ms=${c.holdMin};hold_max_ms=${c.holdMax};phase_max_us=${STIM_PHASE_MAX_US};seed=${c.seedGiven ? hex8(c.seed) : "hw"};clamped=${c.clamped}`,
+      );
+    }
+    stimBaseOk(du) {
+      return !this.stim || this.stim.mode === "rand" || du <= STIM_HOLD_MAX_MS;
+    }
+    // a run takes the armed STIM (one-shot): -> { c, seed, seedSrc, plan }
+    takeStim(iv, du) {
+      const c = this.stim || { mode: "fixed" };
+      this.stim = null;
+      const seed = c.mode === "fixed" ? 0 : c.seedGiven ? c.seed : Math.floor(this.rng() * 0x100000000) >>> 0;
+      return { c, seed, seedSrc: c.seedGiven ? "cmd" : "hw", plan: stimPlanner(c, iv, du, seed) };
+    }
+    stimRunFields(st, full) {
+      if (!this.hasStim()) return "";
+      const c = st.c;
+      if (c.mode === "fixed") return ";stim=fixed";
+      if (!full) return `;stim=${c.mode};seed=${hex8(st.seed)}`;
+      return `;stim=${c.mode};seed=${hex8(st.seed)};seed_src=${st.seedSrc};block=${c.block};iv_min_ms=${c.ivMin};iv_max_ms=${c.ivMax};hold_min_ms=${c.holdMin};hold_max_ms=${c.holdMax};phase_max_us=${STIM_PHASE_MAX_US};clamped=${c.clamped}`;
+    }
+    // RES suffix of a cycle: plan + measured onset-to-onset (dt, -1 on the first)
+    resCycle(cy) {
+      if (!this.hasStim()) return "";
+      return `;stim=${cy.rnd ? "rand" : "fixed"};blk=${cy.blk};iv_us=${cy.ivUs};hold_us=${cy.holdUs};phase_us=${cy.phaseUs};dt_us=${cy.dtUs === null ? "-1.000" : f3(cy.dtUs)}`;
+    }
+    // benchmark-detecting DUT: after DETECT_RUN identical whole-ms cycles it answers in its fast mode
+    detected(r, cy) {
+      if (!this.o.detect) return false;
+      const key = `${cy.dtUs === null ? "x" : Math.floor(cy.dtUs / 1000)}/${Math.floor(cy.holdUs / 1000)}`;
+      r.seen = r.seen || [];
+      r.seen.push(key);
+      if (r.seen.length > DETECT_RUN) r.seen.shift();
+      return r.seen.length === DETECT_RUN && r.seen.every((k) => k === key && !k.startsWith("x"));
+    }
+    // plan of the next cycle of run r, with dt from the previous onset
+    cyclePlan(r, T) {
+      const p = r.st.plan.next(r.index);
+      const cy = { ...p, dtUs: r.lastT === null ? null : (T - r.lastT) * 1000 };
+      r.lastT = T;
+      cy.fast = this.detected(r, cy);
+      return cy;
+    }
+
     stop() {
+      this.stim = null; // STOP disarms STIM
       for (const id of this.timers) this.sched.clearTimeout(id);
       this.timers.clear();
       this.pr = null; // STOP discards a POLLRATE capture or dump
@@ -250,7 +502,7 @@
       this.at(t, () => {
         if (this.run !== r) return;
         this.run = null;
-        this.emit(`DONE;count=${r.count};capture=board-host`);
+        this.emit(`DONE;count=${r.count};capture=board-host${this.stimRunFields(r.st, false)}`);
         if (this.pr && this.pr.state === "dump") this.prDump(); // held while the run was active
       });
     }
@@ -286,9 +538,18 @@
       // nobody started a run a moment later: a person is moving the mouse by hand
       this.at(this.sched.now() + 300, () => this.pr === pr && pr.state === "armed" && !this.run && this.prUser(pr));
     }
-    // one report interval (µs) at the current poll period
+    // one report interval (µs) at the current poll period. High-bandwidth: the hb reports of a microframe go out
+    // back to back (~HB_GAP_US apart), then the rest of the 125 µs service interval
     reportIntervalUs() {
-      const p = this.pollPeriodUs();
+      const hb = this.dutPoll === "frame" && this.o.dutSpeed !== "high" ? 1 : this.hb();
+      if (hb > 1) {
+        const svc = this.reportPeriodUs() * hb;
+        const slot = this.hbSlot++ % hb;
+        const j = this.o.pollJitterUs ?? 0.3;
+        const base = slot < hb - 1 ? HB_GAP_US : svc - HB_GAP_US * (hb - 1);
+        return base + (this.uniform(-j, j) + this.uniform(-j, j)) / 2;
+      }
+      const p = this.reportPeriodUs();
       const j = this.o.pollJitterUs ?? p * 0.004 + 0.3;
       const k = this.rng() < this.o.pollMissRate ? 2 : 1;
       return k * p + (this.uniform(-j, j) + this.uniform(-j, j)) / 2;
@@ -349,8 +610,10 @@
       const tick = () => {
         if (this.run !== r) return;
         if (this.dutReady()) {
-          const p = this.pollPeriodUs();
-          this.emit(`DUTRATE;if=0;n=${Math.round(1e6 / p / 4)};mean_us=${f3(p + this.uniform(-0.05, 0.05))};min_us=${p - 1};max_us=${p + 1};period_us=${this.o.dutPeriodUs}`);
+          const p = this.reportPeriodUs();
+          const tail = this.fwPatch() >= 2 ? `;hb=${this.hb()};report_period_us=${fmtUs(this.o.dutPeriodUs)}` : "";
+          const lo = this.hb() > 1 ? HB_GAP_US - 1 : Math.floor(p - 1), hi = this.hb() > 1 ? Math.ceil(125 * this.hb() - HB_GAP_US * (this.hb() - 1) + 1) : Math.ceil(p + 1);
+          this.emit(`DUTRATE;if=0;n=${Math.round(1e6 / p / 4)};mean_us=${f3(p + this.uniform(-0.05, 0.05))};min_us=${lo};max_us=${hi};period_us=${this.svcUs()}${tail}`);
         }
         this.at(this.sched.now() + 1000, tick);
       };
@@ -360,34 +623,39 @@
     // latency of a DUT report after an onset: MCU work + wait for the next poll. The wait is U(0, period) of the
     // configured DUT polling (DUTPOLL: bInterval or every (micro)frame), so the page's latency-derived
     // 실 폴링레이트 (sqrt(12) * std) comes out near that rate; latencyJitterUs is the small extra MCU jitter.
-    reportDelayUs(extra = 0) {
-      return 180 + extra + this.uniform(0, this.pollPeriodUs()) + this.uniform(0, this.o.latencyJitterUs);
+    // fast: the benchmark-detecting DUT in its fast mode (wait U(0, period / 8), 60 µs less MCU work)
+    reportDelayUs(extra = 0, fast = false) {
+      const period = fast ? Math.max(this.pollPeriodUs() / 8, 15) : this.pollPeriodUs();
+      return (fast ? 120 : 180) + extra + this.uniform(0, period) + this.uniform(0, this.o.latencyJitterUs);
     }
 
     startClick(iv, du, n) {
       const c = this.cfg;
-      const r = { kind: "click", count: n, index: 0, interval: iv, hold: du };
+      const st = this.takeStim(iv, du);
+      const r = { kind: "click", count: n, index: 0, interval: iv, hold: du, st, lastT: null };
       this.run = r;
       const mode = c.kind === "k" ? "key" : "click";
-      this.emit(`RUN;mode=${mode};actuator=closer;interval_ms=${iv};duration_ms=${du};count=${n};target=${c.target};wiring=${c.wiring};onset=${c.onset};capture=board-host`);
+      this.emit(`RUN;mode=${mode};actuator=closer;interval_ms=${iv};duration_ms=${du};count=${n};target=${c.target};wiring=${c.wiring};onset=${c.onset};capture=board-host${this.stimRunFields(st, true)}`);
       this.rate(r);
-      const first = this.sched.now() + 10;
+      const first = this.sched.now() + 10 + st.plan.phase0 / 1000;
       const cycle = (T) => {
         if (this.run !== r) return;
         if (r.index >= n) return;
         r.index++;
         const i = r.index;
-        this.clickPhase(r, c, i, "press", T, du);
-        this.clickPhase(r, c, i, "release", T + du, iv - du);
-        if (du >= MAX_ON_MS) this.at(T + MAX_ON_MS, () => this.run === r && (this.guardLatched = 1, this.tripGuard("max_on")));
-        if (i < n) this.at(T + iv, () => cycle(T + iv));
-        else this.finish(r, T + iv);
+        const cy = this.cyclePlan(r, T);
+        const hold = cy.holdUs / 1000, next = (cy.ivUs + cy.phaseUs) / 1000;
+        this.clickPhase(r, c, i, "press", T, hold, cy);
+        this.clickPhase(r, c, i, "release", T + hold, next - hold, cy);
+        if (hold >= MAX_ON_MS) this.at(T + MAX_ON_MS, () => this.run === r && (this.guardLatched = 1, this.tripGuard("max_on")));
+        if (i < n) this.at(T + next, () => cycle(T + next));
+        else this.finish(r, T + next);
       };
       this.at(first, () => cycle(first));
     }
 
     // one window: command at T (ms), window length win (ms)
-    clickPhase(r, c, i, edge, T, win) {
+    clickPhase(r, c, i, edge, T, win, cy) {
       const press = edge === "press";
       const act = c.onset === "act" || (c.wiring === "matrix" && !press);
       // SENSE node level after the edge: gnd/matrix nodes go low when closed, vcc nodes high
@@ -399,7 +667,7 @@
       const senseSeen = !(c.wiring === "matrix" && !press);
       const onsetUs = act ? actUs : actUs + senseUs;
       const timeout = this.rng() < this.o.flagRate || !this.dutReady();
-      const lat = this.reportDelayUs(press ? 0 : 60);
+      const lat = this.reportDelayUs(press ? 0 : 60, cy.fast);
       const winUs = win * 1000;
       const matched = !timeout && onsetUs - actUs + lat < winUs;
       this.at(T, () => {
@@ -413,35 +681,38 @@
         const tr = onsetUs + lat;
         this.at(this.boot + tr / 1000, () => {
           if (this.run !== r) return;
-          this.emit(`RES;${i},${Math.round(tr - onsetUs)},0;edge=${edge};onset=${onsetName};onset_us=${f3(onsetUs - actUs)};total_us=${f3(tr - actUs)};${target}`);
+          this.emit(`RES;${i},${Math.round(tr - onsetUs)},0;edge=${edge};onset=${onsetName};onset_us=${f3(onsetUs - actUs)};total_us=${f3(tr - actUs)};${target}${this.resCycle(cy)}`);
         });
       } else {
         const flag = this.dutReady() ? 2 : 3;
         this.at(T + win, () => {
           if (this.run !== r) return;
-          this.emit(`RES;${i},0,${flag};edge=${edge};onset=${onsetName};onset_us=${f3(onsetUs - actUs)};total_us=-1.000;${target}`);
+          this.emit(`RES;${i},0,${flag};edge=${edge};onset=${onsetName};onset_us=${f3(onsetUs - actUs)};total_us=-1.000;${target}${this.resCycle(cy)}`);
         });
       }
     }
 
     startSensor(iv, du, n) {
       if (this.run && this.run.kind === "click") this.emit(`ACT;on=0;t_us=${f3(this.tUs(this.sched.now()))}`);
-      const r = { kind: "sensor", count: n, index: 0, interval: iv, duration: du, solOn: false };
+      const st = this.takeStim(iv, du);
+      const r = { kind: "sensor", count: n, index: 0, interval: iv, duration: du, solOn: false, st, lastT: null };
       this.run = r;
-      this.emit(`RUN;mode=mouse-move-latch;actuator=solenoid;interval_ms=${iv};duration_ms=${du};count=${n};capture=board-host`);
+      this.emit(`RUN;mode=mouse-move-latch;actuator=solenoid;interval_ms=${iv};duration_ms=${du};count=${n};capture=board-host${this.stimRunFields(st, true)}`);
       this.rate(r);
-      const first = this.sched.now() + 10;
+      const first = this.sched.now() + 10 + st.plan.phase0 / 1000;
       const cycle = (T) => {
         if (this.run !== r || r.index >= n) return;
         r.index++;
         const i = r.index;
+        const cy = this.cyclePlan(r, T);
+        const du = cy.holdUs / 1000, iv = (cy.ivUs + cy.phaseUs) / 1000;
         const cmdUs = this.tUs(T);
         const driveUs = 0.8 + this.uniform(0, 0.6); // gate -> drain SW low
         // plate travel + sensor detection: a few ms, always inside the window
         const mechUs = Math.min(iv * 1000 * 0.6, 4000 + this.uniform(0, 3000));
         const motionUs = cmdUs + driveUs + mechUs;
         const timeout = this.rng() < this.o.flagRate || !this.dutReady();
-        const lat = this.reportDelayUs();
+        const lat = this.reportDelayUs(0, cy.fast);
         const reportUs = motionUs + lat;
         this.at(T, () => {
           if (this.run !== r) return;
@@ -450,7 +721,7 @@
         });
         this.at(T + driveUs / 1000, () => this.run === r && this.emit(`EV;src=sol;node=low;t_us=${f3(cmdUs + driveUs)}`));
         this.at(this.boot + motionUs / 1000, () => this.run === r && this.emit(`EV;src=motion;node=low;t_us=${f3(motionUs)}`));
-        const tail = `drive=sense;drive_us=${f3(driveUs)}`;
+        const tail = `drive=sense;drive_us=${f3(driveUs)}${this.resCycle(cy)}`;
         if (!timeout && reportUs < cmdUs + iv * 1000) {
           this.at(this.boot + reportUs / 1000, () => {
             if (this.run !== r) return;
@@ -518,5 +789,5 @@
     };
   }
 
-  return { MockBoard, manualScheduler, parseClick };
+  return { MockBoard, manualScheduler, parseClick, PRESETS, stimParse, stimPlanner, fmtUs };
 });

@@ -111,6 +111,7 @@ button.link { border: none; background: none; color: var(--accent); padding: 4px
 .hint { color: var(--muted); font-size: 13px; margin: 8px 0; }
 .hint.inline { margin: 0; }
 .hint.est { margin: 4px 0 8px; color: var(--text); }
+.hint[data-warn="true"] { color: var(--warn); font-weight: 600; }
 .lock-hint { color: var(--accent); font-weight: 600; }
 .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .field label { font-size: 13px; color: var(--muted); }
@@ -191,6 +192,28 @@ details.notes summary { font-weight: 500; font-size: 13px; color: var(--muted); 
 .poll-card .spread { font-size: 13px; font-variant-numeric: tabular-nums; margin-bottom: 6px; }
 .poll-card .poll-note { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
 .poll-row { margin-top: 12px; }
+.mock-row { margin-top: 8px; }
+.field-inline { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); }
+fieldset.stim { border: 1px solid var(--line); border-radius: 8px; padding: 6px 14px 4px; margin: 12px 0 4px; min-width: 0; }
+fieldset.stim legend { font-weight: 600; font-size: 14px; padding: 0 4px; }
+fieldset.stim legend small { font-weight: 400; color: var(--muted); font-size: 12px; }
+.warn-text { color: var(--warn); }
+.warn-text:empty { display: none; }
+/* A/B (치팅 검사) verdict */
+.ab-card { border-left: 4px solid var(--line); }
+.ab-card[data-verdict="suspect"] { border-left-color: var(--danger); background: color-mix(in srgb, var(--danger) 6%, transparent); }
+.ab-card[data-verdict="none"] { border-left-color: var(--ok); }
+.ab-card[data-verdict="differs"], .ab-card[data-verdict="insufficient"], .ab-card[data-verdict="reference"] { border-left-color: var(--warn-line); }
+.ab-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+.ab-head h3 { margin: 0; }
+.badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 13px; font-weight: 700; border: 1px solid currentColor; }
+.badge[data-verdict="suspect"] { color: var(--danger); background: var(--err-bg); }
+.badge[data-verdict="none"] { color: var(--ok); background: var(--ok-bg); }
+.badge[data-verdict="differs"], .badge[data-verdict="insufficient"], .badge[data-verdict="reference"], .badge[data-verdict="running"] { color: var(--warn); background: var(--warn-bg); }
+.ab-card .ab-sub { font-size: 13px; margin: 2px 0 6px; }
+.ab-card .ab-rule { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
+.ab-series { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 6px 18px; }
+.ab-series h4 { font-size: 13px; margin: 6px 0 2px; }
 .hist-head { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; flex-wrap: wrap; gap: 8px; }
 .seg { display: flex; gap: 4px; flex-wrap: wrap; }
 .seg button { padding: 3px 10px; font-size: 13px; }

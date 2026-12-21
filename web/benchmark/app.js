@@ -9,6 +9,7 @@
   const M = window.BenchMockBoard;
   const PR = window.BenchPollrate;
   const UI = window.BenchUi;
+  const AB = window.BenchAB;
   const $ = (id) => document.getElementById(id);
   const PAGE = "itlubs-bench web 1.0.0 (web/benchmark)";
   const REPLY_MS = 1500;
@@ -19,6 +20,13 @@
   const POLL_N = 4000;
   const POLL_WINDOW_MS = 8000;
   const POLL_DUMP_MS = 5000;
+
+  // DUT as the board reports it. periodUs = report period polled for (DUTIF period_us / STATE dut_report_period_us,
+  // may have decimals: 62.5), svcUs = service interval (bInterval), hb = transactions per service interval
+  // ("1", "2", "3", "unsupported"; "" on firmware before 0.11.2), diag = STATE host diagnostics (0.11.2+)
+  function newDut() {
+    return { state: "", vid: "", pid: "", speed: "", binterval: null, periodUs: null, svcUs: null, hb: "", mult: null, poll: "", lost: 0, resync: 0, rate: null, diag: null };
+  }
 
   const app = {
     t: null, // transport { kind, send(line), close() }
@@ -46,7 +54,7 @@
     op: 0, // start-sequence token: STOP, disconnect and guard trips bump it, so a pending start sends nothing more
     mode: "click",
     board: { fw: "", fwCheck: null, tbHz: null, guardLatched: 0, drops: 0 },
-    dut: { state: "", vid: "", pid: "", speed: "", binterval: null, periodUs: null, poll: "", lost: 0, resync: 0, rate: null },
+    dut: newDut(),
     guardTrips: [],
     session: null,
     waiters: [],
@@ -142,9 +150,23 @@
 
   // one virtual board per page: like real hardware it keeps running across disconnect / reconnect
   let mockBoard = null;
+  // the 가상 DUT select / 벤치마크 감지 checkbox (window.BENCH_MOCK_OPTIONS, set by the e2e tests, wins over them)
+  function mockDutOptions() {
+    const o = {};
+    if ($("mockDut").value) o.preset = $("mockDut").value;
+    if ($("mockDetect").checked) o.detect = true;
+    return o;
+  }
   function openMock() {
-    const opts = Object.assign({ seed: (Date.now() & 0xffff) || 1 }, window.BENCH_MOCK_OPTIONS || {});
-    const board = (mockBoard ||= new M.MockBoard(opts));
+    const ui = mockDutOptions();
+    const opts = Object.assign({ seed: (Date.now() & 0xffff) || 1 }, ui, window.BENCH_MOCK_OPTIONS || {});
+    const uiKey = JSON.stringify(ui);
+    if (mockBoard && mockBoard.uiKey !== uiKey && mockBoard.setDut({ detect: false, ...ui, ...(window.BENCH_MOCK_OPTIONS || {}) })) mockBoard.uiKey = uiKey;
+    if (!mockBoard) {
+      mockBoard = new M.MockBoard(opts);
+      mockBoard.uiKey = uiKey;
+    }
+    const board = mockBoard;
     const t = { kind: "mock", board, onLine: null, onGone: null };
     board.onLine = (line) => t.onLine && t.onLine(line);
     t.send = makeSendQueue(async (line) => board.write(`${line}\r\n`));
@@ -225,7 +247,7 @@
         teardown();
       };
       app.board = { fw: "", fwCheck: null, tbHz: null, guardLatched: 0, drops: 0 };
-      app.dut = { state: "", vid: "", pid: "", speed: "", binterval: null, periodUs: null, poll: "", lost: 0, resync: 0, rate: null };
+      app.dut = newDut();
       app.guardTrips = [];
       app.boardRun = null;
       app.statusQ = [];
@@ -369,8 +391,12 @@
         }
         Object.assign(app.dut, { state: m.dut, lost: m.dutLost, resync: m.dutResync });
         if (m.dut !== "configured" || !sameDut(app.poll && app.poll.dut, { vid: m.dutVid, pid: m.dutPid })) clearLivePoll();
-        if (m.dut === "configured") Object.assign(app.dut, { vid: m.dutVid, pid: m.dutPid, speed: m.dutSpeed, binterval: m.dutBinterval, periodUs: m.dutPeriodUs });
-        else app.dut.rate = null;
+        if (m.dut === "configured") {
+          Object.assign(app.dut, { vid: m.dutVid, pid: m.dutPid, speed: m.dutSpeed, binterval: m.dutBinterval });
+          // 0.11.2+: dut_period_us is the service interval, dut_report_period_us the report period (62.5 for hb 2)
+          if (m.dutHb) Object.assign(app.dut, { periodUs: m.dutReportPeriodUs ?? m.dutPeriodUs, svcUs: m.dutPeriodUs, hb: m.dutHb, diag: m.diag });
+          else Object.assign(app.dut, { periodUs: m.dutPeriodUs, svcUs: m.dutPeriodUs });
+        } else app.dut.rate = null;
         if (!m.guardLatched) alert("guard", "", "");
         app.boardRun = m.run;
         {
@@ -393,7 +419,7 @@
         renderBoard();
         break;
       case "dutif":
-        if (m.fields.polled === "1") Object.assign(app.dut, { binterval: Number(m.fields.binterval), periodUs: Number(m.fields.period_us) });
+        if (m.polled) Object.assign(app.dut, { binterval: m.binterval, periodUs: m.periodUs, svcUs: m.svcUs ?? m.periodUs, hb: m.hb || app.dut.hb, mult: m.mult });
         renderBoard();
         break;
       case "dutrate":
@@ -436,6 +462,7 @@
         const mine = s && s.end === "running" && m.count === s.settings.count && (app.phase === "running" || app.phase === "stopping" || app.phase === "unconfirmed");
         if (mine) {
           app.boardRun = false;
+          if (s.stim && m.seed && s.stim.seed && m.seed !== s.stim.seed) logLine(`(DONE seed ${m.seed} != RUN seed ${s.stim.seed})`);
           endSession("done");
           setPhase("idle");
           // sensor run with a POLLRATE capture: the board prints it now (held during the run); if it is not
@@ -475,13 +502,83 @@
   }
 
   // ------------------------------------------------------------ run
+  // ------------------------------------------------------------ stimulus timing (STIM, firmware 0.11.3+)
+  // the run's own interval / hold for the selected mode
+  function baseTiming(mode = app.mode) {
+    const n = (id) => Number($(id).value);
+    return mode === "sensor" ? { intervalMs: n("solInterval"), holdMs: n("solDuration"), count: n("solCount") } : { intervalMs: n("clickInterval"), holdMs: n("clickHold"), count: n("clickCount") };
+  }
+  // can STIM be used with the connected board? (not connected: the form stays editable, checked again at start)
+  const stimAvailable = () => !app.board.fw || P.hasStim(app.board.fw);
+  function noStimNote(fw = app.board.fw) {
+    return `펌웨어 ${fw ? P.parseFw(fw).version : "?"}에는 STIM이 없어 고정 간격으로만 측정합니다 (무작위·치팅 검사는 0.11.3 이상 필요). 고정 간격은 USB 폴링과 위상이 고정되어 실 폴링레이트가 높게 나올 수 있습니다.`;
+  }
+  // the STIM request from the form, or { error }. null: firmware without STIM (nothing is sent, fixed pattern)
+  function formStim(mode = app.mode) {
+    if (!P.hasStim(app.board.fw) && app.board.fw) return null;
+    const kind = $("stimMode").value;
+    if (kind === "fixed") return { mode: "fixed" };
+    const { intervalMs, holdMs } = baseTiming(mode);
+    const spread = Number($("stimSpread").value);
+    if (!Number.isInteger(spread) || spread < 5 || spread > 90) return { error: "무작위 범위는 5–90 %입니다." };
+    const seed = P.parseSeed($("stimSeed").value);
+    if (Number.isNaN(seed)) return { error: "seed는 0–0xffffffff (10진수 또는 0x16진수)입니다." };
+    const r = P.stimRanges(intervalMs, holdMs, spread);
+    return { mode: kind, ...r, block: kind === "ab" ? Number($("stimBlock").value) : null, seed };
+  }
+
   function formSettings() {
     const n = (id) => Number($(id).value);
+    const stim = formStim();
+    if (stim && stim.error) return { error: stim.error };
     if (app.mode === "sensor")
-      return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value, pollN: sensorPollN() });
+      return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value, pollN: sensorPollN(), stim });
     let target = $("clickTarget").value;
     if (target === "k") target = `k${$("clickKey").value.trim()}`;
-    return P.planClick({ target, wiring: $("clickWiring").value, onset: $("clickOnset").value, intervalMs: n("clickInterval"), holdMs: n("clickHold"), count: n("clickCount"), dutPoll: $("clickPoll").value });
+    return P.planClick({ target, wiring: $("clickWiring").value, onset: $("clickOnset").value, intervalMs: n("clickInterval"), holdMs: n("clickHold"), count: n("clickCount"), dutPoll: $("clickPoll").value, stim });
+  }
+
+  // A/B count recommendation for a block size: a pair only counts when each of its blocks keeps
+  // MIN_ROWS_PER_BLOCK valid rows after the warm-up, so a block shorter than AB.MIN_BLOCK never gives a verdict
+  const PAIRS_WANTED = 16;
+  function abRecommendation(block) {
+    const rows = AB.usableRows(block);
+    const usable = rows >= AB.MIN_ROWS_PER_BLOCK;
+    return { rows, usable, count: usable ? 2 * PAIRS_WANTED * block : null, minCount: usable ? 2 * AB.MIN_PAIRS * block : null };
+  }
+
+  // ranges / A/B requirements under the stimulus controls
+  function renderStim() {
+    const kind = $("stimMode").value;
+    const avail = stimAvailable();
+    const st = avail ? formStim() : null;
+    const { intervalMs, holdMs, count } = baseTiming();
+    const unit = app.mode === "sensor" ? "구동" : "누름";
+    let text = "";
+    if (!avail) text = "고정: 매 주기 같은 간격·유지 (펌웨어에 STIM 없음).";
+    else if (st && st.error) text = st.error;
+    else if (kind === "fixed") text = `고정: 간격 ${intervalMs} ms · ${unit} ${holdMs} ms를 매 주기 그대로 (0.11.2까지의 동작). USB 폴링과 위상 고정될 수 있어 실 폴링레이트가 높게 나올 수 있습니다.`;
+    else if (st && intervalMs > 0 && holdMs > 0) {
+      const r = `간격 ${st.ivMin}–${st.ivMax} ms · ${unit} ${st.holdMin}–${st.holdMax} ms · 위상 0–999 µs`;
+      text = kind === "ab" ? `A = 고정 ${intervalMs}/${holdMs} ms (+ 위상 0–999 µs), B = 무작위 ${r}. 블록 ${st.block || "?"}주기씩 A·B 쌍.` : `무작위: ${r}.`;
+      if (st.seed !== null && st.seed !== undefined) text += ` seed ${P.seedHex(st.seed)} (재현).`;
+    }
+    $("stimRange").textContent = text;
+    $("stimWhy").textContent = !avail ? noStimNote() : "";
+    const block = Number($("stimBlock").value);
+    const ab = avail && kind === "ab" && block >= 1;
+    $("stimAbRow").hidden = !ab;
+    if (ab) {
+      const rec = abRecommendation(block);
+      const need = $("stimAbNeed");
+      need.dataset.warn = rec.usable ? "" : "true";
+      if (!rec.usable) need.textContent = `치팅 검사: 블록 ${block}주기는 각 블록 앞 ${AB.warmup(block)}주기(워밍업)를 빼면 ${rec.rows}행만 남아 블록당 ${AB.MIN_ROWS_PER_BLOCK}행을 채울 수 없습니다 → 완전한 쌍 0개, 항상 ‘표본 부족’이 됩니다. 블록을 ${AB.MIN_BLOCK} 이상으로 늘리세요.`;
+      else {
+        const pairs = Math.floor(count / (2 * block));
+        need.textContent = `치팅 검사: 완전한 쌍 ${pairs}개 예정 (횟수 ${count} ÷ 블록 ${block}×2, 블록마다 워밍업 ${AB.warmup(block)}주기 빼고 ${rec.rows}행 사용). 판정에 ${AB.MIN_PAIRS}쌍(횟수 ${rec.minCount}) 이상 필요, ${PAIRS_WANTED}쌍(${rec.count}) 권장${pairs < AB.MIN_PAIRS ? " → 지금 설정이면 ‘표본 부족’이 됩니다" : ""}. 플래그된 행이 많으면 블록이 ${AB.MIN_ROWS_PER_BLOCK}행 아래로 떨어져 쌍이 빠집니다. DUT 폴링 1 kHz 이상일 때만 판정합니다.`;
+      }
+      $("stimUseRec").disabled = !rec.usable || count === rec.count || rec.count > P.LIMITS.click.maxCount || $("stimMode").disabled;
+    }
   }
 
   function startBlockedReason() {
@@ -521,13 +618,15 @@
     setPhase("configuring");
     dropCapture("새 측정을 시작해 이전 폴링레이트 덤프를 버렸습니다.");
     let pollCap = null;
+    let stimArmed = null;
+    alert("stim", "", "");
     let pollNote = plan.settings.mode !== "sensor" ? "" : !P.hasPollrate(app.board.fw) ? noPollrateNote() : !plan.settings.pollN ? "센서 측정 중 폴링레이트 기록을 껐습니다." : "";
     try {
       const lines = plan.lines;
       for (const line of lines.slice(0, -1)) {
         const cmd = line.split(" ")[0];
         if (!alive()) return;
-        const isReply = { DUTPOLL: (m) => m.type === "dutpoll", POLLRATE: (m) => m.type === "pollrate" && m.state === "armed", CLICKCH: (m) => m.type === "clickch" }[cmd];
+        const isReply = { DUTPOLL: (m) => m.type === "dutpoll", POLLRATE: (m) => m.type === "pollrate" && m.state === "armed", CLICKCH: (m) => m.type === "clickch", STIM: (m) => m.type === "stim" }[cmd];
         const reply = await request(line, (m, raw) => isReply(m) || raw.startsWith(`ERR;cmd=${cmd}`), cmd, op);
         if (!alive()) return;
         if (reply.type === "err" && cmd === "POLLRATE") {
@@ -537,6 +636,15 @@
         }
         if (reply.type === "err") throw new Error(`${line} → ERR ${reply.reason}`);
         if (cmd === "CLICKCH" && !P.clickchMatches(reply, plan.settings)) throw new Error(`${line} → 보드 설정이 다릅니다`);
+        if (cmd === "STIM") {
+          if (!P.stimMatches(reply, plan.settings.stim)) throw new Error(`${line} → 보드 자극 설정이 다릅니다 (${reply.mode || "?"})`);
+          stimArmed = reply;
+          alert(
+            "stim",
+            reply.clamped ? "warn" : "",
+            reply.clamped ? `보드가 자극 범위를 안전 한계 안으로 잘랐습니다 (clamped=1): 간격 ${reply.ivMinMs}–${reply.ivMaxMs} ms · 유지 ${reply.holdMinMs}–${reply.holdMaxMs} ms${reply.block ? ` · 블록 ${reply.block}` : ""}. 잘린 값으로 측정합니다.` : "",
+          );
+        }
         if (cmd === "POLLRATE") pollCap = newCapture("sensor");
       }
       const runLine = lines[lines.length - 1];
@@ -556,6 +664,8 @@
         lastIndex: 0,
         polling: pollNote ? PR.summary({ dut: app.dut, note: pollNote }) : liveForSession(),
         conn: app.conn,
+        stim: null, // the RUN line's stimulus fields (0.11.3+), null on older firmware
+        stimArmed,
       };
       if (pollCap) pollCap.session = app.session;
       app.series = null;
@@ -564,6 +674,12 @@
       const reply = await request(runLine, (m, raw) => m.type === "run" || raw.startsWith(`ERR;cmd=${runCmd}`), runCmd, op);
       if (!alive()) return;
       if (reply.type === "err") throw new Error(`${runLine} → ERR ${reply.reason}`);
+      if (reply.stim) {
+        const { stim, seed, seedSrc, block, ivMinMs, ivMaxMs, holdMinMs, holdMaxMs, phaseMaxUs, clamped } = reply;
+        app.session.stim = { stim, seed, seedSrc, block, ivMinMs, ivMaxMs, holdMinMs, holdMaxMs, phaseMaxUs, clamped };
+        const want = plan.settings.stim ? plan.settings.stim.mode : "fixed";
+        if (stim !== want) alert("stim", "warn", `보드가 요청과 다른 자극 방식으로 시작했습니다 (${stim}, 요청 ${want}).`);
+      }
       setPhase("running");
     } catch (e) {
       if (!alive()) return; // stopped or disconnected meanwhile: that path owns the state
@@ -769,7 +885,15 @@
     const lock = busy || L === "disconnecting";
     $("tabClick").disabled = lock;
     $("tabSensor").disabled = lock;
-    for (const el of document.querySelectorAll("#setupCard input, #setupCard select")) el.disabled = lock || (el.id === "clickKey" && $("clickTarget").value !== "k");
+    const stimKind = $("stimMode").value;
+    const stimOff = !stimAvailable();
+    const stimDisabled = { stimMode: stimOff, stimSpread: stimOff || stimKind === "fixed", stimSeed: stimOff || stimKind === "fixed", stimBlock: stimOff || stimKind !== "ab" };
+    for (const el of document.querySelectorAll("#setupCard input, #setupCard select")) el.disabled = lock || (el.id === "clickKey" && $("clickTarget").value !== "k") || !!stimDisabled[el.id];
+    $("mockDut").disabled = L !== "off";
+    $("mockDetect").disabled = L !== "off";
+    $("mockRow").hidden = !$("useMock").checked;
+    renderStim();
+    if (lock || stimOff) $("stimUseRec").disabled = true;
     const pill = $("connPill");
     const kind = app.t ? (app.t.kind === "mock" ? "mock" : "on") : "off";
     pill.dataset.kind = L === "off" ? "off" : L === "connected" ? kind : "busy";
@@ -857,9 +981,16 @@
     $("infoTb").textContent = b.tbHz ? `${(b.tbHz / 1e6).toFixed(0)} MHz (TIM2, 64비트)` : "—";
     $("infoGuard").textContent = !on ? "—" : b.guardLatched ? `래치됨 · 측정 막음${app.guardTrips.length ? ` (${app.guardTrips.join(", ")})` : ""}` : `정상 · 최대 ${P.LIMITS.maxOnMs} ms${app.guardTrips.length ? ` · 작동 이력 ${app.guardTrips.join(", ")}` : ""}`;
     const dutName = { off: "호스트 꺼짐", idle: "연결 없음", enum: "열거 중", configured: "준비됨", error: "열거 실패" };
-    $("infoDut").textContent = !on ? "—" : d.state === "configured" ? `준비됨 · ${d.vid}:${d.pid} · ${d.speed}-speed · bInterval ${d.binterval ?? "?"} (${d.periodUs ?? "?"} µs)` : dutName[d.state] || d.state || "?";
+    const hbN = Number(d.hb);
+    const hbText = d.hb === "unsupported" ? " · 고대역 미지원 (마이크로프레임당 1회만 폴링)" : hbN > 1 ? ` · 고대역 ${hbN}×/마이크로프레임 (서비스 ${d.svcUs ?? "?"} µs)` : "";
+    $("infoDut").textContent = !on ? "—" : d.state === "configured" ? `준비됨 · ${d.vid}:${d.pid} · ${d.speed}-speed · bInterval ${d.binterval ?? "?"} (${d.periodUs ?? "?"} µs)${hbText}` : dutName[d.state] || d.state || "?";
+    const decl = on && d.state === "configured" ? PR.declaredHzOf(d) : null;
+    $("infoDeclared").textContent = decl ? `${fmt(decl, decl % 1 ? 1 : 0)} Hz${hbN > 1 ? ` (8000 × ${hbN} / 2^(bInterval−1))` : ""} · 참고값` : "—";
+    alert("dut-hb", d.hb === "unsupported" && on && d.state === "configured" ? "warn" : "", d.hb === "unsupported" && on && d.state === "configured" ? "DUT가 고대역(마이크로프레임당 여러 번) 엔드포인트인데 이 펌웨어 빌드는 1회만 폴링합니다 (hb=unsupported). 리포트가 덜 읽혀 지연이 실제보다 길게 나올 수 있습니다." : "");
+    const g = d.diag;
+    $("infoDiag").textContent = !on || !g ? "—" : `큐 최대 ${g.qMax ?? "?"} · ISR 최대 ${g.isrMaxCyc ?? "?"} cyc (평균 ${g.isrMeanCyc ?? "?"}) · RPTLOG 건너뜀 ${g.rptlogSkipped ?? "?"} · PID 이상 ${g.pidOdd ?? "?"}`;
     $("infoPoll").textContent = !on ? "—" : d.poll === "frame" ? "매 (마이크로)프레임" : d.poll === "binterval" ? "bInterval (PC와 같음)" : "bInterval (기본)";
-    $("infoRate").textContent = d.rate && d.rate.meanUs ? `평균 ${fmt(d.rate.meanUs, 1)} µs (${fmt(d.rate.minUs, 0)}–${fmt(d.rate.maxUs, 0)})` : "—";
+    $("infoRate").textContent = d.rate && d.rate.meanUs ? `평균 ${fmt(d.rate.meanUs, 1)} µs (${fmt(d.rate.minUs, 0)}–${fmt(d.rate.maxUs, 0)})${Number(d.rate.hb) > 1 ? ` · 고대역 ${d.rate.hb}×` : ""}` : "—";
     $("infoLost").textContent = on ? `${d.lost} · ${d.resync}` : "—";
     syncControls();
   }
@@ -883,7 +1014,7 @@
     const done = s.end === "done" ? count : Math.min(count, s.lastIndex || 0);
     const startedMs = Date.parse(s.startedAt);
     const nowMs = s.end === "running" ? Date.now() : Date.parse(s.finishedAt) || Date.now();
-    const pr = UI.progress({ count, done, startedMs, nowMs, cycleMs: s.settings.intervalMs });
+    const pr = UI.progress({ count, done, startedMs, nowMs, cycleMs: s.settings.cycleMs || s.settings.intervalMs });
     el.textContent =
       s.end === "running"
         ? `경과 ${UI.formatDuration(pr.elapsedMs)} · 남은 시간 약 ${UI.formatDuration(pr.etaMs)} · ${pr.pct.toFixed(0)}%`
@@ -901,13 +1032,17 @@
 
   // planned run time shown under the settings (interval × count)
   function renderEstimates() {
-    const est = (interval, count) => {
+    const est = (mode, interval, count) => {
       const i = Number($(interval).value);
       const c = Number($(count).value);
-      return i > 0 && c > 0 ? `예상 소요 약 ${UI.formatDuration(i * c)} (간격 ${i} ms × ${c}회)` : "";
+      const st = stimAvailable() ? formStim(mode) : null;
+      const cyc = st && !st.error ? P.cycleMs(st, i) : i;
+      const how = !st || st.error || st.mode === "fixed" ? `간격 ${i} ms` : `평균 주기 약 ${fmt(cyc, 0)} ms`;
+      return i > 0 && c > 0 && cyc > 0 ? `예상 소요 약 ${UI.formatDuration(cyc * c)} (${how} × ${c}회)` : "";
     };
-    $("clickEst").textContent = est("clickInterval", "clickCount");
-    $("solEst").textContent = est("solInterval", "solCount");
+    $("clickEst").textContent = est("click", "clickInterval", "clickCount");
+    $("solEst").textContent = est("sensor", "solInterval", "solCount");
+    renderStim();
   }
 
   // empty cards for the selected mode before the first run, so the result area keeps its shape when data arrives
@@ -930,10 +1065,11 @@
     if (!s) return [];
     const css = getComputedStyle(document.documentElement);
     const v = X.seriesOf(s);
+    const ev = X.seriesOf(s, { effective: true });
     const set = s.settings;
     if (set.mode === "sensor")
       return [
-        { key: "latency", label: "MOTION → HID 리포트 (지연)", color: css.getPropertyValue("--press").trim(), basis: P.BASIS_LABEL.motion, values: v.latency, total: s.samples.length, eff: true },
+        { key: "latency", label: "MOTION → HID 리포트 (지연)", color: css.getPropertyValue("--press").trim(), basis: P.BASIS_LABEL.motion, values: v.latency, effValues: ev.latency, total: s.samples.length, eff: true },
         { key: "motion", label: "솔레노이드 구동 → MOTION", color: css.getPropertyValue("--release").trim(), basis: "구동 시작(SW 엣지 또는 명령) 기준, 참고값", values: v.motion, total: s.samples.length },
       ];
     const basisFor = (edge) => {
@@ -943,9 +1079,20 @@
     };
     const n = (edge) => s.samples.filter((x) => x.edge === edge).length;
     return [
-      { key: "press", label: "누름 (press)", color: css.getPropertyValue("--press").trim(), basis: basisFor("press"), values: v.press, total: n("press"), eff: true },
-      { key: "release", label: "뗌 (release)", color: css.getPropertyValue("--release").trim(), basis: basisFor("release"), values: v.release, total: n("release"), eff: true },
+      { key: "press", label: "누름 (press)", color: css.getPropertyValue("--press").trim(), basis: basisFor("press"), values: v.press, effValues: ev.press, total: n("press"), eff: true },
+      { key: "release", label: "뗌 (release)", color: css.getPropertyValue("--release").trim(), basis: basisFor("release"), values: v.release, effValues: ev.release, total: n("release"), eff: true },
     ];
+  }
+
+  // which rows the 실 폴링레이트 of this session uses, and its caveats (stimulus timing, high-bandwidth DUT)
+  function effNotes(s) {
+    if (!s) return [];
+    const mode = (s.stim && s.stim.stim) || "fixed";
+    const out = [];
+    if (mode === "ab" || mode === "abx") out.push("A/B 실행: 실 폴링레이트는 B(무작위) 블록의 행만으로 계산했습니다.");
+    else if (mode === "fixed") out.push("고정 간격: USB 폴링과 위상 고정 가능, 실 폴링레이트가 높게 나올 수 있음. 무작위(RAND)로 측정하면 이 문제가 없습니다.");
+    if (Number((s.dut || {}).hb) > 1) out.push(`고대역 DUT (${s.dut.hb}×): 한 마이크로프레임의 리포트가 함께 나가므로 지연 기반 실 폴링레이트는 125 µs 서비스(약 8 kHz)가 상한입니다.`);
+    return out;
   }
 
   function render() {
@@ -965,7 +1112,7 @@
     if (s) {
       const set = s.settings;
       const what = set.mode === "sensor" ? `센서 · 간격 ${set.intervalMs} ms · 구동 ${set.durationMs} ms · ${set.count}회` : `${set.target.startsWith("k") ? `키 usage ${set.target.slice(1)}` : `버튼 ${set.target.slice(1)}`} · ${set.wiring} · 온셋 ${set.onset} · 간격 ${set.intervalMs} ms · 유지 ${set.holdMs} ms · ${set.count}회`;
-      $("resultMeta").textContent = `${s.deviceName} · ${what} · FW ${s.board.fw}${s.mock ? " · 가상 보드 (실측 아님)" : ""}`;
+      $("resultMeta").textContent = `${s.deviceName} · ${what} · ${stimText(s)} · FW ${s.board.fw}${s.mock ? " · 가상 보드 (실측 아님)" : ""}`;
     } else $("resultMeta").textContent = "아직 측정 결과가 없습니다.";
     const has = !!(s && s.samples.length);
     const busy = app.phase === "running" || app.phase === "configuring" || app.phase === "stopping" || app.phase === "unconfirmed" || app.phase === "polling";
@@ -977,9 +1124,108 @@
     $("dbSave").disabled = !U.enabled;
     $("dbSave").title = U.enabled ? "" : U.reason;
     $("dbNote").textContent = U.enabled ? "" : U.reason;
+    renderAb(s);
     renderStats(s);
     renderPoll(s);
     renderTable(s);
+  }
+
+  function stimText(s) {
+    const st = s.stim;
+    if (!st) return s.settings.stim === null || s.settings.stim === undefined ? "자극 고정 (펌웨어에 STIM 없음)" : "자극 확인 전";
+    const name = { fixed: "고정", rand: "무작위", ab: "치팅 검사 A/B", abx: "A/B (정확한 고정, 참고)" }[st.stim] || st.stim;
+    if (st.stim === "fixed") return `자극 ${name}`;
+    return `자극 ${name} · 간격 ${st.ivMinMs}–${st.ivMaxMs} ms · 유지 ${st.holdMinMs}–${st.holdMaxMs} ms${st.block ? ` · 블록 ${st.block}` : ""} · seed ${st.seed}${st.seedSrc ? ` (${st.seedSrc})` : ""}${st.clamped ? " · 잘림(clamped)" : ""}`;
+  }
+
+  // A/B (치팅 검사) verdict card: lib/abtest.js through BenchExport.abResult, computed once the run has ended
+  const pct = (v) => (v === null || v === undefined ? "—" : v < 1e-4 ? v.toExponential(1) : fmt(v, 4));
+  function renderAb(s) {
+    const ab = s && s.stim && (s.stim.stim === "ab" || s.stim.stim === "abx");
+    if (sameBuild("ab", { s, n: s ? s.samples.length : 0, end: s ? s.end : "", ab })) return;
+    const box = $("abPanel");
+    box.textContent = "";
+    if (!ab) return;
+    const card = document.createElement("div");
+    card.className = "stat-card ab-card";
+    card.dataset.series = "ab";
+    const head = document.createElement("div");
+    head.className = "ab-head";
+    const h = document.createElement("h3");
+    h.textContent = "치팅 검사 (A/B 비교)";
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.dataset.ab = "verdict";
+    head.append(h, badge);
+    card.appendChild(head);
+    const sub = document.createElement("p");
+    sub.className = "ab-sub";
+    sub.dataset.ab = "sub";
+    card.appendChild(sub);
+    if (s.end === "running") {
+      badge.dataset.verdict = card.dataset.verdict = "running";
+      badge.textContent = "측정 중";
+      sub.textContent = "측정이 끝나면 블록 쌍으로 판정합니다.";
+    } else {
+      const r = X.abResult(s);
+      badge.dataset.verdict = card.dataset.verdict = r.verdict;
+      badge.textContent = r.text + (r.reasonText && r.verdict === "insufficient" ? ` (${r.reasonText})` : "");
+      const pairs = Math.min(...Object.values(r.series).map((t) => t.pairs), Infinity);
+      sub.textContent = {
+        suspect: "고정 패턴(A) 블록에서만 기기가 더 빠르거나 흔들림이 작습니다: 반복되는 벤치마크 패턴을 알아채고 모드를 바꾸는 것으로 의심됩니다. seed를 바꿔 한 번 더 확인하세요.",
+        differs: "A/B에 차이는 있지만 A가 더 느리거나 넓습니다(패턴 감지 방향 아님). 온도·드리프트·배선을 확인하세요.",
+        none: "고정 패턴(A)과 무작위(B) 사이에 유의한 차이가 없습니다.",
+        insufficient: r.reason === "pairs" && s.stim && AB.usableRows(s.stim.block) < AB.MIN_ROWS_PER_BLOCK ? `블록 ${s.stim.block}주기는 앞 ${AB.warmup(s.stim.block)}주기(워밍업)를 빼면 ${AB.usableRows(s.stim.block)}행이라 블록당 ${AB.MIN_ROWS_PER_BLOCK}행을 채울 수 없습니다. 블록을 ${AB.MIN_BLOCK} 이상으로 늘리세요.` : r.reason === "pairs" ? `완전한 쌍 ${Number.isFinite(pairs) ? pairs : 0}개 (판정에 ${r.minPairs}개 이상, 권장 ${r.pairsWanted}개). 횟수를 블록 × ${2 * r.pairsWanted} 이상으로 늘리세요.` : r.reason === "slowpoll" ? "DUT 폴링이 1 kHz 미만이라 A 블록의 0–999 µs 위상이 폴링 주기를 덮지 못해 판정하지 않습니다." : `판정할 수 없습니다 (${r.reasonText}).`,
+        reference: "ABX: A가 정확한 고정 패턴이라 USB 폴링과 위상 고정될 수 있어, 차이가 감지 때문인지 구분할 수 없습니다. 참고값만 보여 줍니다.",
+      }[r.verdict];
+      const grid = document.createElement("div");
+      grid.className = "ab-series";
+      const names = { press: "누름 (press)", release: "뗌 (release)", latency: "MOTION → HID 리포트" };
+      for (const [k, t] of Object.entries(r.series)) {
+        const sec = document.createElement("div");
+        sec.dataset.abSeries = k;
+        const h4 = document.createElement("h4");
+        h4.textContent = names[k] || k;
+        const tb = document.createElement("tbody");
+        const rows = [
+          ["pairs", "블록 쌍 (버림)", `${t.pairs}${t.dropped ? ` (${t.dropped})` : ""}`],
+          ["n", "검정 표본 A / B", `${t.nA} / ${t.nB}`],
+          ["mean", "평균 A / B (검정 표본)", `${fmt(t.meanA, 1)} / ${fmt(t.meanB, 1)} µs`],
+          ["dmean", "Δ평균 (A−B) ± 쌍 간 σ", `${fmt(t.dMean, 1)} ± ${fmt(t.dMeanSd, 1)} µs`],
+          ["sd", "σ A / B (검정 표본)", `${fmt(t.sdA, 1)} / ${fmt(t.sdB, 1)} µs (쌍별 비 ${fmt(t.sdRatio, 2)})`],
+          ["eff", "실 폴링레이트 A / B (블록 전체 유효 행)", `${t.effA && t.effA.ok ? fmt(t.effA.hz, 0) : "—"} / ${t.effB && t.effB.ok ? fmt(t.effB.hz, 0) : "—"} Hz`],
+          ["method", "p 계산", abMethodText(t)],
+          ["pmean", "p (A 빠름 / 느림)", `${pct(t.pFaster)} / ${pct(t.pSlower)}`],
+          ["psd", "p (A 좁음 / 넓음)", `${pct(t.pNarrower)} / ${pct(t.pWider)}`],
+        ];
+        for (const [key, a, b] of rows) {
+          const tr = document.createElement("tr");
+          tr.dataset.ab = key;
+          tr.innerHTML = "<td></td><td></td>";
+          tr.children[0].textContent = a;
+          tr.children[1].textContent = b;
+          tb.appendChild(tr);
+        }
+        const table = document.createElement("table");
+        table.appendChild(tb);
+        sec.append(h4, table);
+        grid.appendChild(sec);
+      }
+      card.appendChild(grid);
+      const rule = document.createElement("p");
+      rule.className = "ab-rule";
+      rule.dataset.ab = "rule";
+      const methods = Object.entries(r.series).map(([k, t]) => `${names[k] || k} ${abMethodText(t)}`).join(", ");
+      rule.textContent = `판정 규칙 (STIMULUS.md): 블록 쌍마다 A−B 평균 차와 ln σ 차를 구해 쌍 부호 뒤집기 검정을 합니다 (${methods || "쌍 없음"}; ${AB.EXACT_MAX_PAIRS}쌍까지 정확 p, 그 위는 몬테카를로 ${AB.MC_DRAWS.toLocaleString("ko-KR")}회). 검정 m = ${r.m}개, 각 p ≤ 0.001/m = ${r.alphaPerTest ? r.alphaPerTest.toExponential(2) : "—"}일 때만 셉니다. A가 빠르거나 좁으면 ‘패턴 감지 의심’, 반대 방향이면 ‘차이 있음’, 아니면 ‘차이 없음’. 완전한 쌍 ${r.minPairs}개 이상 필요(각 블록 앞 min(20, 블록/10) 주기 제외, 블록당 유효 20행 이상), DUT 폴링 1 kHz 미만은 판정 안 함. 실행 하나의 오판률 ≤ 0.001.`;
+      card.appendChild(rule);
+    }
+    box.appendChild(card);
+  }
+
+  // how the p values of one series were computed (lib/abtest.js signFlip): exact enumeration or Monte Carlo
+  function abMethodText(t) {
+    const m = { exact: "정확 p", mc: "몬테카를로 p", none: "검정 없음", nonfinite: "비유한 통계량" }[t.method] || t.method;
+    return `${m} · ${t.pairs}쌍`;
   }
 
   // Polling rate: headline = 1e6 / mean interval, with the interval std and the rate spread from it; median,
@@ -1008,7 +1254,7 @@
       const rows = [
         ["median", "중앙값 간격", `${fmt(a.medianUs, 3)} µs (${fmt(a.medianHz, 0)} Hz)`],
         ["minmax", "최소 · 최대 간격", `${fmt(a.minUs, 3)} · ${fmt(a.maxUs, 3)} µs`],
-        ["off", `기준 벗어난 간격 (> ${a.offFactor}× 중앙값)`, `${fmt(100 * a.offNominalShare, 2)} % (${a.offNominal})`],
+        ["off", `기준 벗어난 간격 (> ${a.offFactor}× ${a.offRef === "svc" ? `서비스 간격 ${fmt(a.offRefUs, 0)} µs` : "중앙값"})`, `${fmt(100 * a.offNominalShare, 2)} % (${a.offNominal})`],
         ["used", "사용한 간격", `${a.used}${a.idleGaps ? ` (멈춘 구간 ${a.idleGaps}개 제외, > ${fmt(a.idleThresholdUs / 1000, 1)} ms)` : ""}${p.skipped ? ` · 손실로 건너뜀 ${p.skipped}` : ""}`],
       ];
       const tb = card.querySelector("tbody");
@@ -1024,7 +1270,8 @@
     const notes = [];
     if (p && p.note) notes.push(p.note);
     if (p && p.analysis && !p.analysis.ok) notes.push(p.analysis.reason);
-    if (p && p.declaredHz) notes.push(`참고: 디스크립터 선언값 ${fmt(p.declaredHz, 0)} Hz (${p.speed}-speed, bInterval ${p.binterval}). 실제 값이 아닙니다.`);
+    if (a && a.hb > 1) notes.push(`고대역 DUT (${a.hb}×): 한 마이크로프레임 안의 짧은 간격(~18 µs)과 나머지가 섞여 있어 중앙값은 기준이 아닙니다. 폴링레이트는 평균 간격으로 냅니다.`);
+    if (p && p.declaredHz) notes.push(`참고: 디스크립터 선언값 ${fmt(p.declaredHz, p.declaredHz % 1 ? 1 : 0)} Hz (${p.speed}-speed, bInterval ${p.binterval}${p.hb > 1 ? `, 고대역 ${p.hb}×` : ""}). 실제 값이 아닙니다.`);
     const note = card.querySelector(".poll-note");
     note.dataset.poll = "note";
     note.textContent = notes.join(" ");
@@ -1087,10 +1334,13 @@
       card.querySelector(".basis").textContent = placeholder ? "측정하면 여기에 평균·표준편차·실 폴링레이트가 나옵니다." : `기준: ${sr.basis}`;
       const keys = document.createElement("div");
       keys.className = "keynums";
-      keys.append(keyTile("평균", st.count ? `${fmt(st.mean, 1)} µs` : "—", "", { "data-key": "mean" }), keyTile("표준편차", st.count > 1 ? `${fmt(st.std, 1)} µs` : "—", "", { "data-key": "std" }));
+      // AB / ABX: the headline pools A + B (same as stats.<s> / <s>_mean_us in the exports); the 실 폴링레이트 line is B only
+      const pooled = !placeholder && sr.eff && !!sr.effValues && X.isAb(s);
+      const pl = pooled ? " (A+B 전체)" : "";
+      keys.append(keyTile(`평균${pl}`, st.count ? `${fmt(st.mean, 1)} µs` : "—", "", { "data-key": "mean" }), keyTile(`표준편차${pl}`, st.count > 1 ? `${fmt(st.std, 1)} µs` : "—", "", { "data-key": "std" }));
       const more = moreBox(`stats-${sr.key}`, "상세 통계 (최소·중앙값·p95·p99·최대)");
       if (sr.eff) {
-        const e = S.effectivePolling(sr.values);
+        const e = S.effectivePolling(sr.effValues || sr.values);
         const few = e.count < S.EFF_MIN_COUNT;
         const eff = document.createElement("div");
         eff.className = "eff";
@@ -1103,7 +1353,7 @@
         detail.textContent = placeholder
           ? `실 폴링레이트 = 1e6 / (√12·σ), 유효 표본 ${S.EFF_MIN_COUNT}개 이상일 때 계산합니다.`
           : e.ok
-            ? `평균 ${fmt(st.mean, 1)} µs · 표준편차 ${fmt(e.stdUs, 1)} µs → T_eff = √12·σ = ${fmt(e.tEffUs, 1)} µs`
+            ? `${pooled ? `B 블록 ${e.count}개: ` : ""}평균 ${fmt(e.meanUs, 1)} µs · 표준편차 ${fmt(e.stdUs, 1)} µs → T_eff = √12·σ = ${fmt(e.tEffUs, 1)} µs`
             : few
               ? `유효 표본 ${e.count}개 (${S.EFF_MIN_COUNT}개 이상 필요)`
               : e.reason;
@@ -1115,7 +1365,15 @@
         const note = document.createElement("p");
         note.className = "eff-note";
         note.dataset.eff = "note";
-        note.textContent = EFF_NOTE;
+        note.textContent = [EFF_NOTE, ...effNotes(s)].join(" ");
+        const caveat = placeholder ? [] : effNotes(s);
+        if (caveat.length) {
+          const c = document.createElement("div");
+          c.className = "eff-range";
+          c.dataset.eff = "stim";
+          c.textContent = caveat.join(" ");
+          eff.insertBefore(c, detail.nextSibling);
+        }
         eff.appendChild(more);
         more.append(range, note);
         card.appendChild(eff);
@@ -1332,6 +1590,7 @@
     }
     $("clickForm").hidden = mode !== "click";
     $("sensorForm").hidden = mode !== "sensor";
+    renderEstimates();
     if (!app.session) {
       renderTable(null);
       renderStats(null);
@@ -1412,7 +1671,17 @@
         saveSettings();
         renderEstimates();
       });
-    for (const id of ["clickInterval", "clickCount", "solInterval", "solCount"]) $(id).addEventListener("input", renderEstimates);
+    for (const id of ["clickInterval", "clickCount", "clickHold", "solInterval", "solCount", "solDuration", "stimSpread", "stimBlock", "stimSeed"]) $(id).addEventListener("input", renderEstimates);
+    $("stimMode").addEventListener("change", syncControls);
+    $("useMock").addEventListener("change", syncControls);
+    $("stimUseRec").addEventListener("click", () => {
+      const rec = abRecommendation(Number($("stimBlock").value));
+      if (!rec.usable) return;
+      const id = app.mode === "sensor" ? "solCount" : "clickCount";
+      $(id).value = String(Math.min(P.LIMITS.click.maxCount, rec.count));
+      saveSettings();
+      renderEstimates();
+    });
     $("resetSettings").addEventListener("click", resetSettings);
     $("connectBtn").addEventListener("click", connect);
     $("disconnectBtn").addEventListener("click", disconnect);

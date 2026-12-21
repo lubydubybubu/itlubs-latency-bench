@@ -25,7 +25,7 @@ test("STATUS -> STATE in the firmware format", () => {
   const { lines, send } = rig();
   send("STATUS");
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^STATE;fw=itlubs-bench-0\.11\.1;tb_hz=200000000;ctl=\d+;run=0;drops=0;guard_latched=0;guard_crit_cyc=\d+;dut=configured;dut_vid=[0-9a-f]{4};dut_pid=[0-9a-f]{4};dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0$/);
+  assert.match(lines[0], /^STATE;fw=itlubs-bench-0\.11\.3;tb_hz=200000000;ctl=\d+;run=0;drops=0;guard_latched=0;guard_crit_cyc=\d+;dut=configured;dut_vid=[0-9a-f]{4};dut_pid=[0-9a-f]{4};dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0;dut_hb=1;dut_report_period_us=1000;dut_pid_odd=\d+;dut_q_max=\d+;usbh_isr_max_cyc=\d+;usbh_isr_mean_cyc=\d+;rpt_max_cyc=\d+;rptlog_skipped=\d+;tx_refused=\d+$/);
   const m = P.parseLine(lines[0]);
   assert.ok(P.checkFirmware(m.fw).ok);
 });
@@ -61,7 +61,7 @@ test("click run: RUN, press and release RES per cycle, DONE; all lines parse", (
   send("CLICKCH b1 gnd sense");
   assert.equal(lines.at(-1), "CLICKCH;target=b1;wiring=gnd;onset=sense");
   send("CLICKRUN 50 20 5");
-  assert.equal(lines.at(-1), "RUN;mode=click;actuator=closer;interval_ms=50;duration_ms=20;count=5;target=b1;wiring=gnd;onset=sense;capture=board-host");
+  assert.equal(lines.at(-1), "RUN;mode=click;actuator=closer;interval_ms=50;duration_ms=20;count=5;target=b1;wiring=gnd;onset=sense;capture=board-host;stim=fixed");
   send("CLICKCH b2 gnd sense");
   assert.equal(lines.at(-1), "ERR;cmd=CLICKCH;reason=busy", "CLICKCH refused during a click run");
   clock.advance(400);
@@ -82,8 +82,8 @@ test("click run: RUN, press and release RES per cycle, DONE; all lines parse", (
   const ev = msgs.filter((m) => m.type === "ev");
   assert.deepEqual(ev.slice(0, 2).map((e) => e.node), ["low", "high"]);
   assert.equal(msgs.filter((m) => m.type === "act").length, 10);
-  assert.equal(lines.at(-1).startsWith("DONE;count=5;capture=board-host") || lines.some((l) => l === "DONE;count=5;capture=board-host"), true);
-  const done = lines.indexOf("DONE;count=5;capture=board-host");
+  assert.equal(lines.at(-1).startsWith("DONE;count=5;capture=board-host;stim=fixed") || lines.some((l) => l === "DONE;count=5;capture=board-host;stim=fixed"), true);
+  const done = lines.indexOf("DONE;count=5;capture=board-host;stim=fixed");
   assert.ok(done > lines.findLastIndex((l) => l.startsWith("RES;")), "DONE after the last result");
   send("STATUS");
   assert.match(lines.at(-1), /;run=0;/);
@@ -122,7 +122,7 @@ test("timeouts and no DUT give flagged rows with placeholder latency", () => {
 test("sensor run: SOL on/off inside the duration, RES fields, DONE", () => {
   const { lines, send, clock } = rig({ flagRate: 0 });
   send("SOLRUN 60 25 4");
-  assert.equal(lines.at(-1), "RUN;mode=mouse-move-latch;actuator=solenoid;interval_ms=60;duration_ms=25;count=4;capture=board-host");
+  assert.equal(lines.at(-1), "RUN;mode=mouse-move-latch;actuator=solenoid;interval_ms=60;duration_ms=25;count=4;capture=board-host;stim=fixed");
   clock.advance(400);
   const msgs = lines.map(P.parseLine);
   assert.ok(msgs.every((m) => m.type !== "other"));
@@ -141,7 +141,7 @@ test("sensor run: SOL on/off inside the duration, RES fields, DONE", () => {
     assert.ok(r.motionUs > 1000);
     assert.ok(Math.abs(r.totalUs - r.motionUs - r.latencyUs) <= 0.5);
   }
-  assert.ok(lines.includes("DONE;count=4;capture=board-host"));
+  assert.ok(lines.includes("DONE;count=4;capture=board-host;stim=fixed"));
 });
 
 test("STOP: outputs off, STOPPED, nothing after it", () => {

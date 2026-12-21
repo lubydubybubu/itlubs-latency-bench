@@ -187,3 +187,21 @@ test("non-finite pair statistics are never tested", () => {
     assert.equal(AB.signFlip(d).method, "nonfinite");
   }
 });
+
+test("usable rows per block: block - warm-up, and the smallest block that can ever give a pair", () => {
+  assert.equal(AB.usableRows(20), 18);
+  assert.equal(AB.usableRows(21), 19);
+  assert.equal(AB.usableRows(22), 20);
+  assert.equal(AB.MIN_BLOCK, 22);
+  for (let b = 1; b < AB.MIN_BLOCK; b++) assert.ok(AB.usableRows(b) < AB.MIN_ROWS_PER_BLOCK, String(b));
+  // block 20, 16 pairs, no flags: every pair is dropped
+  const rows = [];
+  for (let i = 1; i <= 2 * 16 * 20; i++) {
+    const blk = Math.floor((i - 1) / 20);
+    rows.push({ index: i, blk, stim: blk % 2 ? "rand" : "fixed", latency: 500, flag: 0 });
+  }
+  const r = AB.blockPairs(rows, 20);
+  assert.equal(r.pairs.length, 0);
+  assert.equal(r.dropped, 16);
+  assert.equal(AB.blockPairs(rows.map((x) => ({ ...x, blk: Math.floor((x.index - 1) / 22) })), 22).pairs.length > 0, true);
+});

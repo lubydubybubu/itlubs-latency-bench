@@ -11,7 +11,7 @@ const P = require("../lib/protocol.js");
 
 test("click RES lines (test_ctl.c expectations)", () => {
   const a = P.parseRes("RES;1,700,0;edge=press;onset=sense;onset_us=2.000;total_us=702.000;target=b1");
-  assert.deepEqual(a, { mode: "click", index: 1, flag: 0, latencyUs: 700, rawLatencyUs: 700, totalUs: 702, edge: "press", onset: "sense", onsetUs: 2, target: "b1" });
+  assert.deepEqual(a, { mode: "click", index: 1, flag: 0, latencyUs: 700, rawLatencyUs: 700, totalUs: 702, edge: "press", onset: "sense", onsetUs: 2, target: "b1", stim: "fixed", blk: null, ivUs: null, holdUs: null, phaseUs: null, dtUs: null });
   const b = P.parseRes("RES;1,1000,0;edge=press;onset=act;onset_us=0.000;total_us=1000.000;target=k4");
   assert.equal(b.onset, "act");
   assert.equal(b.target, "k4");
@@ -29,7 +29,7 @@ test("click RES lines (test_ctl.c expectations)", () => {
 
 test("sensor RES lines (test_ctl.c expectations)", () => {
   const a = P.parseRes("RES;1,1500,0;motion_us=10000.000;total_us=11500.000;drive=sense;drive_us=1.000");
-  assert.deepEqual(a, { mode: "sensor", index: 1, flag: 0, latencyUs: 1500, rawLatencyUs: 1500, totalUs: 11500, edge: "", motionUs: 10000, drive: "sense", driveUs: 1 });
+  assert.deepEqual(a, { mode: "sensor", index: 1, flag: 0, latencyUs: 1500, rawLatencyUs: 1500, totalUs: 11500, edge: "", motionUs: 10000, drive: "sense", driveUs: 1, stim: "fixed", blk: null, ivUs: null, holdUs: null, phaseUs: null, dtUs: null });
   const b = P.parseRes("RES;1,0,3;motion_us=10000.000;total_us=-1.000;drive=cmd;drive_us=-1.000");
   assert.equal(b.flag, 3);
   assert.equal(b.latencyUs, null);

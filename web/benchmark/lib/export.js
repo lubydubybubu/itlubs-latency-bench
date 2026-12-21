@@ -12,16 +12,26 @@
  * CSV: "# key,value" metadata lines, then one header row and one row per RES line, in arrival order.
  * A flagged row (flag != 0) has an empty latency_us: the firmware's 0 there is a placeholder, not a value.
  * Per latency series (press / release, sensor latency) the metadata and JSON stats also carry the latency-derived
- * 실 폴링레이트 (BenchStats.effectivePolling): <series>_mean_us, _std_us, _t_eff_us, _eff_poll_hz, _eff_poll_range_hz. */
+ * 실 폴링레이트 (BenchStats.effectivePolling): <series>_mean_us, _std_us, _t_eff_us, _eff_poll_hz, _eff_poll_range_hz.
+ *
+ * Stimulus timing (firmware 0.11.3+, STIM): session.stim = the RUN line's { stim, seed, seedSrc, block, ivMinMs, ..., clamped }
+ * (null: older firmware, fixed). CSV rows carry the cycle plan (stim, blk, iv_us, hold_us, phase_us, dt_us); metadata
+ * stim_*; for AB / ABX runs the block-pair test (lib/abtest.js) per series: <s>_ab_n_a ... <s>_ab_verdict, and the
+ * run verdict ab_verdict. AB runs take the 실 폴링레이트 from the B (randomized) rows only, while <s>_count / _mean_us /
+ * _std_us (and JSON stats.<s>) stay the pooled A + B stats; the B rows' own count / mean / std are <s>_eff_poll_count /
+ * _mean_us / _std_us, and each block type has <s>_a_* and <s>_b_* (JSON stats.<s>.blockA / blockB). */
 (function (root, factory) {
-  const deps = typeof module === "object" && module.exports ? { stats: require("./stats.js"), protocol: require("./protocol.js") } : { stats: root.BenchStats, protocol: root.BenchProtocol };
-  const api = factory(deps.stats, deps.protocol);
+  const deps =
+    typeof module === "object" && module.exports
+      ? { stats: require("./stats.js"), protocol: require("./protocol.js"), ab: require("./abtest.js") }
+      : { stats: root.BenchStats, protocol: root.BenchProtocol, ab: root.BenchAB };
+  const api = factory(deps.stats, deps.protocol, deps.ab);
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.BenchExport = api;
-})(typeof self !== "undefined" ? self : this, function (Stats, Protocol) {
+})(typeof self !== "undefined" ? self : this, function (Stats, Protocol, AB) {
   "use strict";
 
-  const COLUMNS = ["index", "edge", "latency_us", "flag", "flag_text", "basis", "onset", "onset_us", "motion_us", "total_us", "drive", "drive_us", "target"];
+  const COLUMNS = ["index", "edge", "latency_us", "flag", "flag_text", "basis", "onset", "onset_us", "motion_us", "total_us", "drive", "drive_us", "target", "stim", "blk", "iv_us", "hold_us", "phase_us", "dt_us"];
 
   // RFC 4180 quoting; cells that a spreadsheet would run as a formula get a leading apostrophe
   function cell(v) {
@@ -61,6 +71,7 @@
       ["end", session.end || ""],
       ["latency", s.mode === "sensor" ? "first HID motion report - MOTION edge (us)" : "first HID report with the target changed - onset (us)"],
     );
+    out.push(...stimMeta(session));
     out.push(...effPollingMeta(session));
     out.push(...pollingMeta(session.polling));
     if (s.mode !== "sensor")
@@ -68,27 +79,166 @@
     return out;
   }
 
+  // ------------------------------------------------------------ stimulus timing and the A/B test
+  const stimMode = (session) => (session.stim && session.stim.stim) || "fixed";
+  const isAb = (session) => stimMode(session) === "ab" || stimMode(session) === "abx";
+  const AB_SERIES = { click: ["press", "release"], sensor: ["latency"] };
+  const AB_VERDICT_TEXT = {
+    suspect: "패턴 감지 의심",
+    differs: "A/B 차이 있음 (패턴 감지 아님)",
+    none: "차이 없음",
+    insufficient: "표본 부족",
+    reference: "참고 (ABX: 위상 고정과 구분 불가)",
+  };
+  const AB_REASON_TEXT = { pairs: "완전한 쌍 부족", nonfinite: "비유한 통계량", slowpoll: "폴링 1 kHz 미만", block: "블록 정보 없음" };
+
+  // rows of the A/B test per series (flag-0 rows of the AB/ABX run): click press/release, sensor latency
+  function abRows(session) {
+    const samples = session.samples || [];
+    const row = (x) => ({ index: x.index, blk: x.blk, stim: x.stim, latency: x.latencyUs, flag: x.flag });
+    if ((session.settings || {}).mode === "sensor") return { latency: samples.map(row) };
+    return { press: samples.filter((x) => x.edge === "press").map(row), release: samples.filter((x) => x.edge === "release").map(row) };
+  }
+
+  // per series of an AB / ABX session: count / mean / std / 실 폴링레이트 of all valid A (fixed) rows and all valid
+  // B (rand) rows (Stats.effectivePolling objects); {} otherwise
+  function abGroups(session) {
+    if (!isAb(session)) return {};
+    const out = {};
+    for (const [k, list] of Object.entries(abRows(session))) {
+      const ok = list.filter((x) => x.flag === 0);
+      const grp = (st) => Stats.effectivePolling(ok.filter((x) => x.stim === st).map((x) => x.latency));
+      out[k] = { a: grp("fixed"), b: grp("rand") };
+    }
+    return out;
+  }
+
+  // A/B verdict of an AB / ABX session (null otherwise): lib/abtest.js abVerdict + the rule of STIMULUS.md
+  // (no verdict when the DUT polls slower than 1 kHz; ABX is reference only). -> { verdict, text, reason, reasonText,
+  // mode, m, alphaPerTest, series: { <s>: seriesTest + effA/effB }, minPairs, pairsWanted }
+  function abResult(session) {
+    if (!isAb(session) || !AB) return null;
+    const block = session.stim.block;
+    const rows = abRows(session);
+    const mode = stimMode(session);
+    let r;
+    if (!(block >= 1)) r = { verdict: "insufficient", reason: "block", m: 2 * Object.keys(rows).length, alphaPerTest: null, series: {} };
+    else r = AB.abVerdict(rows, block);
+    const period = (session.dut || {}).periodUs;
+    if (r.verdict !== "insufficient" && period > 1000) r = { ...r, verdict: "insufficient", reason: "slowpoll" };
+    // 실 폴링레이트 of each group (A = fixed rows, B = rand rows, all valid rows of the run), same formula as the cards
+    for (const [k, g] of Object.entries(abGroups(session))) if (r.series[k]) r.series[k] = { ...r.series[k], effA: g.a, effB: g.b };
+    const verdict = mode === "abx" && r.verdict !== "insufficient" ? "reference" : r.verdict;
+    return {
+      ...r,
+      mode,
+      verdict,
+      rawVerdict: r.verdict,
+      text: AB_VERDICT_TEXT[verdict],
+      reasonText: r.reason ? AB_REASON_TEXT[r.reason] || r.reason : "",
+      minPairs: AB.MIN_PAIRS,
+      pairsWanted: 16,
+    };
+  }
+
+  function stimMeta(session) {
+    const st = session.stim;
+    const set = (session.settings || {}).stim;
+    const out = [["stim_mode", stimMode(session) + (st ? "" : set === null || set === undefined ? " (firmware without STIM)" : "")]];
+    if (st && st.stim && st.stim !== "fixed")
+      out.push(
+        ["stim_seed", st.seed || ""],
+        ["stim_seed_src", st.seedSrc || ""],
+        ["stim_block", st.block ?? ""],
+        ["stim_iv_min_ms", st.ivMinMs ?? ""],
+        ["stim_iv_max_ms", st.ivMaxMs ?? ""],
+        ["stim_hold_min_ms", st.holdMinMs ?? ""],
+        ["stim_hold_max_ms", st.holdMaxMs ?? ""],
+        ["stim_phase_max_us", st.phaseMaxUs ?? ""],
+        ["stim_clamped", st.clamped ? 1 : 0],
+      );
+    const ab = abResult(session);
+    if (ab) {
+      out.push(
+        ["ab_verdict", ab.verdict],
+        ["ab_verdict_text", ab.text + (ab.reasonText ? ` (${ab.reasonText})` : "")],
+        ["ab_tests_m", ab.m],
+        ["ab_alpha_per_test", ab.alphaPerTest ?? ""],
+        ["ab_rows", "<s>_ab_n/mean/sd_*: rows of the complete pairs after the warm-up (the tested rows); <s>_a_* / <s>_b_*: all valid rows of A / B blocks"],
+        ["ab_rule", "paired sign-flip test per block pair (warm-up min(20, block/10) dropped, >= 20 rows per block), one-sided both ways on mean and ln sd; suspect if A faster or narrower at p <= 0.001/m; >= 12 pairs; no verdict if the DUT polls slower than 1 kHz; ABX reference only (firmware/h743/STIMULUS.md)"],
+      );
+      for (const [k, t] of Object.entries(ab.series))
+        out.push(
+          [`${k}_ab_n_a`, t.nA],
+          [`${k}_ab_n_b`, t.nB],
+          [`${k}_ab_mean_a_us`, r3(t.meanA)],
+          [`${k}_ab_mean_b_us`, r3(t.meanB)],
+          [`${k}_ab_dmean_us`, r3(t.dMean)],
+          [`${k}_ab_dmean_sd_us`, r3(t.dMeanSd)],
+          [`${k}_ab_sd_a_us`, r3(t.sdA)],
+          [`${k}_ab_sd_b_us`, r3(t.sdB)],
+          [`${k}_ab_sd_ratio`, r3(t.sdRatio)],
+          [`${k}_ab_eff_poll_a_hz`, r3(t.effA && t.effA.ok ? t.effA.hz : null)],
+          [`${k}_ab_eff_poll_b_hz`, r3(t.effB && t.effB.ok ? t.effB.hz : null)],
+          [`${k}_ab_pairs`, t.pairs],
+          [`${k}_ab_pairs_dropped`, t.dropped],
+          [`${k}_ab_p_method`, t.method === "mc" ? `monte carlo (${AB.MC_DRAWS} draws)` : t.method],
+          [`${k}_ab_p_faster`, t.pFaster],
+          [`${k}_ab_p_slower`, t.pSlower],
+          [`${k}_ab_p_narrower`, t.pNarrower],
+          [`${k}_ab_p_wider`, t.pWider],
+          [`${k}_ab_verdict`, abSeriesVerdict(ab, t)],
+        );
+    }
+    return out;
+  }
+  // per series: which way it crossed the per-test threshold (the run verdict combines all series)
+  function abSeriesVerdict(ab, t) {
+    if (ab.rawVerdict === "insufficient" || t.pairs < ab.minPairs) return "insufficient";
+    const a = ab.alphaPerTest;
+    return t.pFaster <= a || t.pNarrower <= a ? "suspect" : t.pSlower <= a || t.pWider <= a ? "differs" : "none";
+  }
+
   // series that carry a 실 폴링레이트 (latency-derived): click -> press, release; sensor -> latency (not motion)
   const EFF_SERIES = { click: ["press", "release"], sensor: ["latency"] };
   function effPolling(session) {
-    const series = seriesOf(session);
+    const series = seriesOf(session, { effective: true });
     const keys = EFF_SERIES[(session.settings || {}).mode === "sensor" ? "sensor" : "click"];
     return Object.fromEntries(keys.map((k) => [k, Stats.effectivePolling(series[k] || [])]));
   }
 
-  // per series: mean, std, T_eff = sqrt(12) * std, eff_poll_hz = 1e6 / T_eff, range cross-check 1e6 * 0.98 / (p99 - p1)
+  // per series: count / mean / std of all valid rows (the same numbers as JSON stats.<s>: AB runs pool A + B), then
+  // T_eff = sqrt(12) * std, eff_poll_hz = 1e6 / T_eff, range cross-check 1e6 * 0.98 / (p99 - p1) of the 실 폴링레이트
+  // rows (AB: B only, with their own count / mean / std in <s>_eff_poll_*); AB runs add <s>_a_* and <s>_b_* per block type
   function effPollingMeta(session) {
     const out = [["eff_poll_method", "latency-derived: T_eff = sqrt(12) * std(latency), hz = 1e6 / T_eff; range = 1e6 * 0.98 / (p99 - p1); valid (flag 0) samples only, min 30; reads low if other jitter mixes in"]];
+    const mode = stimMode(session);
+    out.push(["eff_poll_rows", mode === "ab" || mode === "abx" ? "B (randomized) blocks only" : mode === "rand" ? "all (randomized stimulus)" : "all (fixed interval: onsets may phase-lock to USB polling, can read high)"]);
+    if (Number((session.dut || {}).hb) > 1) out.push(["eff_poll_hb_note", "high-bandwidth DUT: all reports of a microframe go out together, so the latency-derived rate caps at the 125 us service (~8 kHz)"]);
+    const ab = isAb(session);
+    out.push(["stats_rows", ab ? "all valid rows, A + B pooled (A / B split: <s>_a_*, <s>_b_*)" : "all valid rows"]);
+    const all = seriesOf(session);
+    const groups = abGroups(session);
+    const effNote = (e) => (e.count < Stats.EFF_MIN_COUNT ? `insufficient samples (${e.count} < ${Stats.EFF_MIN_COUNT})` : "zero latency spread");
     for (const [k, e] of Object.entries(effPolling(session))) {
-      out.push(
-        [`${k}_count`, e.count],
-        [`${k}_mean_us`, r3(e.meanUs)],
-        [`${k}_std_us`, r3(e.stdUs)],
-        [`${k}_t_eff_us`, r3(e.tEffUs)],
-        [`${k}_eff_poll_hz`, r3(e.hz)],
-        [`${k}_eff_poll_range_hz`, r3(e.rangeHz)],
-      );
-      if (!e.ok) out.push([`${k}_eff_poll_note`, e.count < Stats.EFF_MIN_COUNT ? `insufficient samples (${e.count} < ${Stats.EFF_MIN_COUNT})` : "zero latency spread"]);
+      const st = Stats.summarize(all[k] || []);
+      out.push([`${k}_count`, st.count], [`${k}_mean_us`, r3(st.mean)], [`${k}_std_us`, r3(st.std)]);
+      if (ab) out.push([`${k}_eff_poll_count`, e.count], [`${k}_eff_poll_mean_us`, r3(e.meanUs)], [`${k}_eff_poll_std_us`, r3(e.stdUs)]);
+      out.push([`${k}_t_eff_us`, r3(e.tEffUs)], [`${k}_eff_poll_hz`, r3(e.hz)], [`${k}_eff_poll_range_hz`, r3(e.rangeHz)]);
+      if (!e.ok) out.push([`${k}_eff_poll_note`, effNote(e)]);
+      const g = groups[k];
+      if (g)
+        for (const [p, x] of [["a", g.a], ["b", g.b]]) {
+          out.push(
+            [`${k}_${p}_count`, x.count],
+            [`${k}_${p}_mean_us`, r3(x.meanUs)],
+            [`${k}_${p}_std_us`, r3(x.stdUs)],
+            [`${k}_${p}_t_eff_us`, r3(x.tEffUs)],
+            [`${k}_${p}_eff_poll_hz`, r3(x.hz)],
+            [`${k}_${p}_eff_poll_range_hz`, r3(x.rangeHz)],
+          );
+          if (!x.ok) out.push([`${k}_${p}_eff_poll_note`, effNote(x)]);
+        }
     }
     return out;
   }
@@ -109,7 +259,7 @@
       ["poll_interval_min_us", a ? r3(a.minUs) : ""],
       ["poll_interval_max_us", a ? r3(a.maxUs) : ""],
       ["poll_off_nominal_pct", a ? r3(100 * a.offNominalShare) : ""],
-      ["poll_off_nominal_rule", a ? `interval > ${a.offFactor} x median` : ""],
+      ["poll_off_nominal_rule", a ? (a.offRef === "svc" ? `interval > ${a.offFactor} x service interval (${r3(a.offRefUs)} us, high-bandwidth hb=${a.hb})` : `interval > ${a.offFactor} x median`) : ""],
       ["poll_intervals_used", p.analysis ? p.analysis.used ?? "" : ""],
       ["poll_idle_gaps_excluded", p.analysis ? p.analysis.idleGaps ?? "" : ""],
       ["poll_idle_threshold_us", p.analysis ? r3(p.analysis.idleThresholdUs) : ""],
@@ -128,16 +278,18 @@
     lines.push(row(COLUMNS));
     for (const x of session.samples || []) {
       lines.push(
-        row([x.index, x.edge || "", x.flag === 0 ? x.latencyUs : null, x.flag, Protocol.FLAGS[x.flag] || "?", x.basis || "", x.onset || "", x.onsetUs, x.motionUs, x.totalUs, x.drive || "", x.driveUs, x.target || ""]),
+        row([x.index, x.edge || "", x.flag === 0 ? x.latencyUs : null, x.flag, Protocol.FLAGS[x.flag] || "?", x.basis || "", x.onset || "", x.onsetUs, x.motionUs, x.totalUs, x.drive || "", x.driveUs, x.target || "", x.stim || "", x.blk, x.ivUs, x.holdUs, x.phaseUs, x.dtUs]),
       );
     }
     return lines.join("\r\n") + "\r\n";
   }
 
   // statistics per series of the session (same split as the page): click -> press / release, sensor ->
-  // latency (MOTION -> report, flag 0) and motion (drive -> MOTION, wherever the board measured it)
-  function seriesOf(session) {
-    const samples = session.samples || [];
+  // latency (MOTION -> report, flag 0) and motion (drive -> MOTION, wherever the board measured it).
+  // opts.effective: the rows the 실 폴링레이트 uses (AB / ABX: the randomized B rows only)
+  function seriesOf(session, opts = {}) {
+    const all = session.samples || [];
+    const samples = opts.effective && isAb(session) ? all.filter((x) => x.stim === "rand") : all;
     const ok = (x) => x.flag === 0;
     if ((session.settings || {}).mode === "sensor")
       return {
@@ -154,6 +306,10 @@
     const stats = {};
     for (const [k, v] of Object.entries(seriesOf(session))) stats[k] = Stats.summarize(v);
     for (const [k, e] of Object.entries(effPolling(session))) stats[k].effPolling = e;
+    // AB / ABX: stats.<s> (count, mean, std, ...) pool A + B; the 실 폴링레이트 (effPolling) is B only; per block type:
+    for (const [k, g] of Object.entries(abGroups(session))) if (stats[k]) Object.assign(stats[k], { rows: "A+B", blockA: g.a, blockB: g.b });
+    const ab = abResult(session);
+    if (ab) for (const [k, t] of Object.entries(ab.series)) if (stats[k]) stats[k].ab = { ...t, verdict: abSeriesVerdict(ab, t) };
     const flags = {};
     for (const x of session.samples || []) flags[x.flag] = (flags[x.flag] || 0) + 1;
     return JSON.stringify(
@@ -163,6 +319,8 @@
         settings: session.settings || {},
         board: session.board || {},
         dut: session.dut || {},
+        stim: session.stim || null,
+        ab: ab ? { verdict: ab.verdict, text: ab.text, reason: ab.reason || "", m: ab.m, alphaPerTest: ab.alphaPerTest, minPairs: ab.minPairs, methods: Object.fromEntries(Object.entries(ab.series).map(([k, t]) => [k, { method: t.method, pairs: t.pairs }])) } : null,
         polling: session.polling || null,
         stats,
         flags,
@@ -182,5 +340,5 @@
     return `itlubs-h743_${mode}_${slug}_${stamp}${session.mock ? "_virtual" : ""}.${ext}`;
   }
 
-  return { COLUMNS, toCsv, toJson, seriesOf, effPolling, filename, metadata };
+  return { COLUMNS, toCsv, toJson, seriesOf, effPolling, filename, metadata, abResult, abRows, abGroups, isAb, AB_VERDICT_TEXT, AB_REASON_TEXT };
 });

@@ -41,6 +41,17 @@
           <button id="disconnectBtn" disabled>연결 해제</button>
           <label class="toggle"><input type="checkbox" id="useMock"> 가상 보드 (하드웨어 없이 시험)</label>
         </div>
+        <div class="row mock-row" id="mockRow" hidden>
+          <label class="field-inline" for="mockDut">가상 DUT
+            <select id="mockDut">
+              <option value="">기본 (1 kHz, full speed)</option>
+              <option value="hs-4k">4 kHz (high speed)</option>
+              <option value="hs-8k">8 kHz (high speed)</option>
+              <option value="hs-hb2">16 kHz 고대역 2× (high speed)</option>
+              <option value="hs-hb3">24 kHz 고대역 3× (high speed)</option>
+            </select></label>
+          <label class="toggle"><input type="checkbox" id="mockDetect"> 벤치마크 감지 기기 흉내 (같은 패턴이 반복되면 빨라짐)</label>
+        </div>
         <p class="hint" id="connHint">Chrome·Edge 데스크톱에서 보드의 USB-C <b>PC 연결 (웹, 전원)</b> 포트를 고르세요 (VID 1209 / PID 0001). 가상 보드는 펌웨어와 같은 줄 형식으로 응답하는 시험용이며, 값은 실측이 아닙니다.</p>
         <dl class="info" id="boardInfo">
           <div><dt>연결</dt><dd id="infoLink">—</dd></div>
@@ -54,9 +65,11 @@
         <h2 id="dutTitle"><span class="n">2</span> DUT 확인 <small>(측정 기기, J6)</small></h2>
         <dl class="info">
           <div><dt>DUT (J6)</dt><dd id="infoDut">—</dd></div>
+          <div><dt>선언 폴링레이트</dt><dd id="infoDeclared">—</dd></div>
           <div><dt>DUT 폴링</dt><dd id="infoPoll">—</dd></div>
           <div><dt>리포트 간격(실측)</dt><dd id="infoRate">—</dd></div>
           <div><dt>리포트 손실 · resync</dt><dd id="infoLost">—</dd></div>
+          <div><dt>호스트 진단</dt><dd id="infoDiag">—</dd></div>
         </dl>
         <div class="row poll-row">
           <button id="pollBtn" disabled aria-describedby="pollHint">리포트 간격 측정</button>
@@ -137,6 +150,31 @@
         <p class="hint est" id="solEst"></p>
       </div>
 
+      <fieldset class="stim" id="stimBox" aria-describedby="stimHint">
+        <legend>자극 타이밍 <small>(펌웨어 0.11.3 이상, 두 모드 공통)</small></legend>
+        <div class="grid">
+          <div class="field"><label for="stimMode">방식</label>
+            <select id="stimMode">
+              <option value="rand" selected>무작위 (RAND, 기본)</option>
+              <option value="fixed">고정 (기존 방식)</option>
+              <option value="ab">치팅 검사 (A/B 비교)</option>
+            </select></div>
+          <div class="field"><label for="stimSpread">무작위 범위 (± %, 간격·유지 기준)</label>
+            <input id="stimSpread" type="number" min="5" max="90" value="40"></div>
+          <div class="field"><label for="stimBlock">A/B 블록 (주기, 권장 200 이상)</label>
+            <input id="stimBlock" type="number" min="1" max="100000" value="200"></div>
+          <div class="field"><label for="stimSeed">seed <small>(비우면 보드가 뽑음)</small></label>
+            <input id="stimSeed" maxlength="10" placeholder="예: 0x1234abcd" autocomplete="off" spellcheck="false"></div>
+        </div>
+        <p class="hint est" id="stimRange"></p>
+        <p class="hint" id="stimHint">무작위: 매 주기 간격·누름(구동) 시간을 범위에서 새로 뽑고 0–999 µs 위상을 더해, 기기가 반복 패턴을 알아채거나 자극이 USB 폴링과 위상 고정되는 것을 막습니다(실 폴링레이트도 정확해짐). 치팅 검사: 기존 고정 패턴(A)과 무작위(B) 블록을 쌍으로 번갈아 돌려, A에서만 빨라지면 ‘패턴 감지 의심’으로 판정합니다.</p>
+        <p class="hint warn-text" id="stimWhy"></p>
+        <div class="row" id="stimAbRow" hidden>
+          <span class="hint inline" id="stimAbNeed"></span>
+          <button type="button" class="link" id="stimUseRec">권장 횟수로 맞추기</button>
+        </div>
+      </fieldset>
+
       <details class="notes">
         <summary>측정 참고: 클로저 감지 오프셋 · 안전 가드 (500 ms)</summary>
         <div class="note" id="offsetNote">
@@ -158,6 +196,7 @@
         </div>
       </div>
       <p class="hint" id="resultMeta">아직 측정 결과가 없습니다.</p>
+      <div class="stats" id="abPanel"></div>
       <div class="stats" id="stats"></div>
       <div class="hist-head">
         <strong>히스토그램</strong>
@@ -205,6 +244,7 @@
   <script src="lib/protocol.js"></script>
   <script src="lib/stats.js"></script>
   <script src="lib/pollrate.js"></script>
+  <script src="lib/abtest.js"></script>
   <script src="lib/export.js"></script>
   <script src="lib/upload.js"></script>
   <script src="lib/mock-board.js"></script>

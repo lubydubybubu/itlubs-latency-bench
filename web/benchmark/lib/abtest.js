@@ -1,5 +1,6 @@
 /* A/B "패턴 감지 의심" statistic for STIM AB / ABX runs (firmware 0.11.3+, firmware/h743/STIMULUS.md).
- * Pure functions; window.BenchAB in the browser, module.exports under node. Not wired to the page yet.
+ * Pure functions; window.BenchAB in the browser, module.exports under node. The page uses it through
+ * BenchExport.abResult (lib/export.js): the 치팅 검사 card and the ab_* export fields.
  *
  * Design. Cycles inside one block share whatever drifts slowly (temperature, the DUT's internal state, USB
  * frame phase), so they are not independent samples: a pooled per-cycle test treats a few blocks as
@@ -38,6 +39,14 @@
   function warmup(block) {
     return Math.min(20, Math.floor(block / 10));
   }
+  // rows of one block left for the test (at most; flagged rows drop more)
+  const usableRows = (block) => block - warmup(block);
+  // smallest block whose usable rows can reach MIN_ROWS_PER_BLOCK (22 with the constants above)
+  const MIN_BLOCK = (() => {
+    let b = 1;
+    while (usableRows(b) < MIN_ROWS_PER_BLOCK) b++;
+    return b;
+  })();
 
   const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
   function sd(a) {
@@ -156,6 +165,8 @@
       nB: b.length,
       meanA: a.length ? mean(a) : null,
       meanB: b.length ? mean(b) : null,
+      sdA: a.length > 1 ? sd(a) : null, // over the tested rows (same rows as meanA / meanB)
+      sdB: b.length > 1 ? sd(b) : null,
       dMean: dMean.length ? mean(dMean) : null, // µs, A - B, averaged over pairs
       dMeanSd: dMean.length > 1 ? sd(dMean) : null, // spread of the pair differences (block-to-block noise)
       sdRatio: dLogSd.length ? Math.exp(mean(dLogSd)) : null, // geometric mean of sd_A / sd_B over pairs
@@ -163,7 +174,8 @@
       pSlower: tm.pGreater,
       pNarrower: ts.pLess, // A less spread (higher effective polling rate)
       pWider: ts.pGreater,
-      method: tm.method,
+      method: tm.method, // "exact" (k <= 32 pairs) | "mc" (Monte Carlo) | "none" | "nonfinite"; mean and ln sd share k
+      methodSd: ts.method,
       finite: tm.method !== "nonfinite" && ts.method !== "nonfinite",
     };
   }
@@ -185,5 +197,5 @@
     return { ...res, verdict: better ? "suspect" : worse ? "differs" : "none" };
   }
 
-  return { ALPHA, MIN_PAIRS, MIN_ROWS_PER_BLOCK, SD_FLOOR_US, warmup, blockPairs, signFlip, seriesTest, abVerdict };
+  return { ALPHA, MIN_PAIRS, MIN_ROWS_PER_BLOCK, MIN_BLOCK, EXACT_MAX_PAIRS, MC_DRAWS, SD_FLOOR_US, warmup, usableRows, blockPairs, signFlip, seriesTest, abVerdict };
 });

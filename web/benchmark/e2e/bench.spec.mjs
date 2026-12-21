@@ -21,7 +21,7 @@ async function open(page, mockOptions = {}) {
   return errors;
 }
 
-async function connectMock(page, fw = "0.11.1") {
+async function connectMock(page, fw = "0.11.3") {
   await page.check("#useMock");
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
@@ -76,11 +76,11 @@ test("click/key mode: connect, run, stats, histogram, CSV and JSON export", asyn
   const csv = await download(page, "#exportCsv");
   expect(csv.name).toMatch(/^itlubs-h743_click_.+_virtual\.csv$/);
   expect(csv.text).toContain("# device_name,가상 유선 마우스");
-  expect(csv.text).toContain("# firmware,0.11.1");
+  expect(csv.text).toContain("# firmware,0.11.3");
   expect(csv.text).toContain("# virtual_board,yes");
   expect(csv.text).toContain("# hold_ms,15");
   const rows = csvBody(csv.text);
-  expect(rows[0]).toBe("index,edge,latency_us,flag,flag_text,basis,onset,onset_us,motion_us,total_us,drive,drive_us,target");
+  expect(rows[0]).toBe("index,edge,latency_us,flag,flag_text,basis,onset,onset_us,motion_us,total_us,drive,drive_us,target,stim,blk,iv_us,hold_us,phase_us,dt_us");
   expect(rows.length).toBe(61);
   const json = JSON.parse((await download(page, "#exportJson")).text);
   expect(json.samples.length).toBe(60);
@@ -205,7 +205,7 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("보드 연결됨");
   await expect(page.locator("#infoLink")).toHaveText("Web Serial · CONTROL CDC");
-  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.1 · 지원");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.3 · 지원");
   const serial = await page.evaluate(() => window.__serial);
   expect(serial.filters).toEqual([{ usbVendorId: 0x1209, usbProductId: 0x0001 }]);
   await page.fill("#deviceName", "serial path");
@@ -216,7 +216,7 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await expect(page.locator("#progressText")).toContainText("5 / 5 회", { timeout: 10_000 });
   await expect(page.locator("#progressText")).toContainText("완료 (DONE)");
   const written = await page.evaluate(() => window.__serial.written);
-  expect(written).toContain("STATUS\r\nDUTPOLL BINTERVAL\r\nCLICKCH b1 gnd sense\r\nCLICKRUN 40 15 5\r\n");
+  expect(written).toContain("STATUS\r\nDUTPOLL BINTERVAL\r\nCLICKCH b1 gnd sense\r\nSTIM RAND 24 56 9 21\r\nCLICKRUN 40 15 5\r\n");
   await expect(page.locator("#sampleRows tr")).toHaveCount(10);
   await page.click("#disconnectBtn");
   await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
@@ -240,7 +240,7 @@ for (const mode of ["click", "sensor"]) {
     const sent = await page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l !== "STATUS"));
     const stopAt = sent.indexOf("STOP");
     expect(stopAt).toBeGreaterThan(-1);
-    expect(sent.slice(stopAt + 1).filter((l) => /^(CLICKCH|CLICKRUN|SOLRUN|DUTPOLL)/.test(l))).toEqual([]);
+    expect(sent.slice(stopAt + 1).filter((l) => /^(CLICKCH|CLICKRUN|SOLRUN|DUTPOLL|STIM)/.test(l))).toEqual([]);
     expect(sent.some((l) => /^(CLICKRUN|SOLRUN)/.test(l))).toBe(false);
     expect(await page.evaluate(() => window.benchApp.t.board.run)).toBeNull();
     await expect(page.locator("#stopBtn")).toBeEnabled();
@@ -741,7 +741,7 @@ test("step flow and status bar follow connect, DUT, name, run and results; disab
   await page.fill("#deviceName", "");
   await connectMock(page);
   await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "ok");
-  await expect(page.locator("#chipFw")).toContainText("0.11.1");
+  await expect(page.locator("#chipFw")).toContainText("0.11.3");
   await expect(page.locator("#chipDut")).toHaveAttribute("data-kind", "ok");
   await expect(page.locator("#chipDut")).toContainText("1209:");
   await expect(page.locator("#chipGuard")).toContainText("정상");
@@ -804,7 +804,7 @@ test("run dock: Stop stays on screen anywhere on the page, shows elapsed and ETA
   await page.fill("#deviceName", "dock");
   await page.fill("#clickInterval", "50");
   await page.fill("#clickHold", "20");
-  await expect(page.locator("#clickEst")).toHaveText("예상 소요 약 0:51 (간격 50 ms × 1010회)");
+  await expect(page.locator("#clickEst")).toHaveText("예상 소요 약 0:51 (평균 주기 약 50 ms × 1010회)");
   await page.click("#startBtn");
   await expect(page.locator("#runState")).toHaveText("측정 중…");
   await expect(page.locator("#runDock")).toHaveAttribute("data-busy", "true");
@@ -1015,4 +1015,257 @@ test("screenshots of both modes with virtual-board data", async ({ page }) => {
   const eff = page.locator('.stat-card[data-series="latency"]');
   await eff.locator("details summary").click();
   await eff.screenshot({ path: path.join(shots, "eff-polling.png") });
+});
+
+// ------------------------------------------------------------ stimulus timing (STIM, firmware 0.11.3+)
+const metaOf = (text, key) => {
+  const line = text.replace(/^﻿/, "").split("\r\n").find((l) => l.startsWith(`# ${key},`));
+  return line === undefined ? undefined : line.slice(key.length + 3);
+};
+
+test("stimulus: RAND is the default, STIM goes right before CLICKRUN, seed shown, cycle fields exported", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await expect(page.locator("#stimMode")).toHaveValue("rand");
+  await expect(page.locator("#stimMode")).toBeEnabled();
+  await page.fill("#deviceName", "rand");
+  await page.fill("#clickInterval", "40");
+  await page.fill("#clickHold", "15");
+  await page.fill("#clickCount", "20");
+  await page.fill("#stimSeed", "0x1234");
+  await expect(page.locator("#stimRange")).toContainText("무작위: 간격 24–56 ms · 누름 9–21 ms · 위상 0–999 µs");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  const i = (l) => sent.indexOf(l);
+  expect(i("STIM RAND 24 56 9 21 0x00001234")).toBeGreaterThan(i("CLICKCH b1 gnd sense"));
+  expect(i("CLICKRUN 40 15 20")).toBe(i("STIM RAND 24 56 9 21 0x00001234") + 1);
+  await expect(page.locator("#resultMeta")).toContainText("자극 무작위 · 간격 24–56 ms · 유지 9–21 ms · seed 0x00001234 (cmd)");
+  await expect(page.locator('.stat-card[data-series="press"] [data-eff="stim"]')).toHaveCount(0);
+  await expect(page.locator("#abPanel .ab-card")).toHaveCount(0);
+  const samples = await page.evaluate(() => window.benchApp.session.samples);
+  expect(samples.every((x) => x.stim === "rand" && x.blk === 0 && x.ivUs >= 24000 && x.ivUs <= 56000 && x.holdUs >= 9000 && x.holdUs <= 21000 && x.phaseUs <= 999)).toBe(true);
+  expect(samples[0].dtUs).toBe(null);
+  const csv = await download(page, "#exportCsv");
+  expect(metaOf(csv.text, "stim_mode")).toBe("rand");
+  expect(metaOf(csv.text, "stim_seed")).toBe("0x00001234");
+  expect(metaOf(csv.text, "stim_seed_src")).toBe("cmd");
+  expect(metaOf(csv.text, "stim_iv_min_ms")).toBe("24");
+  expect(metaOf(csv.text, "stim_clamped")).toBe("0");
+  expect(metaOf(csv.text, "eff_poll_rows")).toBe("all (randomized stimulus)");
+  const rows = csvBody(csv.text);
+  const head = rows[0].split(",");
+  const r3 = rows[3].split(",");
+  expect(r3[head.indexOf("stim")]).toBe("rand");
+  expect(Number(r3[head.indexOf("dt_us")])).toBeGreaterThan(24000);
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.stim).toMatchObject({ stim: "rand", seed: "0x00001234", seedSrc: "cmd", ivMinMs: 24, ivMaxMs: 56, holdMinMs: 9, holdMaxMs: 21, clamped: false });
+  expect(json.settings.stim).toMatchObject({ mode: "rand", ivMin: 24, ivMax: 56 });
+  expect(json.samples[2]).toMatchObject({ stim: "rand", blk: 0 });
+  expect(json.ab).toBe(null);
+
+  // fixed: STIM FIXED is sent, and the 실 폴링레이트 card warns about phase lock
+  await page.selectOption("#stimMode", "fixed");
+  await expect(page.locator("#stimSeed")).toBeDisabled();
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const sent2 = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent2.lastIndexOf("STIM FIXED")).toBe(sent2.lastIndexOf("CLICKRUN 40 15 20") - 1);
+  await expect(page.locator('.stat-card[data-series="press"] [data-eff="stim"]')).toContainText("고정 간격: USB 폴링과 위상 고정 가능");
+  expect(errors).toEqual([]);
+});
+
+test("stimulus: a range the board clamps (clamped=1) is shown with the clamped values and exported", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0, stimIvMaxMs: 50 });
+  await connectMock(page);
+  await page.fill("#deviceName", "clamp");
+  await page.fill("#clickInterval", "40");
+  await page.fill("#clickHold", "15");
+  await page.fill("#clickCount", "10");
+  await page.click("#startBtn");
+  await expect(page.locator('.alert[data-key="stim"]')).toContainText("clamped=1");
+  await expect(page.locator('.alert[data-key="stim"]')).toContainText("간격 24–50 ms");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  await expect(page.locator("#resultMeta")).toContainText("잘림(clamped)");
+  await expect(page.locator("#resultMeta")).toContainText("seed 0x");
+  const csv = await download(page, "#exportCsv");
+  expect(metaOf(csv.text, "stim_clamped")).toBe("1");
+  expect(metaOf(csv.text, "stim_iv_max_ms")).toBe("50");
+  expect(metaOf(csv.text, "stim_seed_src")).toBe("hw");
+  expect(errors).toEqual([]);
+});
+
+test("firmware 0.11.2: STIM is off with a hint, the run is fixed and nothing STIM is sent", async ({ page }) => {
+  const errors = await open(page, { fw: "0.11.2" });
+  await connectMock(page, "0.11.2");
+  await expect(page.locator("#stimMode")).toBeDisabled();
+  await expect(page.locator("#stimWhy")).toContainText("0.11.3 이상 필요");
+  await page.fill("#deviceName", "old");
+  await page.fill("#clickInterval", "40");
+  await page.fill("#clickHold", "15");
+  await page.fill("#clickCount", "5");
+  await expect(page.locator("#clickEst")).toContainText("간격 40 ms × 5회");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent.filter((l) => l.startsWith("STIM"))).toEqual([]);
+  await expect(page.locator("#resultMeta")).toContainText("자극 고정 (펌웨어에 STIM 없음)");
+  const csv = await download(page, "#exportCsv");
+  expect(metaOf(csv.text, "stim_mode")).toBe("fixed (firmware without STIM)");
+  const samples = await page.evaluate(() => window.benchApp.session.samples);
+  expect(samples.every((x) => x.stim === "fixed" && x.ivUs === null)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+// 13 pairs of 30-cycle blocks (A = fixed 12/4 ms, B = random), about 10 s per run
+async function abRun(page, name) {
+  await page.fill("#deviceName", name);
+  await page.fill("#clickInterval", "12");
+  await page.fill("#clickHold", "4");
+  await page.selectOption("#stimMode", "ab");
+  await page.fill("#stimBlock", "30");
+  await page.fill("#stimSeed", "0xab");
+  await page.fill("#clickCount", "780");
+  await expect(page.locator("#stimAbNeed")).toContainText("완전한 쌍 13개 예정");
+  await page.click("#startBtn");
+  await expect(page.locator('#abPanel .badge[data-ab="verdict"]')).toHaveText("측정 중");
+  await expect(page.locator("#progressText")).toContainText("780 / 780 회", { timeout: 45_000 });
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)");
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent.indexOf("CLICKRUN 12 4 780")).toBe(sent.indexOf("STIM AB 30 7 17 2 6 0x000000ab") + 1);
+}
+
+test("치팅 검사: a benchmark-detecting virtual DUT is flagged 패턴 감지 의심 (A faster)", async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors = await open(page, { flagRate: 0 });
+  await page.check("#useMock");
+  await expect(page.locator("#mockRow")).toBeVisible();
+  await page.check("#mockDetect");
+  await connectMock(page);
+  await expect(page.locator("#mockDetect")).toBeDisabled();
+  await abRun(page, "cheater");
+  const card = page.locator("#abPanel .ab-card");
+  await expect(card.locator('.badge[data-ab="verdict"]')).toHaveText("패턴 감지 의심");
+  await expect(card).toHaveAttribute("data-verdict", "suspect");
+  await expect(card.locator('[data-ab-series="press"] tr[data-ab="pairs"] td').nth(1)).toHaveText("13");
+  await expect(card.locator('[data-ab="rule"]')).toContainText("0.001/m");
+  await expect(card.locator('[data-ab="rule"]')).toContainText("완전한 쌍 12개 이상");
+  // each series' p method and pair count, not a blanket "exact"
+  await expect(card.locator('[data-ab="rule"]')).toContainText("누름 (press) 정확 p · 13쌍, 뗌 (release) 정확 p · 13쌍");
+  await expect(card.locator('[data-ab-series="press"] tr[data-ab="method"] td').nth(1)).toHaveText("정확 p · 13쌍");
+  // the stat card: pooled headline labelled as such, the 실 폴링레이트 line with the B rows' own mean
+  const pressCard = page.locator('.stat-card[data-series="press"]');
+  await expect(pressCard.locator('.keynum:has([data-key="mean"]) .k')).toHaveText("평균 (A+B 전체)");
+  await expect(pressCard.locator('.keynum:has([data-key="std"]) .k')).toHaveText("표준편차 (A+B 전체)");
+  const bMean = await page.evaluate(() => window.BenchExport.effPolling(window.benchApp.session).press.meanUs);
+  await expect(pressCard.locator('[data-eff="detail"]')).toContainText(`평균 ${bMean.toLocaleString("ko-KR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} µs`);
+  const ab = await page.evaluate(() => window.BenchExport.abResult(window.benchApp.session));
+  expect(ab.verdict).toBe("suspect");
+  for (const k of ["press", "release"]) {
+    expect(ab.series[k].meanA).toBeLessThan(ab.series[k].meanB);
+    expect(ab.series[k].pFaster).toBeLessThanOrEqual(ab.alphaPerTest);
+  }
+  // 실 폴링레이트 from the B (randomized) rows only
+  await expect(page.locator('.stat-card[data-series="press"] [data-eff="stim"]')).toContainText("B(무작위) 블록의 행만");
+  const csv = await download(page, "#exportCsv");
+  expect(metaOf(csv.text, "stim_mode")).toBe("ab");
+  expect(metaOf(csv.text, "stim_block")).toBe("30");
+  expect(metaOf(csv.text, "ab_verdict")).toBe("suspect");
+  expect(metaOf(csv.text, "press_ab_verdict")).toBe("suspect");
+  expect(metaOf(csv.text, "press_ab_pairs")).toBe("13");
+  expect(Number(metaOf(csv.text, "press_ab_p_faster"))).toBeLessThanOrEqual(0.00025);
+  expect(metaOf(csv.text, "eff_poll_rows")).toBe("B (randomized) blocks only");
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.ab).toMatchObject({ verdict: "suspect", m: 4, minPairs: 12 });
+  // CSV summary keys mean the same as JSON stats (A + B pooled); B / A split in their own fields
+  expect(Number(metaOf(csv.text, "press_mean_us"))).toBe(r3(json.stats.press.mean));
+  expect(Number(metaOf(csv.text, "press_eff_poll_mean_us"))).toBe(r3(json.stats.press.effPolling.meanUs));
+  expect(Number(metaOf(csv.text, "press_a_mean_us"))).toBe(r3(json.stats.press.blockA.meanUs));
+  expect(Number(metaOf(csv.text, "press_b_eff_poll_hz"))).toBe(r3(json.stats.press.blockB.hz));
+  expect(json.stats.press.ab).toMatchObject({ pairs: 13, verdict: "suspect" });
+  expect(new Set(json.samples.map((x) => x.blk)).size).toBe(26);
+  if (shots) {
+    mkdirSync(shots, { recursive: true });
+    await page.setViewportSize({ width: 1180, height: 2400 }); // the sticky run dock off the card
+    await card.screenshot({ path: path.join(shots, "ab-suspect.png") });
+    await page.locator("#stimBox").screenshot({ path: path.join(shots, "stimulus.png") });
+  }
+  expect(errors).toEqual([]);
+});
+
+test("치팅 검사: a normal virtual DUT is not flagged (차이 없음); too few pairs -> 표본 부족", async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await abRun(page, "honest");
+  const card = page.locator("#abPanel .ab-card");
+  await expect(card.locator('.badge[data-ab="verdict"]')).toHaveText("차이 없음");
+  const ab = await page.evaluate(() => window.BenchExport.abResult(window.benchApp.session));
+  expect(ab.verdict).toBe("none");
+  expect(ab.series.press.pairs).toBe(13);
+  // 5 pairs: no verdict
+  await page.fill("#clickCount", "300");
+  await expect(page.locator("#stimAbNeed")).toContainText("표본 부족");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("300 / 300 회", { timeout: 30_000 });
+  await expect(card.locator('.badge[data-ab="verdict"]')).toHaveText("표본 부족 (완전한 쌍 부족)");
+  await expect(card.locator('[data-ab="sub"]')).toContainText("완전한 쌍 5개");
+  // the recommended count for the block: 16 pairs
+  await page.click("#stimUseRec");
+  await expect(page.locator("#clickCount")).toHaveValue("960");
+  // block 20: the warm-up leaves 18 rows < 20 per block, so no count can give a verdict
+  await page.fill("#stimBlock", "20");
+  await expect(page.locator("#stimAbNeed")).toContainText("18행만 남아");
+  await expect(page.locator("#stimAbNeed")).toContainText("블록을 22 이상으로");
+  await expect(page.locator("#stimAbNeed")).toHaveAttribute("data-warn", "true");
+  await expect(page.locator("#stimUseRec")).toBeDisabled();
+  await page.fill("#stimBlock", "22");
+  await expect(page.locator("#stimAbNeed")).toContainText("20행 사용");
+  await expect(page.locator("#stimUseRec")).toBeEnabled();
+  await page.click("#stimUseRec");
+  await expect(page.locator("#clickCount")).toHaveValue("704");
+  expect(errors).toEqual([]);
+});
+
+test("high-bandwidth and fast virtual DUTs: decimal period, hb, declared rate with mult, POLLRATE by the mean", async ({ page }) => {
+  const errors = await open(page);
+  const cases = [
+    ["hs-4k", "250 µs", "4,000 Hz", null],
+    ["hs-8k", "125 µs", "8,000 Hz", null],
+    ["hs-hb2", "62.5 µs", "16,000 Hz", "고대역 2×/마이크로프레임 (서비스 125 µs)"],
+    ["hs-hb3", "41.666 µs", "24,000 Hz", "고대역 3×/마이크로프레임 (서비스 125 µs)"],
+  ];
+  for (const [preset, period, declared, hb] of cases) {
+    await page.goto(PAGE);
+    await page.check("#useMock");
+    await page.selectOption("#mockDut", preset);
+    await connectMock(page);
+    await expect(page.locator("#infoDut")).toContainText(`high-speed · bInterval`);
+    await expect(page.locator("#infoDut")).toContainText(`(${period})`);
+    await expect(page.locator("#infoDeclared")).toContainText(declared);
+    if (hb) await expect(page.locator("#infoDut")).toContainText(hb);
+    await expect(page.locator("#infoDiag")).toContainText("큐 최대");
+    if (preset === "hs-hb2") {
+      await page.click("#pollBtn");
+      await expect(page.locator('#pollPanel [data-poll="hz"]')).not.toHaveText("—", { timeout: 15_000 });
+      const hz = Number((await page.locator('#pollPanel [data-poll="hz"]').textContent()).replace(/[^\d.]/g, ""));
+      expect(Math.abs(hz - 16000) / 16000).toBeLessThan(0.02);
+      await expect(page.locator('#pollPanel [data-poll="off"]')).toContainText("서비스 간격 125 µs");
+      await expect(page.locator('#pollPanel [data-poll="note"]')).toContainText("고대역 DUT (2×)");
+      await page.fill("#deviceName", "hb2");
+      await page.fill("#clickInterval", "20");
+      await page.fill("#clickHold", "8");
+      await page.fill("#clickCount", "40");
+      await page.click("#startBtn");
+      await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+      await expect(page.locator('.stat-card[data-series="press"] [data-eff="stim"]')).toContainText("125 µs 서비스(약 8 kHz)가 상한");
+      const csv = await download(page, "#exportCsv");
+      expect(metaOf(csv.text, "dut_period_us")).toBe("62.5");
+      expect(metaOf(csv.text, "poll_declared_hz")).toBe("16000");
+      expect(metaOf(csv.text, "eff_poll_hb_note")).toContain("125 us service");
+    }
+    await page.click("#disconnectBtn");
+    await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
+  }
+  expect(errors).toEqual([]);
 });
