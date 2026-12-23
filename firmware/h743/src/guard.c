@@ -1,5 +1,6 @@
-/* Actuator guard: every write of SOL_IN, EM IN1/IN2 and MARKER goes through
- * this file (port_sol, port_em, port_marker, port_guard_pulse).
+/* Actuator guard: every write of SOL_IN, EM IN1/IN2, MARKER and (0.11.5) the
+ * closer CTRL goes through this file (port_sol, port_em, port_marker,
+ * guard_closer, port_guard_pulse).
  *
  * Hardware-guarded: SOL_IN (PE13 = TIM1_CH3), EM IN1 (PE9 = TIM1_CH1),
  * EM IN2 (PE11 = TIM1_CH2). The pins are TIM1 outputs, not GPIO. A channel is
@@ -16,8 +17,10 @@
  *     high longer than CTL_MAX_ON_MS after the run started;
  *   - TIM1 is stopped when its last channel is switched off.
  *
- * ISR-guarded: MARKER (PD8, GPIO; no timer channel on that pin), and a
- * second layer for the three TIM1 pins:
+ * ISR-guarded: MARKER (PD8, GPIO; no timer channel on that pin), the closer
+ * CTRL (PE8, GPIO; its only timer function is TIM1_CH1N, the complement of
+ * EM IN1, so it cannot have a cutoff of its own), and a second layer for the
+ * three TIM1 pins:
  *   TIM6  pulse cutoff (port_guard_pulse): forces every output off at the
  *         armed deadline; while an output is on it can only move earlier;
  *   TIM7  max-on: CTL_MAX_ON_MS from the moment an output goes on while all
@@ -72,6 +75,7 @@ _Static_assert(IRQ_PRIO_GUARD < IRQ_PRIO_CAPTURE, "guard IRQs must have exclusiv
 #define OUT_SOL 4u    /* TIM1_CH3 PE13 */
 #define OUT_TIM1 7u
 #define OUT_MARKER 8u
+#define OUT_CLOSER 16u /* CTRL PE8, GPIO */
 
 #define R_PULSE 1u
 #define R_MAXON 2u
@@ -106,7 +110,11 @@ static uint32_t tim1_enabled(void)
     return en;
 }
 
-static uint32_t outputs_on(void) { return tim1_enabled() | ((MARKER_PORT->ODR & MARKER_PIN) ? OUT_MARKER : 0u); }
+static uint32_t outputs_on(void)
+{
+    return tim1_enabled() | ((MARKER_PORT->ODR & MARKER_PIN) ? OUT_MARKER : 0u) |
+           ((CTRL_PORT->ODR & CTRL_PIN) ? OUT_CLOSER : 0u);
+}
 
 static void tim1_modes(uint32_t en)
 {
@@ -134,16 +142,15 @@ void guard_all_off(void)
     TIM1->CR1 = CR1_STOP; /* UIF untouched */
     MARKER_PORT->BSRR = (uint32_t)MARKER_PIN << 16;
     SOL_PORT->BSRR = (uint32_t)(SOL_IN_PIN | EM_PINS) << 16; /* GPIO ODR as well (pins are AF) */
+    CTRL_PORT->BSRR = (uint32_t)CTRL_PIN << 16;               /* closer open (TMUX SEL / photoMOS LED low) */
     __DSB();
 }
 
-/* Fault path: guard_all_off() and the closer open (TMUX SEL / photoMOS
- * LED low), also plain stores. STOP opens the closer through main.c; a
- * fault never gets there, so the fault handlers below do it here. */
+/* Fault path: the same plain stores (guard_all_off opens the closer too
+ * since 0.11.5); kept as its own entry for the fault handlers. */
 void guard_fault_off(void)
 {
     guard_all_off();
-    CTRL_PORT->BSRR = (uint32_t)CTRL_PIN << 16;
     __DSB();
 }
 
@@ -214,6 +221,7 @@ static void set_outputs(uint32_t want, uint32_t mask)
     }
     /* off first: FWD -> REV never shorts IN1 and IN2 high together */
     if (down & OUT_MARKER) MARKER_PORT->BSRR = (uint32_t)MARKER_PIN << 16;
+    if (down & OUT_CLOSER) CTRL_PORT->BSRR = (uint32_t)CTRL_PIN << 16;
     if (down & OUT_TIM1) {
         tim1_modes(next & OUT_TIM1);
         if (!(next & OUT_TIM1)) TIM1->CR1 = CR1_STOP;
@@ -261,6 +269,7 @@ static void set_outputs(uint32_t want, uint32_t mask)
             }
         }
         if (up & OUT_MARKER) MARKER_PORT->BSRR = MARKER_PIN;
+        if (up & OUT_CLOSER) CTRL_PORT->BSRR = CTRL_PIN;
     }
 done:
     __DSB();
@@ -302,6 +311,8 @@ void port_sol(int on) { set_outputs(on ? OUT_SOL : 0, OUT_SOL); }
 /* DRV8871: IN1=1, IN2=0 forward; IN1=0, IN2=1 reverse; both 0 = coast */
 void port_em(int in1, int in2) { set_outputs((in1 ? OUT_EM1 : 0) | (in2 ? OUT_EM2 : 0), OUT_EM1 | OUT_EM2); }
 void port_marker(int on) { set_outputs(on ? OUT_MARKER : 0, OUT_MARKER); }
+/* the closer and its MARKER mirror, in one guarded write */
+void guard_closer(int on) { set_outputs(on ? OUT_CLOSER | OUT_MARKER : 0, OUT_CLOSER | OUT_MARKER); }
 
 /* ------------------------------------------------------------ ISRs */
 static void trip(uint32_t reason)
@@ -407,7 +418,7 @@ void guard_audit(void)
 static int confirmed_low(void)
 {
     return !outputs_on() && !pending() && !(TIM1->CR1 & TIM_CR1_CEN) && !(SOL_PORT->IDR & (SOL_IN_PIN | EM_PINS)) &&
-           !(MARKER_PORT->IDR & MARKER_PIN);
+           !(MARKER_PORT->IDR & MARKER_PIN) && !(CTRL_PORT->IDR & CTRL_PIN);
 }
 
 void guard_report(void)
@@ -424,4 +435,6 @@ void guard_report(void)
 }
 
 uint32_t guard_latched(void) { return latched; }
+uint32_t port_guard_latched(void) { return latched; }
+uint32_t port_guard_trips(void) { return trips_pulse + trips_maxon; }
 uint32_t guard_crit_cycles(void) { return crit_max_cyc; }

@@ -296,7 +296,7 @@ HS 배선(ULPI 12가닥 60 MHz, D+/D− 90 Ω)과 연속된 GND면 때문에 PCB
 
 ## 4. 펌웨어와 웹
 
-### 4.1 펌웨어 골격 (`firmware/h743`, 0.11.4)
+### 4.1 펌웨어 골격 (`firmware/h743`, 0.11.5)
 
 STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = stm32cube`)로 작성했습니다. CI의 `h743` 잡이 `pio run`으로 빌드합니다.
 
@@ -306,7 +306,9 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 | TIM2 64비트 타임베이스, CH1/CH3 하드웨어 캡처(SENSE1, MOTION) | 구현 |
 | SOL_SENSE (EXTI + TIM2 카운터) | 구현, TIM4 캡처로 이전 예정 |
 | CONTROL CDC 명령 파서와 출력 | 구현 |
-| 클로저(1채널) `CLOSE/OPEN/PULSE`, `MARKER` 미러 | 구현 |
+| 클로저(1채널) `CLOSE/OPEN/PULSE`, `MARKER` 미러 | 구현. 0.11.5부터 클로저 핀도 가드가 씀(ISR 차단, 아래) |
+| 클로저 한계(0.11.5): 모든 클로저 경로(`CLOSE`, `PULSE`, `CLICKRUN` 고정/RAND/AB/ABX)에 1회 최대 닫힘 시간과 이동 듀티 한계를 펌웨어가 강제, `CLOSERLIM SWITCH|HALL|<max_ms> <duty_pct>`, `STATE`에 표시 | 구현(실보드 검증 전, 4.1.1의 7–9) |
+| 페일세이프 정지(0.11.5): 호스트 하트비트(`HEARTBEAT`, 기본 10 s), CONTROL USB 해제·서스펜드, 포트 닫힘(DTR), 측정 중 DUT 분리, 측정 중 가드 트립 → 모든 출력 끄고 `ERR;cmd=FAILSAFE;reason=` + `STOPPED`. IWDG(약 1 s), 부팅 첫 명령에서 모든 출력 low, 리셋 원인 `STATE reset=`, 타이밍 인자 엄격 파싱 | 구현(실보드 검증 전, 4.1.1의 10–14) |
 | `SOLRUN`(별칭 `EMRUN`) 솔레노이드 센서 실행, 구동 시작/MOTION/리포트 짝짓기, `RES` 결과 | 구현 |
 | `EMOUT` H-브리지 수동 구동 | 구현(용도 불명) |
 | 구동 출력 가드(SOL_IN, EM IN1/IN2 = TIM1 하드웨어 차단, TIM6 펄스 차단, TIM7 최대 ON 500 ms, 차단 래치) | 구현(실보드 검증 전, 아래 4.1.1 벤치 확인 항목) |
@@ -317,10 +319,10 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 | `STIM` 자극 타이밍(다음 `CLICKRUN`/`SOLRUN` 한 번: 고정, 무작위 간격·유지 + 0–999 µs 위상, A/B 블록 쌍(쌍마다 무작위 순서), 하드웨어 RNG seed와 오류 복구(`src/rngseed.c`), `src/stim.c`, [`firmware/h743/STIMULUS.md`](../firmware/h743/STIMULUS.md), 0.11.3) | 구현(실보드 검증 전, RNG 하드웨어 미확인) |
 | `ENUM` DUT 열거 프로필: 기본 `WIN` = Windows 10/11과 같은 요청 순서와 간격(첫 장치 디스크립터 64바이트, LS/FS 두 번째 리셋, 구성 255바이트, MS OS 0xEE·시리얼·언어·BOS·제품 문자열, `SET_PROTOCOL` 없음, 리포트 디스크립터 길이 + 0x40, 키보드 LED Output 리포트, 요청 사이 ms 간격), 선택 요청은 STALL 허용, `MIN` = 0.11.3 순서, `DUTENUM` 줄, [`firmware/h743/ENUMERATION.md`](../firmware/h743/ENUMERATION.md), 0.11.4 | 구현(실보드 검증 전, Windows 캡처와 비교 전: 4.3.6의 11) |
 
-명령: `STATUS`, `CLOSE`, `OPEN`, `PULSE <ms>`, `SOLRUN <interval> <duration> <count>`(별칭 `EMRUN`, 0.11.3부터 interval ≤ 60000), `CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]`, `CLICKRUN <interval> <hold> <count>`, `EMOUT FWD|REV|OFF`, `DUTPOLL BINTERVAL|FRAME`, `RPTLOG ON|OFF`, `POLLRATE <10..4000>|OFF`(0.11.1), `STIM [OFF|FIXED|RAND <iv_min> <iv_max> <hold_min> <hold_max> [seed]|AB|ABX <block> <iv_min> <iv_max> <hold_min> <hold_max> [seed]]`(0.11.3, 다음 실행 한 번에만 적용, `STOP`이 해제), `ENUM [WIN [<leds>]|MIN]`(0.11.4, 다음 연결부터), `STOP`. (펌웨어 0.11.4. 0.10.0의 채널 인자, `HSMODE`, `HIDMOVE`, `HIDCLICK`은 v0.9 보드에 해당 하드웨어가 없어 뺐습니다.)
-출력: `EV;src=<sense|motion|sol>;node=<low|high>;t_us=`(`sol` = 솔레노이드 SW 노드, low = 구동 중), `ACT;on=;t_us=`, `SOL;n=;on=;t_us=`(게이트 명령), `EMOUT;…`, `DUT;…`, `DUTIF;…`, `DUTRATE;…`, `RPT;…`(`RPTLOG ON`일 때만), `POLLRATE;state=armed|dumping|idle|done;…`, `PRD;i=<첫 인덱스>;d=<틱>,…`(간격, 200 MHz 틱, 줄당 20개, 실행 중에는 미뤘다가 CDC가 받을 때까지 다시 보냄, `STOP`이 버림), `RES;…`(0.11.3부터 끝에 `stim=<fixed|rand>;blk=;iv_us=;hold_us=;phase_us=;dt_us=`), `RUN;…`/`DONE;…`(0.11.3부터 `stim=<mode>`, 무작위면 `seed=0x…`), `STIM;…`, `CLICKCH;…`, `STOPPED`, `STATE;…`(한 줄 최대 509자: `out()`은 CDC 송신 버퍼 512바이트에 맞춤, 예전 253자 제한으로 0.11.2의 뒤쪽 필드가 잘렸음. `dut=`, `dut_vid`, `dut_pid`, `dut_speed`, `dut_binterval`, `dut_period_us`(서비스 주기, 정수), `dut_lost`, `dut_resync`, 0.11.2부터 그 뒤에 `dut_hb`, `dut_report_period_us`(서비스 주기 / hb, 소수 가능), `dut_pid_odd`, `dut_q_max`, `usbh_isr_max_cyc`, `usbh_isr_mean_cyc`, `rpt_max_cyc`, `rptlog_skipped`, `tx_refused`(4.3.7) 포함), `ERR;…`(가드 동작 시 `ERR;cmd=GUARD;reason=pulse|max_on;trips=<n>`, 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio;irq=<n>`). `STATE;…`에는 `guard_latched`(0이 아니면 구동 거부 중)와 `guard_crit_cyc`(가드가 PRIMASK로 인터럽트를 막은 가장 긴 구간, 400 MHz CPU 사이클)가 붙습니다.
+명령: `STATUS`, `CLOSE`, `OPEN`, `PULSE <ms>`(0.11.5: 1–`max_ms`, `CLOSE` = `PULSE max_ms`), `CLOSERLIM [SWITCH|HALL|<max_ms> <duty_pct>]`(0.11.5), `HEARTBEAT [<ms>]`(0.11.5, 2000–60000), `SOLRUN <interval> <duration> <count>`(별칭 `EMRUN`, 0.11.3부터 interval ≤ 60000), `CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]`, `CLICKRUN <interval> <hold> <count>`, `EMOUT FWD|REV|OFF`, `DUTPOLL BINTERVAL|FRAME`, `RPTLOG ON|OFF`, `POLLRATE <10..4000>|OFF`(0.11.1), `STIM [OFF|FIXED|RAND <iv_min> <iv_max> <hold_min> <hold_max> [seed]|AB|ABX <block> <iv_min> <iv_max> <hold_min> <hold_max> [seed]]`(0.11.3, 다음 실행 한 번에만 적용, `STOP`이 해제), `ENUM [WIN [<leds>]|MIN]`(0.11.4, 다음 연결부터), `STOP`. (펌웨어 0.11.5. 0.10.0의 채널 인자, `HSMODE`, `HIDMOVE`, `HIDCLICK`은 v0.9 보드에 해당 하드웨어가 없어 뺐습니다.)
+출력: `EV;src=<sense|motion|sol>;node=<low|high>;t_us=`(`sol` = 솔레노이드 SW 노드, low = 구동 중), `ACT;on=;t_us=`, `SOL;n=;on=;t_us=`(게이트 명령), `EMOUT;…`, `DUT;…`, `DUTIF;…`, `DUTRATE;…`, `RPT;…`(`RPTLOG ON`일 때만), `POLLRATE;state=armed|dumping|idle|done;…`, `PRD;i=<첫 인덱스>;d=<틱>,…`(간격, 200 MHz 틱, 줄당 20개, 실행 중에는 미뤘다가 CDC가 받을 때까지 다시 보냄, `STOP`이 버림), `RES;…`(0.11.3부터 끝에 `stim=<fixed|rand>;blk=;iv_us=;hold_us=;phase_us=;dt_us=`), `RUN;…`/`DONE;…`(0.11.3부터 `stim=<mode>`, 무작위면 `seed=0x…`), `STIM;…`, `CLICKCH;…`, `STOPPED`, `STATE;…`(한 줄 최대 509자: `out()`은 CDC 송신 버퍼 512바이트에 맞춤, 예전 253자 제한으로 0.11.2의 뒤쪽 필드가 잘렸음. `dut=`, `dut_vid`, `dut_pid`, `dut_speed`, `dut_binterval`, `dut_period_us`(서비스 주기, 정수), `dut_lost`, `dut_resync`, 0.11.2부터 그 뒤에 `dut_hb`, `dut_report_period_us`(서비스 주기 / hb, 소수 가능), `dut_pid_odd`, `dut_q_max`, `usbh_isr_max_cyc`, `usbh_isr_mean_cyc`, `rpt_max_cyc`, `rptlog_skipped`, `tx_refused`(4.3.7) 포함), `ERR;…`(가드 동작 시 `ERR;cmd=GUARD;reason=pulse|max_on;trips=<n>`, 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio;irq=<n>`, 0.11.5부터 보드가 스스로 멈추면 `ERR;cmd=FAILSAFE;reason=heartbeat|usb|port|dut|guard` 다음 `STOPPED`, 클로저 한계 `ERR;cmd=CLICKRUN;reason=hold|duty`, `ERR;cmd=CLOSE|PULSE;reason=duty;wait_ms=<n>`, `ERR;cmd=PULSE;reason=hold_ms;max_ms=<n>`, 래치 중 구동 명령 `ERR;cmd=<명령>;reason=guard`, 실행 중 수동 클로저 `reason=busy`), `CLOSERLIM;profile=;max_ms=;duty_pct=`, `HEARTBEAT;ms=`. `STATE;…`에는 `guard_latched`(0이 아니면 구동 거부 중)와 `guard_crit_cyc`(가드가 PRIMASK로 인터럽트를 막은 가장 긴 구간, 400 MHz CPU 사이클)가 붙고, 0.11.5부터 맨 뒤에 `closer_lim=switch|hall|custom;closer_max_ms=;closer_duty_pct=;closer_waits=`(듀티 때문에 늦춘 닫힘 수)`;hb_ms=;failsafes=;failsafe=<마지막 이유|none>;reset=por|pin|bor|sw|iwdg|wwdg|lpwr|other`가 붙습니다(기존 필드와 순서는 그대로, 한 줄 최대 765자: CDC 송신 버퍼 768바이트).
 
-명령 수신: USB 인터럽트가 줄을 4칸 큐에 넣고 메인 루프가 하나씩 처리합니다. `STOP`은 큐를 거치지 않고 인터럽트에서 바로 우선 플래그를 세우므로, 큐가 차 있거나 `STATUS` 등이 처리 대기 중이어도 버려지지 않습니다. 메인 루프는 STOP 확인과 줄 꺼내기를 **한 임계 구역**(`cmdq_next`)에서 하므로, 그 사이에 다른 줄과 STOP이 끼어들 수 없습니다. STOP을 받으면 STOP보다 먼저 받은 줄을 모두 버리고, 상태 플래그와 상관없이 **모든 구동 출력(솔레노이드 게이트, EM OUT IN1/IN2, MARKER)을 무조건 끄고**, 클로저를 연 뒤 `STOPPED`를 보냅니다. 호스트가 읽지 않아 전송이 실패하면 성공할 때까지 다시 보내며, 그동안 STOP 뒤에 온 줄은 실행하지 않습니다. 실행 중에 `SOLRUN`을 다시 받아도 먼저 솔레노이드를 끄고 시작합니다. 큐가 넘쳐 다른 줄을 버리면 `ERR;cmd=RX;reason=overflow;dropped=<n>`을 보냅니다.
+명령 수신: USB 인터럽트가 줄을 4칸 큐에 넣고 메인 루프가 하나씩 처리합니다. `STOP`은 큐를 거치지 않고 인터럽트에서 바로 우선 플래그를 세우므로, 큐가 차 있거나 `STATUS` 등이 처리 대기 중이어도 버려지지 않습니다. 메인 루프는 STOP 확인과 줄 꺼내기를 **한 임계 구역**(`cmdq_next`)에서 하므로, 그 사이에 다른 줄과 STOP이 끼어들 수 없습니다. STOP을 받으면 STOP보다 먼저 받은 줄을 모두 버리고, 상태 플래그와 상관없이 **모든 구동 출력(솔레노이드 게이트, EM OUT IN1/IN2, MARKER)을 무조건 끄고**, 클로저를 연 뒤 `STOPPED`를 보냅니다. 같은 묶음 안의 `PULSE`/`CLOSE`/`CLICKRUN`도 STOP보다 먼저 왔으면 실행되지 않습니다(`test_ctl closer`). 호스트가 읽지 않아 전송이 실패하면 성공할 때까지 다시 보내며, 그동안 STOP 뒤에 온 줄은 실행하지 않습니다. 실행 중에 `SOLRUN`을 다시 받아도 먼저 솔레노이드를 끄고 시작합니다. 큐가 넘쳐 다른 줄을 버리면 `ERR;cmd=RX;reason=overflow;dropped=<n>`을 보냅니다.
 
 이 경로는 HAL 없는 `src/ctl.c` + `src/cmdq.c`에 있고, 호스트 테스트(`test/test_ctl.c`, CI `h743-host-test`, ASan/UBSan)가 같은 파일을 그대로 링크합니다. 테스트는 솔레노이드가 켜진 상태에서 `EMRUN`/`SOLRUN` 다음 `STOP`이 STOP 확인과 꺼내기 사이(임계 구역 안에서 올라온 인터럽트는 해제 순간 처리됨)와 루프의 모든 인터럽트 허용 지점에 도착하는 경우를 모두 돌리고, `STOPPED`가 쓰이는 순간 모든 출력이 꺼져 있는지 검사합니다.
 
@@ -334,13 +336,46 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 | EM IN1 | PE9 = TIM1_CH1 | **하드웨어**(위와 같음). 2차로 TIM6/TIM7 ISR |
 | EM IN2 | PE11 = TIM1_CH2 | **하드웨어**(위와 같음). 2차로 TIM6/TIM7 ISR |
 | MARKER | PD8 (GPIO, 타이머 채널 없음) | **ISR**: TIM6 펄스 차단, TIM7 최대 ON |
+| 클로저 CTRL (0.11.5) | PE8 (GPIO, 타이머 기능은 EM IN1의 보수 출력 TIM1_CH1N뿐이라 독립 차단 불가) | **ISR**: TIM6 펄스 차단(닫힘마다 `hold + 2 ms`), TIM7 최대 ON 500 ms, 래치. `guard_all_off`(폴트 포함)가 엽니다 |
 
 - **TIM1 하드웨어 차단.** 세 핀은 GPIO가 아니라 TIM1 출력(AF1)입니다. 켜기 = 채널을 PWM 모드 2(CNT ≥ CCR = 1이면 high)로, 끄기 = 강제 비활성 모드로. TIM1은 단발(OPM) 모드로 돌고, CNT가 ARR에 닿으면 0으로 돌아가며 멈추므로 같은 타이머 클럭에 출력이 low가 됩니다. 소프트웨어, 인터럽트, 메인 루프가 전혀 필요 없습니다(코어가 멈춰도, 인터럽트가 막혀도, 캡처 인터럽트가 몰려도). 규칙: TIM1 실행은 TIM1이 멈춰 있고 켜진 TIM1 채널이 없을 때만 시작하고, 길이는 직전에 무장한 펄스 차단(`duration + 2 ms`) 또는 500 ms 이하입니다. TIM1이 도는 중에 켠 채널은 그 실행에 **합류**할 뿐이며, 도는 TIM1을 다시 시작하거나 ARR을 바꾸는 코드는 없습니다. 따라서 반복 `EMOUT`도, FWD → REV 전환도 실행 끝을 늦출 수 없습니다. 마지막 TIM1 채널을 끄면 TIM1을 멈춥니다. 차단은 BDTR MOE=0(OSSI=1, 유휴 레벨 0)으로도 걸 수 있어 `guard_all_off`(HardFault 포함)가 이것을 씁니다. 브레이크 입력은 쓰지 않습니다(TIM1에는 다른 타이머에서 오는 내부 브레이크 소스가 없음). CH1N–CH3N은 꺼 둡니다(PE8은 클로저 CTRL).
 - **TIM6 펄스 차단(ISR).** 솔레노이드 펄스는 켜기 직전에 `duration + 2 ms`로, `EMOUT FWD/REV`는 500 ms로 무장합니다. 출력이 켜져 있는 동안에는 차단 시점을 앞당기기만 하고 늦추지 않습니다. 펄스 중에 온 `EMOUT`은 그 펄스의 차단 시점에 함께 꺼집니다. MARKER와, TIM1 실행에 합류한 SOL 펄스의 폭을 지킵니다.
-- **TIM7 최대 ON(ISR).** 모든 출력이 꺼져 있다가 하나가 켜질 때 500 ms로 시작하고, 켜진 출력이 있는 동안에는 다시 시작하지 않습니다. MARKER의 절대 상한입니다. 500 ms보다 오래 잡은 `CLOSE`/`PULSE`는 클로저는 그대로 두고 MARKER 미러만 500 ms에서 꺼집니다.
+- **TIM7 최대 ON(ISR).** 모든 출력이 꺼져 있다가 하나가 켜질 때 500 ms로 시작하고, 켜진 출력이 있는 동안에는 다시 시작하지 않습니다. MARKER와 클로저의 절대 상한입니다. (0.11.4까지는 클로저가 가드 밖이라 500 ms보다 오래 잡은 `CLOSE`/`PULSE`는 MARKER 미러만 꺼지고 클로저는 그대로였습니다. 0.11.5부터 클로저 핀도 `guard.c`가 쓰고, 명령 자체가 498 ms를 넘지 못합니다.)
 - **차단 래치.** 하드웨어가 UIF를 세운 순간부터(ISR이 아직 실행되지 않았어도, 예를 들어 PRIMASK 구간 안이라도) 그 만료는 "대기 중"입니다. UIF는 그 타이머의 ISR만 지우고, UIF가 선 타이머는 아무도 다시 무장하지 않습니다. 구동이나 무장이 래치 또는 대기 중인 만료를 보면 대신 모든 출력을 끄고 래치를 세웁니다(트립 1회). 래치는 메인 루프의 `guard_report`만 지우며, 그 조건은 트립을 `ERR;cmd=GUARD`로 보냈고 네 핀이 모두 패드에서(IDR) low로 읽히는 것입니다. 그 전까지 모든 구동이 거부됩니다(호스트가 읽지 않으면 계속 거부). 5526714에서는 반복 `EMOUT`이 PRIMASK 구간에서 만료를 만나면 OPM이 이미 CEN을 지운 것을 보고 두 타이머를 다시 시작하며 대기 중인 UIF를 지워, 같은 출력이 500 ms 더 켜져 있었습니다.
 - **인터럽트 우선순위 (`include/irq.h`).** 0 = 가드(TIM1 갱신, TIM6, TIM7)만, 1 = TIM2 캡처, 2 = EXTI, 5/6 = USB, 15 = SysTick. 다른 코드의 임계 구역(`port_irq_save`, `events.c`, `timebase.c`, 클로저)은 PRIMASK가 아니라 BASEPRI(우선순위 1 이상 차단)를 쓰므로 가드 인터럽트를 막지 않습니다. PRIMASK는 `guard.c` 안의 고정된 레지스터 접근 몇 개(30개 미만, 반복·외부 호출 없음)에만 쓰고, 그 최장 길이를 DWT 사이클 카운터로 재서 `STATUS`의 `guard_crit_cyc`로 보여 줍니다. 부팅 때 `guard_audit`가 NVIC를 훑어 가드 수준에 다른 인터럽트가 있으면 `ERR;cmd=GUARD;reason=prio`를 보냅니다. 5526714에서는 TIM2(IRQ 28)가 가드(54/55)와 같은 우선순위 0이라, 캡처가 계속 몰리면 테일 체이닝에서 번호가 낮은 TIM2가 매번 이겨 차단이 무한정 밀릴 수 있었습니다.
-- `SOLRUN`의 `duration`은 최대 498 ms(500 − 2)입니다. 가드가 출력을 끄면 웹 페이지가 `ERR;cmd=GUARD`를 토스트로 표시합니다.
+- `SOLRUN`의 `duration`은 최대 498 ms(500 − 2)입니다. 가드가 출력을 끄면 웹 페이지가 `ERR;cmd=GUARD`를 토스트로 표시합니다. 0.11.5부터는 측정 중의 가드 트립이 실행도 멈춥니다(`ERR;cmd=FAILSAFE;reason=guard`, `STOPPED`). 0.11.4까지는 트립이 보고되고 래치가 풀리면 다음 회차가 다시 구동했습니다.
+
+**클로저 한계 (0.11.5, `src/ctl.c`, `include/ctl.h`).** 클로저를 닫는 모든 경로(`CLOSE`, `PULSE`, `CLICKRUN` 고정/RAND/AB/ABX)가 하나의 제한기를 거칩니다. 사람이 지키던 규칙(이전 4.4.7)이 펌웨어 강제로 바뀌었습니다.
+
+| 프로필 | 1회 최대 닫힘 | 이동 듀티 | 용도 |
+|---|---|---|---|
+| `SWITCH`(부팅 기본) | 498 ms | 50 % | 기계식 스위치, 매트릭스(닫힘 = 실제 누름과 같은 전류: 풀업 수 µA–mA) |
+| `HALL` | 20 ms(물리 ≤ 22 ms) | 10 % | 푸시풀(아날로그 홀 센서) 출력을 레일에 붙잡을 때. **4.4.7의 전류 조건을 먼저 확인**(시간 한계는 전류를 허용하지 않음) |
+| `CLOSERLIM <max_ms> <duty_pct>` | 1–498 | 1–50 | 데이터시트가 더 짧게 정할 때. `SWITCH`보다 **느슨하게는 못 함** |
+
+- **명령 한계와 물리 한계.** 명령 한계는 ctl.c가 요청하는 닫힘(`hold ≤ max_ms`)이고, 물리 한계는 핀이 실제로 닫혀 있을 수 있는 시간입니다. 닫을 때마다 핀을 올리기 **전에** 가드 펄스 차단(TIM6)을 `hold + 2 ms`로 걸어, 메인 루프가 늦거나 멈춰도 ISR이 그 시각에 엽니다. 그래서 물리 1회 최대는 `max_ms + 2 ms`(+ TIM6 10 µs 틱 올림과 ISR 진입, 펌웨어는 20 µs로 셈)이고, `HALL`이면 22 ms, `SWITCH`면 500 ms(최대 ON 가드와 같음)입니다. 가드가 연 닫힘은 트립이므로 `ERR;cmd=GUARD` 뒤 `ERR;cmd=FAILSAFE;reason=guard`와 `STOPPED`로 멈춥니다(수동 `CLOSE`/`PULSE`도: 해제 시각이 같이 지났거나 `OPEN`/`STOP`이 먼저 처리돼도 트립을 놓치지 않음).
+- **1회 최대**: 넘는 명령은 거부합니다(`PULSE` → `reason=hold_ms;max_ms=`, `CLICKRUN` → `reason=hold`, STIM의 `hold_max` 포함). `CLOSE`는 `PULSE <max_ms>`와 같아 그 시각에 스스로 열립니다(무기한 닫힘 없음). 실행 중 회차의 유지 시간도 `max_ms`로 자릅니다.
+- **이동 듀티**: 닫힘 크레딧(부호 있는 정수)이 경과 시간 × duty로 차고, 각 닫힘의 **실제 물리 닫힘 시간**(닫은 시각부터 연 시각 또는 가드 차단 시각 중 이른 쪽까지)만큼 빠집니다. 0에서 멈추지 않아, 늦게 열린 닫힘의 초과분도 빚으로 남아 다음 닫힘이 그만큼 늦어집니다. 닫힘은 크레딧이 그 닫힘의 **최악 물리 시간**(hold + 2 ms + 20 µs)을 덮을 때만 시작하고, 크레딧은 최대 1회분의 최악값까지만 쌓입니다. 그래서 어떤 구간 W에서도 물리적으로 닫힌 시간 ≤ (`max_ms` + 2 ms + 20 µs) + duty × W입니다(늦은 폴링 포함, `test_ctl closer`의 `duty_bound`가 모든 구간 쌍을 폴링 여유 없이 검사). 0.11.5 첫 판은 크레딧을 0에서 멈추고 명령 hold만 덮으면 받아, `HALL`에서 12 ms마다 `PULSE 1`을 받고 2 ms 뒤에 열면 100회가 모두 받아져 1200 ms에 200 ms(경계 140 ms) 닫혔습니다. 수동 명령은 크레딧이 모자라면 `ERR;cmd=CLOSE|PULSE;reason=duty;wait_ms=<n>`, `CLICKRUN`은 시작 때 고정 패턴의 hold/interval, RAND 범위의 평균((hold_min + hold_max)/(iv_min + iv_max)), AB/ABX는 둘 다를 검사해 넘으면 `reason=duty`, 실행 중에는 무작위 hold가 몰려 크레딧이 모자란 회차만 그만큼 늦춥니다(`STATE closer_waits`).
+- **바꿀 수 없는 것**: `SWITCH`보다 긴 닫힘이나 높은 듀티를 여는 명령은 없습니다. 지연 측정에는 수–수십 ms면 충분하고(키보드는 스캔 몇 번), 500 ms 가드가 어차피 그 위를 막습니다. 이 한계는 **시간 한계일 뿐**이며 TMUX1101이나 R76에 흐르는 전류를 허용 범위로 만들지 않습니다(TMUX1101의 300 mA Ipeak는 주기 1 ms 이하·듀티 10 % 이하에서만 적용, 4.4.7).
+- 프로필은 전원/리셋 때 `SWITCH`로 돌아갑니다. 홀 센서를 단 채 보드가 리셋되면(`STATE reset=`) `CLOSERLIM HALL`을 다시 보냅니다. 실행 중이나 닫혀 있는 동안에는 바꿀 수 없습니다(`reason=busy`). 실행 중에는 수동 `CLOSE`/`PULSE`/`OPEN`도 `busy`입니다(멈추려면 `STOP`).
+
+**페일세이프 정지 (0.11.5, `src/ctl.c`, `src/main.c`).** 보드가 스스로 `STOP`과 같은 일(모든 출력 끔, 클로저 열기, 실행 종료, STIM 해제)을 하고 `ERR;cmd=FAILSAFE;reason=<이유>`와 `STOPPED`를 그 순서로 보냅니다(보낼 수 있을 때까지 재시도, 그동안 다른 줄 실행 안 함). 두 페이지 모두 예상하지 않은 `STOPPED`를 측정 종료로 처리합니다.
+
+| 이유 | 조건 |
+|---|---|
+| `heartbeat` | 실행 중이거나 클로저가 닫혀 있는데 호스트에서 **아무 바이트도** `hb_ms`(기본 10 s, `HEARTBEAT 2000..60000`) 동안 오지 않음. `web/benchmark`는 `STATUS`를 2 s마다, 레거시 페이지는 1 s마다 보냄. 터미널로 직접 돌릴 때는 10 s 안에 무엇이든(빈 줄도) 보내야 함 |
+| `usb` | CONTROL CDC가 configured 상태를 벗어남(케이블·허브 분리, 호스트 서스펜드, USB 리셋) |
+| `port` | 호스트가 DTR을 내림(포트 닫힘). DTR을 한 번도 올리지 않는 호스트에는 영향 없음(1 → 0 변화만 봄). 하강 엣지는 USB 인터럽트(`usbd_cdc_if.c`)에서 래치하므로, 메인 루프 한 바퀴가 CDC 대기로 막힌 사이에 닫았다 다시 열어도 놓치지 않음 |
+| `dut` | 실행 중에 configured였던 DUT가 사라짐(처음부터 DUT 없이 시작한 실행은 플래그 3으로 계속) |
+| `guard` | 실행 중이거나 수동 닫힘 중 하드웨어 가드 트립(`ERR;cmd=GUARD` 뒤). 가드가 연 수동 닫힘은 그 뒤 해제 시각, `OPEN`, `STOP` 중 무엇이 먼저 처리되든 보고(닫힘이 끝날 때 트립 수를 비교). `EMOUT`만 켜 둔 채 500 ms 가드로 꺼지는 것은 정상이라 해당 없음 |
+
+- `usb`/`port`는 큐에 남은 줄과 반쯤 받은 줄도 버립니다(호스트가 없으니 아무것도 실행되면 안 됨). 아무것도 동작하지 않을 때 연결이 끊기면 줄 없이 출력만 끕니다(예: `EMOUT`).
+- **한 바퀴 안의 닫힘/다시 열림.** 메인 루프는 한 바퀴에 한 번 DTR과 USB 상태를 읽으므로(`ctl_link`), CDC 대기로 막힌 바퀴 안에서 DTR이 내려갔다 다시 올라가면 두 번 다 1로 읽힙니다. 그래서 DTR 하강(`SET_CONTROL_LINE_STATE`)과 CDC 해제(USB 리셋, 분리, 재구성)는 그 순간 USB 인터럽트에서 명령 큐에 래치합니다(`cmdq_port_closed`): 그때까지 받은 줄, 반쯤 받은 줄, 그 전의 `STOP`이 그 자리에서 잘립니다. 메인 루프는 다음 줄을 꺼내는 같은 임계 구역에서 그 래치를 먼저 소비해(`CMDQ_CLOSED`) 실행 중인 것을 멈추고(`ERR;cmd=FAILSAFE;reason=port|usb`, `STOPPED`) 그 뒤에야 다시 열린 세션의 줄을 실행합니다.
+- **IWDG(독립 워치독, `include/iwdg.h`)**: LSI 32 kHz/32, 재장전 1000 → 952–1076 ms(LSI 29.76–33.6 kHz). 메인 루프 한 바퀴는 평소 µs, 최악도 CDC 대기 예산 20 ms + RNG seed 3 ms 정도라 10배 넘게 여유가 있습니다(정적 검사). 루프가 멈추거나 폴트 핸들러가 출력을 끈 뒤 멈추면 약 1 s 뒤 리셋되고 `STATE reset=iwdg`가 남습니다. 디버거로 코어를 멈추면 IWDG도 멈춥니다(DBGMCU).
+- **부팅**: `Reset_Handler`(프레임워크 `startup_stm32h743xx.S`)는 SP를 잡은 뒤 `ExitRun0Mode`, `SystemInit`, `.data` 복사, `.bss` 초기화, 생성자, `main` 순으로 부릅니다. 링크에서 그 첫 호출을 감싸(`platformio.ini`의 `-Wl,--wrap=ExitRun0Mode`, `main.c`의 `__wrap_ExitRun0Mode`), 전원 설정·`SystemInit`·C 런타임 초기화 **전에** CTRL, SOL_IN, EM IN1/IN2, MARKER를 레지스터 쓰기만으로(`.data`/`.bss`/HAL 없이) low 출력으로 만듭니다. 전원이 준비되기 전(PWR_CSR1.ACTVOSRDY 전, Run* 모드)에는 RAM을 쓰면 안 되므로(RM0433 6.4.1) 이 래퍼는 빌드 종류와 상관없이 같은 naked 어셈블리입니다: push·스택·RAM 접근이 없고 r0–r2로 RCC/GPIO 레지스터만 읽고 쓰며, LR을 건드리지 않고 진짜 `ExitRun0Mode`로 `b`(꼬리 분기)합니다. 진짜 `ExitRun0Mode`(CMSIS, `platformio.ini`의 `-DUSE_PWR_LDO_SUPPLY`)가 LDO를 켜고 ACTVOSRDY를 기다린 뒤 같은 LR로 `Reset_Handler`에 돌아가고, 그다음에야 `SystemInit`과 `.data`/`.bss` 초기화가 RAM을 씁니다(release와 `pio debug` ELF 둘 다 디스어셈블로 확인: `Reset_Handler`의 첫 `bl`이 `__wrap_ExitRun0Mode`, 래퍼에 push/스택 접근 없음, `ExitRun0Mode`는 PWR_CR3.LDOEN 설정 → ACTVOSRDY 대기 → `bx lr`). `clock_config`의 `HAL_PWREx_ConfigSupply(PWR_LDO_SUPPLY)`는 같은 설정으로 잠긴 것을 보고 HAL_OK를 돌려줍니다. `gpio_init`이 다시 하고 `guard_init`이 PE9/11/13을 TIM1에 넘깁니다.
+  - **리셋부터 그 시점까지는 하드웨어 풀다운에만 의존합니다.** NRST가 잡혀 있는 동안과 리셋 해제 후 수십 명령(64 MHz HSI, 수 µs) 동안 핀은 리셋 상태(아날로그, Hi-Z)라 MCU가 구동하지 않습니다: CTRL1(PE8) 100k 풀다운(TMUX1101 SEL / 포토MOS LED 꺼짐 = 클로저 열림), SOL_IN(PE13) 100k + 게이트 100k(솔레노이드 MOSFET 꺼짐), EM IN1/IN2(PE9/PE11) DRV8871 내부 풀다운(코스트), MARKER(PD8)는 J3 프로브 입력뿐(부하 없음). 이 풀다운을 빼거나 바꾸면 리셋 구간에 출력이 떠 있을 수 있습니다.
+- **인자 파싱**: `SOLRUN`/`EMRUN`/`CLICKRUN`/`PULSE`/`CLOSERLIM`/`HEARTBEAT`의 숫자는 10진 숫자만(부호, 공백, 접미사, 0x, 11자리 이상 거부). 0.11.4의 `atol`은 `100abc`를 100으로 받았고 20자리 입력에서 정의되지 않은 동작이었습니다. `SOLRUN`도 네 번째 인자를 거부합니다. `EMOUT`은 토큰 하나(`FWD`/`REV`/`OFF`)만 받습니다(`EMOUT FWD x`는 0.11.5 첫 판에서 브리지를 켰음, 이제 `reason=args`이고 무장하지 않음). `test_ctl fuzz`가 부호, 2^32, 2^64, 20자리, 16진, 접미사를 섞은 2만 줄로 검사합니다(ASan/UBSan).
+- 솔레노이드 쪽 한계(498 ms 명령, 500 ms 하드웨어 차단, 1 ms 최소 오프)는 그대로입니다.
 
 호스트 테스트는 다섯 개입니다(CI `h743-host-test`, ASan/UBSan, `make -C firmware/h743/test`). DUT 호스트 캡처용 `test_usbh`, `test_hidparse`, `test_match`와 `test_ctl`의 `dut`, `drain` 그룹은 4.3.5에 정리했습니다.
 
@@ -349,6 +384,11 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 - `astra`: 리뷰 사례 `SOLRUN 10 9 1`, 첫 펄스 12 ms. 20 ms에 `DONE`이 나가지 않고, 21 ms에 꺼지고, 그 뒤 `DONE`, 120 ms에도 꺼져 있음. 첫 폴링 지연 0–30 ms 전부. 가드 모델 끔/켬 모두.
 - `sweep`: 무작위 interval/duration/count, 폴링 간격 지터(50 µs–30 ms, 드물게 최대 700 ms 정지), 무작위 `STOP` 시점, 실행 중 재시작, `EMOUT`을 섞은 6000회와 펄스 간격만 보는 2000회. `DONE`/`STOPPED` 순간 출력 꺼짐, 매 폴링 뒤 켜진 펄스의 경과 시간 < duration(ctl.c 단독), 펄스 간 꺼짐 ≥ interval − duration, 가드 켬에서는 폴링과 상관없이 SOL/MARKER ≤ duration + 2 ms, 모든 출력 ≤ 500 ms, 끝난 뒤 100 ms 동안 꺼짐 유지.
 - `guard`: 메인 루프가 멈춘 상태에서 펄스 차단, `EMOUT` 500 ms 차단, 펄스 차단이 무장되지 않아도 최대 ON 500 ms, 켜진 EM이 최대 ON을 다시 무장하지 않음, `duration` 상한.
+- `closer`(0.11.5): `PULSE` 인자(0, 499, 5000, 부호, 접미사, 2^32, 20자리, 0x), `PULSE 498`/`CLOSE`가 498 ms에 열림, 다음 `CLOSE`가 `reason=duty;wait_ms≈498`로 거부되고 그만큼 기다리면 받아짐, `SWITCH`/`HALL` 각각 무작위 수동 닫힘 300회 × 40에서 1회 최대와 `duty_bound`(가짜 가드가 클로저도 차단하는 물리 닫힘 기록에서, 모든 닫힘 구간 쌍의 닫힌 시간 ≤ max + 2 ms + 20 µs + duty × 구간, 폴링 여유 없음), 리뷰 사례(`HALL`, 12 ms마다 `PULSE 1`, 해제를 1.5–2.9 ms 늦게 처리: 일부가 `reason=duty`로 거부되고 경계 유지), 1.9 ms마다만 폴링하는 `HALL`/`SWITCH` `CLICKRUN`의 경계, 최악값 승인(크레딧 약 20.2 ms에서 `PULSE 20` 거부, 알려 준 `wait_ms` 뒤 받아짐), `CLICKRUN` 한계(499 → hold, 51 % → duty, 정확히 50 %/10 %는 통과하고 경계 유지), STIM RAND의 hold_max/평균 듀티 거부, 한 회차 듀티가 높은 무작위 hold에서도 경계 유지, `CLOSERLIM` 인자/사용자 값/busy, 실행 중 수동 클로저 busy, 닫힘 중 STOP, 한 묶음 `PULSE … CLICKRUN … STOP`에서 아무것도 실행 안 됨, 래치 중 모든 구동 명령 `reason=guard`.
+- `failsafe`(0.11.5): 하트비트(10 s 직전에는 계속, 직후 정지, `HEARTBEAT 3000`과 빈 줄 하나로 연장, 인자, 호스트가 살아 있으면 30 s 실행 끝까지, 유휴는 아무 일 없음), `usb`/`port` 끊김(큐의 줄과 반쯤 받은 줄은 버리고, 다시 연결되면 첫 줄은 실행), 유휴 끊김은 줄 없이 EM 끔, `STOPPED` 전송 실패 재시도에서도 ERR → STOPPED 순서, DUT 분리(처음부터 없으면 계속), 실행 중 가드 트립 → 정지 후 다시 구동 안 함, `EMOUT` 혼자 500 ms 가드는 페일세이프 아님. 수동 닫힘이 가드로 끝난 경우(`CLOSE`, `HALL` `PULSE 20`, 멈춘 뒤 해제·`OPEN`·`STOP`이 먼저 처리돼도) `FAILSAFE guard` + `STOPPED`가 한 번, 제때 끝난 닫힘은 아무 일 없음. `EMOUT` 뒤 잡음 토큰 거부. 한 바퀴 안의 포트 닫힘/다시 열림(레벨은 두 번 다 1): 실행이 `port`로 멈추고, 닫히기 전의 줄·반쯤 받은 줄은 실행되지 않으며 다시 열린 세션의 `STATUS`는 `STOPPED` 뒤에 답함. 명령 단계 안 인터럽트가 들어올 수 있는 모든 지점과 임계 구역에서도 같음, 유휴 중이면 줄 없이 EM 끔, USB 리셋은 `usb`, 닫기 전의 `STOP`은 페일세이프 `STOPPED` 하나로, 다시 연 뒤의 `STOP`은 따로 답함.
+- `fuzz`(0.11.5): `CLOSE`/`OPEN`/`PULSE`/`CLICKRUN`/`SOLRUN`/`EMRUN`/`STIM`/`CLOSERLIM`/`HEARTBEAT`/`EMOUT`/`STOP` 줄에 적대적 숫자를 섞은 약 2만 줄 + `HALL` 세션 60개. 받아들인 `RUN`은 모두 한계 안, 닫힘 ≤ 활성 최대, `HALL` 듀티 경계, STOP 뒤 모두 꺼짐, ASan/UBSan 경고 없음.
+- `iwdg`: 워치독 창(952–1076 ms)과 한 바퀴 예산(50 ms) 출력. 크기 조건은 `include/iwdg.h`의 정적 검사.
+- 수정을 되돌리면 실패합니다(로컬 확인): 듀티 대기를 빼면 `closer`, `fuzz`에서, 하트비트를 빼면 `failsafe`에서, DUT 정지를 빼면 `failsafe`에서, `CLICKRUN` hold 상한을 빼면 `closer`에서 실패합니다. 크레딧을 0에서 멈추고 명령 hold로 승인하면(8279969) `closer`의 늦은 해제 사례에서, 닫힘 종료 때의 트립 기록을 빼면 `failsafe`와 `test_guard closer`에서, `EMOUT` 토큰 검사를 빼면 `failsafe`에서, 포트 닫힘 래치를 빼면 `failsafe`에서 실패합니다.
 - 수정을 되돌리면 실패합니다: e36575b의 `ctl.c`는 `astra`, `sweep`(`DONE` 때 출력 켜짐)에서, 펄스 차단 무장을 뺀 `ctl.c`는 `sweep`, `guard`에서, 차단 시점을 늦출 수 있게 한 가드 모델(`-DFAKE_GUARD_EXTENDS`)은 `sweep`에서, 최대 ON을 뺀 모델(`-DFAKE_NO_MAXON`)은 `guard`에서 실패합니다.
 
 `test/test_guard.c`는 **실제 `guard.c`** 를 `ctl.c`, `cmdq.c`와 함께 가짜 STM32H7 레지스터(`test/fake/stm32h7xx_hal.h`) 위에 그대로 링크합니다. 시뮬레이터가 TIM1/TIM6/TIM7을 200 MHz 커널 클럭과 프리스케일러로 돌리고(업카운트, CNT = ARR에서 갱신, OPM이면 CEN 해제, UIF), CCMR/CCER/BDTR/CNT/CCR로 TIM1 출력을, BSRR/ODR로 GPIO를, MODER/AFR로 핀이 어느 쪽인지(입력·아날로그면 풀다운 0)를 계산해 IDR에 넣습니다. 가드 인터럽트는 NVIC 규칙대로만 실행됩니다(PRIMASK 해제, BASEPRI보다 높은 우선순위, 실행 중인 캡처 인터럽트보다 높거나 테일 체이닝에서 이길 때). 우선순위는 `guard_init`이 실제로 설정한 값과 `IRQ_PRIO_CAPTURE`입니다. 또 코드 안에서도 시간이 흐릅니다: 지정한 k번째 훅(`__disable_irq`, `__DSB`, `__ISB`, `port_irq_save`)에서 다음 타이머 만료까지 건너뛰므로, 만료가 가드·명령 경로의 모든 지점(마스크된 곳 포함)에 떨어집니다. 모든 그룹에서 검사: 어떤 핀(그리고 EM 코일 = IN1 또는 IN2)도 500 ms를 넘지 않음, 대기 중인 UIF를 그 ISR 밖에서 지우지 않음, 래치가 선 동안 핀이 high가 아님.
@@ -357,6 +397,7 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 - `masked`: 리뷰 사례. `EMOUT FWD` 뒤 500 ms 직전(0–100 µs 앞)에 `EMOUT FWD`를 다시 보내고, 그 명령 경로의 모든 훅에 만료를 넣음(첫 타이머만 / 1 ms 안의 모든 타이머), 76가지. 그 뒤 20 ms마다 `EMOUT FWD`를 계속 보냄. IN1은 500 ms에 꺼지고, 트립이 보고되고, 실제로 low 구간이 생김.
 - `repeat`: 만료 전 반복 `EMOUT FWD`(100–499 ms)는 아무것도 늘리지 않음, 래치가 풀린 뒤에는 다시 구동됨, FWD → REV에서 코일 연속 ON ≤ 500 ms.
 - `solrun`: 정상 실행 12회와 최대 폭 498 ms 2회에서 트립 없음, 폭 정확.
+- `closer`(0.11.5): 클로저 핀(PE8)을 다른 핀과 같이 추적(공통 검사에 포함). `CLOSE` 뒤 메인 루프가 멈추면 500 ms에 열리고 트립이 래치·보고됨, `HALL`의 `PULSE 20`은 루프가 멈춰도 22 ms에 열림, 루프가 살아 있으면 정확히 20 ms이고 트립 없음, `CLICKRUN 100 40 10`은 10회 정확·트립 없음, 닫힘 중 300 ms 정지 → 가드가 열고 `ERR;cmd=FAILSAFE;reason=guard` + `STOPPED`, 다시 닫히지 않음. 멈췄던 수동 `CLOSE`/`PULSE 20`도 루프가 돌아오면(해제 시각이 함께 지났어도) `FAILSAFE guard` + `STOPPED`가 한 번.
 - `load`: TIM2 캡처 인터럽트가 3초 동안 연달아 들어와도 MARKER가 500 ms에 꺼짐(ISR 지연 0), 가드 ISR이 없어도 IN1은 TIM1이 끔. 우선순위 표 검사, 가드 수준에 다른 IRQ를 넣으면 `reason=prio` 보고.
 - `mask`: `port_irq_save` 구간을 80 ms 잡고 있어도 MARKER가 500 ms에 꺼짐.
 - `latch`: 트립을 보고하기 전(CDC 실패)이나 패드가 high로 읽히는 동안에는 래치가 풀리지 않고 구동이 거부됨, 둘 다 해소되면 풀림.
@@ -373,6 +414,17 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 4. **PRIMASK 구간 길이.** 위 부하와 `SOLRUN`/`EMOUT` 반복 중에 `STATUS`의 `guard_crit_cyc`가 400 MHz 기준 수 µs(예: 2000 사이클 = 5 µs) 이하인지.
 5. **켜짐 지연.** SOL_IN 명령(`SOL;on=1` 시각)에서 핀 상승까지가 GPIO 때와 같은 수준(1 µs 미만)인지. 측정값은 SOL_SENSE 에지 기준이라 결과에는 영향이 없어야 합니다.
 6. **래치 동작.** 500 ms를 넘긴 `EMOUT` 뒤 `ERR;cmd=GUARD;reason=max_on`이 오고, 그 전까지 다음 `EMOUT`이 핀을 올리지 않는지.
+
+0.11.5 구동 안전(클로저 한계, 페일세이프). 로직 분석기에 PE8(CTRL)과 J7 A 노드(스코프 포트 J17 1-2 → J8)를 더합니다. DUT 없이 J7에 1 kΩ 풀업(3.3 V)만 달아 시작하고, 실제 마우스로 반복합니다.
+
+7. **클로저 1회 최대.** `PULSE 498` → CTRL high 폭 498 ms(±0.1 ms), `PULSE 499` → `ERR;cmd=PULSE;reason=hold_ms;max_ms=498`이고 핀 변화 없음. `CLOSE` → 498 ms에 스스로 열리고 `ACT;on=0`. 디버거로 `CLOSE` 직후 코어를 멈춰도(IWDG는 DBGMCU로 정지) 클로저가 500 ms 안에 열리는지는 **보장되지 않습니다**(ISR 차단이라 코어가 멈추면 함께 멈춤): 대신 메인 루프만 막는 디버그 빌드나 `PULSE` 중 긴 `RPTLOG` 부하로, 펄스 차단(hold + 2 ms) 이후 CTRL이 low이고 `ERR;cmd=GUARD;reason=pulse`가 오는지 봅니다.
+8. **듀티.** `CLOSE` 직후 다시 `CLOSE` → `ERR;cmd=CLOSE;reason=duty;wait_ms=≈498`, 그만큼 기다리면 받아짐. `CLICKRUN 100 50 100` 동안 CTRL의 평균 듀티가 50 % 이하, `CLICKRUN 100 51 1` → `reason=duty`. `CLOSERLIM HALL` 뒤 `CLICKRUN 200 20 100`이 20.0 ms 폭, 200 ms 주기로 끝나고 `STATE`가 `closer_lim=hall;closer_max_ms=20;closer_duty_pct=10`인지, 리셋 뒤 `closer_lim=switch`로 돌아오는지.
+9. **홀 직결 실측(4.4.7).** 4.4.7의 전기적 방법 공통 조건 (L), (c)를 만족하고, 직결 조건 (a)–(b)를 만족하거나 I_lim으로 고른 외부 직렬 저항을 단 센서에서만. 먼저 J7에 센서 대신 1 kΩ을 레일에 달아 `PULSE 20` 폭이 20.0 ms이고 루프를 막아도 22 ms 안에 열리는지 봅니다. 그다음 센서 출력을 `HALL`로 끌 때 R76 양단 전압(= 전류 × 18 Ω)과 A 노드 계단을 스코프로 보고, 전류가 I_lim 이하(센서의 보장 부하, TMUX1101 연속 60 mA @ Tj 125 °C, R76 62.5 mW 중 가장 낮은 값)인지, 20 ms 닫힘 뒤 센서 출력이 원래 값으로 돌아오는지.
+10. **하트비트.** 터미널에서 `CLICKCH b1 gnd act`, `CLICKRUN 1000 100 1000` 후 아무것도 보내지 않으면 10 s(±0.1 s) 뒤 `ERR;cmd=FAILSAFE;reason=heartbeat`, `STOPPED`, CTRL low. 5 s마다 빈 줄을 보내면 계속되는지. 웹 페이지로 3분 이상 실행해도 멈추지 않는지(`STATUS` 2 s 주기).
+11. **USB/포트.** (0) 터미널에서 실행을 시작하고 DTR을 수 ms만 내렸다 올리는 스크립트(예: pyserial `dtr=False; dtr=True`)로 `reason=port`가 오는지(한 바퀴 안의 닫힘). 실행 중 (a) 웹 페이지 탭 닫기 또는 `연결 끊기` 없이 브라우저 종료 → `reason=port`(DTR 하강, Windows usbser와 Linux cdc-acm 모두), (b) CONTROL 케이블을 자가 전원 허브에서 뽑기 또는 PC 절전 → `reason=usb`, 둘 다 CTRL/SOL_IN이 수 ms 안에 low. 다시 연결하면 `ERR;cmd=FAILSAFE`와 `STOPPED`가 먼저 오고 페이지가 정상 연결되는지. DTR을 올리지 않는 터미널에서도 명령이 동작하는지.
+12. **DUT 분리.** `SOLRUN 300 150 1000` 중 DUT를 뽑으면 `reason=dut`로 멈추고 솔레노이드가 더 구동하지 않는지. DUT 없이 시작한 실행은 계속(플래그 3)인지.
+13. **IWDG와 폴트.** 정상 부하(16/24 kHz DUT + `RPTLOG ON` + 클릭 실행) 1시간 동안 `STATE reset`이 바뀌지 않고 리셋이 없는지. 디버거로 `HardFault_Handler`에 강제로 들어가게 했을 때(예: 잘못된 주소 읽기를 넣은 디버그 빌드) 모든 출력이 즉시 low, 약 1 s 뒤 리셋, `STATE reset=iwdg`인지. NRST 버튼 → `reset=pin`, 전원 투입 → `reset=por`.
+14. **부팅 핀.** 전원 투입과 NRST에서 PE8/PE9/PE11/PE13/PD8이 리셋부터 `main` 첫 명령까지 low(풀다운)이고, 그 뒤 low 출력으로 바뀔 때 글리치가 없는지(1의 확장, PE8 포함).
 
 USB VID/PID는 pid.codes VID(0x1209)에 임시 PID 0x0001/0x0002를 썼습니다. 배포 전에 정식 PID를 받아야 합니다.
 
@@ -501,7 +553,7 @@ CPU 400 MHz. 아래 사이클 수는 코드에서 낸 **추정**이고, 실측�
 #### 4.4.1 설정과 실행
 
 - `CLICKCH <타깃> [배선] [온셋]`: 타깃(`b1`–`b32` = 버튼 번호, L = `b1`, R = `b2`, M = `b3`, BACK = `b4`, FWD = `b5` / `k4`–`k255` = 키 usage), 배선(`gnd` 기본, `vcc`, `matrix`), 온셋(`sense` 기본, `act`)을 저장합니다. `off`는 설정을 지웁니다. 응답 `CLICKCH;target=;wiring=;onset=`(끄면 `CLICKCH;target=off`). 실행 중에는 `ERR;cmd=CLICKCH;reason=busy`.
-- `CLICKRUN <interval> <hold> <count>`: 클로저를 `count`번 닫습니다. `interval`은 한 회차(닫음)에서 다음 회차까지, `hold`는 닫고 있는 시간입니다. 각 회차가 누름 창(닫음 → 열기 직전)과 뗌 창(열기 → 다음 닫음)을 만듭니다. `CLICKCH`로 타깃을 정하지 않았으면 `ERR;cmd=CLICKRUN;reason=unconfigured`.
+- `CLICKRUN <interval> <hold> <count>`: 클로저를 `count`번 닫습니다. `interval`은 한 회차(닫음)에서 다음 회차까지, `hold`는 닫고 있는 시간입니다. 각 회차가 누름 창(닫음 → 열기 직전)과 뗌 창(열기 → 다음 닫음)을 만듭니다. `CLICKCH`로 타깃을 정하지 않았으면 `ERR;cmd=CLICKRUN;reason=unconfigured`. 0.11.5부터 `hold` ≤ 클로저 1회 최대(`SWITCH` 498 ms, 넘으면 `reason=hold`), `hold/interval` ≤ 듀티(`SWITCH` 50 %, 넘으면 `reason=duty`, 4.1의 클로저 한계).
 - `RUN;mode=click|key;actuator=closer;interval_ms=;duration_ms=;count=;target=b1;wiring=gnd;onset=sense;capture=board-host`, 회차마다 `RES;<index>,<latency_us>,<flag>;edge=press|release;onset=sense|act;onset_us=;total_us=;target=`, 끝에 `DONE;count=<회차>`.
 - 0.10.0과 다른 점: 채널 인자(`CLICKCH <ch> …`, `CLICKRUN <ch[,ch..]> … [alt|seq]`), PR #3의 한 줄 형식(`CLICKRUN <ch> … b1`), `RES`/`RUN`의 `ch=`/`order=`를 뺐습니다(클로저가 하나).
 
@@ -561,32 +613,64 @@ CPU 400 MHz. 아래 사이클 수는 코드에서 낸 **추정**이고, 실측�
 7. **종단 비교**: 같은 유선 마우스 L 클릭을 `CLICKRUN`과 XLAT로 각각 재서 분포(폴링 대기만큼의 폭, 평균 차이)가 맞는지(4.3.6의 6). 무선 마우스는 `JP6`(B=GND)을 이어서(`gnd` 배선).
 8. **웹**: 클릭/키 실행에서 edge별 CSV 이름과 본문, `REPORT LOST · RESYNC` 값이 `STATUS`와 같은지.
 
-#### 4.4.7 홀/자석축 스위치 (SOT-23 출력 직결)
+#### 4.4.7 홀/자석축 스위치 (센서 출력 직결)
 
-홀(자석축) 키보드는 접점이 없으므로, 키 아래 **홀 센서(SOT-23)의 출력 핀**에 리드를 납땜하고 클로저로 그 출력을 **센서 GND로 잠깐 끌어** "끝까지 눌림"을 흉내 냅니다. 이것은 구동 중인 출력을 일부러 단락시키는 일이라, 아래 조건을 모두 지킬 때만 합니다. 회로 변경은 없습니다(지금의 2핀 단자와 TMUX1101 경로).
+홀(자석축) 키보드는 접점이 없습니다. 래피드 트리거 키보드 대부분은 키 아래 **선형(아날로그) 홀 센서**(SOT-23, 푸시풀 출력)의 전압을 키보드 MCU가 ADC로 읽어 작동점을 판정합니다. 직결 측정은 그 **센서 출력 핀**에 리드를 달고 클로저로 출력을 "끝까지 눌림" 쪽 레일에 붙잡습니다. 목적은 **키보드 보드와 펌웨어의 지연**(ADC 스캔, 필터, 작동점/래피드 트리거 판정, USB)이며, 스위치나 자석 이동은 재지 않습니다(그것은 7장 리니어 스테이지). 회로 변경은 없습니다(2핀 단자 J7, TMUX1101, 직렬 R76 18 Ω).
 
-**먼저 출력 형식을 확인합니다** (센서 데이터시트, 모르면 품번으로 찾기):
-- **오픈 드레인 / 풀업 출력**(디지털 홀 스위치 다수): 끌어내리는 동안 흐르는 전류는 풀업 저항이 정합니다(3.3 V / 10 kΩ = 0.33 mA). 직결해도 됩니다.
-- **푸시풀 출력**(선형 홀 센서 49E 급, 대부분의 아날로그 출력): 끌어내리면 출력단이 자기 전류 한계까지 GND로 흘립니다. 데이터시트에 **출력 단락 전류 또는 출력 전류 정격(source current, short-circuit current)**이 있고, 그 값이 TMUX1101 연속 정격(150 mA @ 25 °C, 120 mA @ 85 °C)과 센서 자체의 절대 최대 정격 안일 때만 직결합니다.
-- **출력 형식이나 출력 전류 정격을 알 수 없으면 직결하지 마세요.** 이 보드의 직렬 전류 제한은 R76 18 Ω뿐입니다(3.3 V 푸시풀 출력을 끌면 약 3.3 V / (18 Ω + Ron) ≈ 150 mA로, TMUX1101 연속 정격 수준이고 대부분의 센서 정격보다 큼). 센서가 망가지거나, 정격 밖 단락이 반복되어 수명이 줄 수 있습니다.
+**전류: 센서가 제한해 준다고 가정하지 않습니다.** 푸시풀 출력을 레일로 붙잡으면 출력단이 R76 18 Ω(±5 %) + TMUX1101 Ron(5 V에서 1.8 typ/4.5 max Ω, 3.3 V에서 3.7/9.5 Ω)을 거쳐 레일에 단락됩니다. 센서가 제한하지 않으면 5 V에서 약 230–280 mA, 3.3 V에서 약 120–180 mA가 흐를 수 있고, 이 값은 경로의 어느 부품에도 맞지 않습니다.
 
-**연결: B는 항상 센서 GND, VCC에는 절대 잇지 않습니다.**
-1. 키보드 회로도나 실측으로 센서의 VCC/GND/OUT 핀을 찾습니다. 센서 전원 전압(3.3 V/5 V)을 재서 **VSW 점퍼를 같은 전압**으로 맞춥니다.
-2. 키를 끝까지 눌렀을 때 OUT 전압이 쉴 때보다 **내려가는** 배치일 때만 직결로 잽니다(OUT → GND가 곧 "눌림"). 눌렀을 때 **올라가는** 배치는 VCC로 끌어야 하므로 이 방법으로 재지 않습니다(VCC로 끄는 것은 금지, 아래). 자석 방향에 따라 다르므로 한 키에서 재 봅니다.
-3. 리드: **A = 센서 OUT 핀, B = 센서 GND 핀**. 짧게(10 cm 안팎), 꼬아서. DUT USB(보드 DUT 포트)로 GND가 공통이므로 `JP6`(B=GND)은 열어 둡니다.
-4. `CLICKCH k<usage> gnd sense`(쉴 때 OUT이 SENSE 임계값보다 충분히 높을 때) 또는 `CLICKCH k<usage> gnd act`(그렇지 않거나 스캔 키보드일 때, 아래). 키보드 소프트웨어의 작동점/래피드 트리거 설정은 측정 중 고정하고 기록합니다.
+- **TMUX1101**(SCDS410D): 연속 전류 IDC는 Tj 25 °C 150 mA, 85 °C 120 mA, 125 °C 60 mA(6.3)입니다. 피크 300 mA(Ipeak)는 **주기 1 ms 이하, 듀티 10 % 이하**(6.1 각주, 곧 펄스 100 µs 이하)에서만 적용됩니다. 20 ms 닫힘은 그 조건이 아니므로 연속 정격을 씁니다. 펌웨어 듀티를 더 줄여도 펄스 길이 조건은 바뀌지 않습니다(키보드가 인식하려면 ms 단위가 필요).
+- **R76**: 0402(0402WGF180JTCE, 1/16 W = 62.5 mW)입니다. 250 mA면 1.1 W, 120 mA라도 0.26 W라 20 ms 펄스여도 정격 밖입니다. 연속 정격 안에 두려면 전류 ≤ 58 mA(√(62.5 mW / 18 Ω)).
+- **센서 출력단**: 대부분의 홀 센서 데이터시트는 출력 단락을 시간 제한이 있는 절대 최대 정격으로만 다루거나 아예 정하지 않습니다. "보통 수–수십 mA에서 스스로 제한된다"는 일반론이나 source/sink 정격(그 값에서 제한된다는 보장이 아님)으로는 판단하지 않습니다.
 
-**구동은 시간이 정해진 펄스로만** (`PULSE`, `CLICKRUN`). **`CLOSE`는 쓰지 않습니다.** `CLOSE`는 `OPEN`/`STOP`이 올 때까지 무기한 닫혀 있고, 웹 페이지가 닫히거나 PC가 멈추면 단락이 그대로 남습니다.
-- 펌웨어가 클로저에 강제하는 한계는 넓습니다. `PULSE <ms>`는 1–5000 ms(메인 루프가 시각에 풀어 줌), `CLICKRUN`은 `hold < interval ≤ 60000 ms`, 횟수 ≤ 100000뿐입니다. 클로저는 SOL/EM/MARKER의 하드웨어 가드(`CTL_MAX_ON_MS` = 500 ms, `guard.c`) 대상이 **아니며**, 듀티 제한도 `hold < interval` 외에는 없습니다. 그러므로 아래 값은 **사람이 지키는 규칙**입니다.
-- 푸시풀 출력: **hold ≤ 20 ms, 듀티(hold/interval) ≤ 10 %** (예: `CLICKRUN 200 20 <count>`, 확인용 `PULSE 20`). 키보드가 눌림을 인식하는 데 스캔 몇 번(수 ms)이면 충분하므로 20 ms로 측정에 지장이 없습니다. 데이터시트가 단락 지속 시간을 더 짧게 정하면 그 값을 씁니다.
-- 오픈 드레인 / 풀업 출력: 전류가 풀업으로 제한되므로 일반 클릭과 같은 hold를 써도 되지만, 그래도 `CLOSE`는 쓰지 않습니다.
-- 처음 확인도 `PULSE 20`으로 합니다. 키 하나가 잠깐 눌렸다 떼어지는지, 다른 키가 같이 바뀌지 않는지 봅니다.
+펌웨어 **`HALL` 프로필**(0.11.5, 4.1의 클로저 한계)은 **명령 1회 ≤ 20 ms, 물리 1회 ≤ 22 ms**(닫을 때마다 TIM6 펄스 차단이 hold + 2 ms에 걸려, 메인 루프가 멈춰도 ISR이 엶), **이동 듀티 ≤ 10 %**(실제 닫힌 시간으로 계산, 늦게 열린 초과분도 빚으로 남음)를 강제합니다. 이것은 센서 출력단의 단락 시간을 줄이는 **시간 한계일 뿐**이고, 위의 전류를 허용 범위로 만들지 않습니다. 전류는 아래 전기적 방법의 조건(직결 또는 외부 직렬 저항), 아니면 기계식 방법으로 해결합니다. 그래서 `HALL` 값(20 ms/10 %)은 바꾸지 않았습니다: 더 줄여도 TMUX1101 연속 정격이나 R76 정격 문제는 그대로이고, 아래 조건을 만족한 경로는 연속 통전에서도 정격 안입니다. 데이터시트가 단락 시간을 더 짧게 정하면 `CLOSERLIM <max_ms> <duty_pct>`로 더 줄입니다(물리 1회 최대는 언제나 `max_ms` + 2 ms). **`SWITCH`(부팅 기본, 498 ms/50 %)로는 홀 센서를 구동하지 마세요.**
 
-동작과 한계(회로도 `closers.kicad_sch`, 펌웨어 `match.c`/`ctl.c` 기준):
-- **SENSE 온셋(`gnd sense`)**: 쉴 때 선형 센서의 OUT은 보통 VCC/2 근처(3.3 V에서 약 1.65 V)라 SENSE 임계값(DUT 쪽 약 0.84 V)보다 높고, 클로저가 닫히면 0 V 가까이 떨어져 엣지가 생깁니다(클로저 엣지 = 노드가 임계값을 지난 순간). 노드가 레일로 가는 시간은 리드와 센서 출력 커패시턴스로 정해지며 µs 미만입니다. 쉴 때 OUT이 0.84 V에 가깝거나 아래인 센서/자석 배치에서는 엣지가 없거나 흔들리므로 `act`(클로저 명령 시각, TMUX 턴온 수십 ns)를 씁니다.
-- **센서 전원을 스캔하는 키보드**(행마다 센서 전원을 껐다 켜는 방식): 전원이 꺼진 동안 OUT이 0 V라 열린 상태에서도 SENSE에 스캔 펄스가 보입니다(`EV;src=sense`가 계속 나옴). 이 경우 `gnd act`를 씁니다. 꺼진 센서의 OUT을 VCC로 끌면 출력 핀 ESD 다이오드로 센서에 역전류가 들어가므로, 이 점에서도 **B를 VCC에 잇지 않습니다**.
-- 키보드 펌웨어가 보정 범위를 벗어난 값(레일에 붙은 값)을 센서 고장으로 보고 무시하면 측정이 안 됩니다. 첫 `PULSE` 확인에서 리포트가 나오지 않으면 이 경우입니다.
-- 결과는 "센서 출력이 GND로 간 순간 → 첫 리포트"입니다. 실제 키 누름에는 자석이 작동점까지 움직이는 시간과 키보드의 ADC 필터/작동점 판정이 더 있으므로, 작동점 자체는 7장(리니어 스테이지)의 일입니다. 직결할 수 없는 센서(푸시풀 정격 미상, 눌림 = OUT 상승)도 7장 방법으로 잽니다.
+**전기적 방법의 공통 조건(직결이든 외부 저항이든, 리드를 달고 `PULSE`를 보내기 전에 모두 확인).** 둘 중 하나라도 확인할 수 없으면 전기적으로 잇지 말고 기계식 방법을 씁니다.
+
+- (L) **보장된 안전 부하(해당 방향)**: 센서 데이터시트가 그 배선 방향의 출력 전류를 **시간 제한 없이** 보장합니다. `gnd` 배선(B = 센서 GND, 닫히면 출력이 GND로 끌림)은 **source** 전류, `vcc` 배선(B = 센서 VDD)은 **sink** 전류입니다. 쓰는 값은 권장 동작 조건의 최대 출력 전류(또는 연속 출력 전류), 그것이 없으면 지속 시간 제한이 없는 절대 최대 정격 출력 전류입니다. typ 값, "보통 스스로 제한된다"는 일반론, 부하 조정 시험 조건, 시간 제한이 붙은 단락 정격은 쓰지 않습니다. 이 값이 I_sens이고, 그 방향의 값이 데이터시트에 없으면 기계식입니다.
+- (c) **두 노드가 VSW 안**: A(센서 OUT)와 B(같은 센서의 GND 또는 VDD 핀)가 언제나 0 V–VSW 안입니다. VSW 점퍼 ≥ 센서 VDD(3.3 V 센서에 VSW 5 V는 되고, 5 V 센서에 VSW 3.3 V는 안 됨). 키보드는 보드의 DUT 포트로 전원을 받으므로 보드가 꺼진 채(VSW 0 V) 키보드만 켜지는 일이 없게 합니다(넘으면 TMUX1101 내부 ESD 다이오드로 전류가 흐름). 외부 저항은 B 리드에 들어가므로 A 쪽 과전압은 막지 못합니다. 그래서 외부 저항을 써도 (c)는 그대로 필요합니다.
+
+**허용 전류 I_lim.** 경로에서 가장 낮은 한계입니다.
+
+I_lim = min(I_sens, I_TMUX, I_R76), I_TMUX = 60 mA(TMUX1101 IDC, Tj 125 °C), I_R76 = √(62.5 mW / 18.9 Ω) ≈ 57 mA(R76 +5 %에서 연속 정격)
+
+**직결(외부 저항 없음).** (L), (c)에 더해 다음 둘을 모두 확인할 때만 씁니다.
+
+- (a) **반복 단락 안전**: 센서 데이터시트가 출력이 레일(같은 센서의 GND 또는 VDD)에 단락되는 것을 **반복해도 안전하다고 보장**합니다(단락 보호/전류 제한이 명시되고, 지속 시간 제한이 없거나 22 ms 이상이며 듀티 10 %에서 허용).
+- (b) **최대 단락 전류 ≤ I_lim**: 그 데이터시트의 **최대**(typ 아님) 출력 단락 전류가 사용 온도 전체에서 해당 방향으로 I_lim 이하입니다. I_lim은 I_TMUX와 I_R76 이하이므로 TMUX1101 전류는 Tj 125 °C 연속 정격 안이고, R76 소비는 연속 정격(62.5 mW) 안이라 펄스 정격을 따로 볼 필요가 없습니다. TMUX1101 자신의 소비(I² × Ron ≤ 4.5 Ω × 57 mA² ≈ 15 mW)는 Tj를 거의 올리지 않습니다.
+
+**외부 직렬 저항((L), (c)는 확인했지만 (a)–(b)를 확인할 수 없을 때).** B 리드에, 곧 J7 B와 센서 GND(또는 VDD) 핀 사이에 R_ext를 넣습니다. A 쪽이 아니라 B 쪽인 이유: J7 A(SENSE가 보는 노드)가 센서 OUT 그 자체로 남아 `sense` 온셋이 키보드 ADC가 보는 노드에서 나옵니다(A 쪽에 넣으면 SENSE는 R_ext와 R76의 분압을 봄). B 핀은 I × R_ext만큼 레일에서 떨어지지만 0 V–VSW 안입니다.
+
+- **값(최악 조건으로 계산)**: 센서 출력은 출력 저항 0 Ω인 이상적인 레일로, TMUX1101 Ron은 0 Ω, R76과 R_ext는 허용 오차의 하한으로 봅니다. V_max는 센서 VDD의 최대값(DUT 포트 VBUS면 5.25 V, 3.3 V 레귤레이터면 그 데이터시트 최대, 모르면 3.6 V)입니다.
+
+  R_ext,nom ≥ (V_max / I_lim − 18 Ω × 0.95) / (1 − tol)
+
+  정격 전력은 P = I_lim² × R_ext,nom × (1 + tol)의 2배 이상(연속)입니다. 고른 E 계열 값으로 I_max = V_max / (R_ext,nom × (1 − tol) + 17.1 Ω) ≤ I_lim을 다시 확인합니다.
+- **계산 예**: 5 V 선형 홀 센서, `gnd` 배선, 데이터시트의 권장 동작 조건 source 전류 최대 10 mA(단락 보호 언급 없음, 따라서 (a) 불가). V_max = 5.25 V, I_lim = min(10, 60, 57) = 10 mA. R_ext,nom ≥ (5.25 V / 10 mA − 17.1 Ω) / 0.95 = (525 − 17.1) / 0.95 ≈ 535 Ω → **560 Ω ±5 %**. 확인: 5.25 / (560 × 0.95 + 17.1) = 5.25 / 549.1 ≈ 9.6 mA ≤ 10 mA. 전력: (10 mA)² × 588 Ω ≈ 59 mW → **0.125 W 이상, 0.25 W 권장**. 같은 센서가 sink만 10 mA를 보장하고 source 값이 없다면 `gnd` 배선에는 쓸 수 없습니다(기계식).
+- **계단에 주는 영향**: 닫힌 노드가 레일이 아니라 V_closed ≈ V_out × R_path / (R_path + R_out) 근처가 됩니다(R_path = R_ext + 18 Ω + Ron, R_out = 센서 출력 저항 또는 전류 제한, `gnd` 배선 기준). 센서 출력이 강할수록 노드가 덜 움직입니다: 출력 저항이 20 Ω인 5 V 센서라면 노드가 4.2 V 근처에 머물러 키보드가 눌림으로 보지 않으므로 직결로 잴 수 없습니다(기계식). 시간축으로는 노드 RC가 R_path × C_node로 늘어납니다. 리드와 센서 핀(50–100 pF)뿐이면 560 Ω에서도 약 60 ns 이하로 무시할 수 있고, 키보드가 센서 출력에 필터 커패시터(예: 100 nF)를 달았다면 τ ≈ R_path × 100 nF(560 Ω이면 약 58 µs, R76만일 때 약 2 µs)가 됩니다. 키보드 스캔(수십 µs–ms)과 비슷하거나 짧을 수 있고 `act` 온셋은 그만큼 이르게 찍히므로, `sense`를 쓰거나(V_closed가 SENSE 임계값 약 0.84 V보다 충분히 낮을 때) 6의 스코프로 τ와 V_closed를 재서 결과와 함께 기록합니다.
+
+**기계식 방법((L) 또는 (c)를 확인할 수 없을 때, 또는 직결도 외부 저항도 맞지 않을 때).** 센서 출력에 아무것도 잇지 않고 키를 실제로 누릅니다: 솔레노이드로 키캡을 누르는 지그(보드의 솔레노이드 출력, 키 리포트 짝짓기는 후속 작업)나 7장의 리니어 스테이지. 결과에 자석 이동 시간이 들어가는 대신 센서와 TMUX1101에 전기적 부담이 없습니다.
+
+**절차**
+1. **센서 확인.** 키보드 회로도나 실측으로 센서의 VDD/GND/OUT 핀을 찾고, 품번으로 데이터시트를 찾아 출력 형식(푸시풀/오픈 드레인)과 출력 단락 동작(보호 여부, 최대 단락 전류, 허용 시간)을 봅니다. (L)의 I_sens(배선 방향의 source/sink)와 (a)–(c)를 적어 두고 I_lim을 계산합니다. (L)이나 (c)를 확인할 수 없으면 기계식, (a)–(b)를 확인할 수 없으면 위 식으로 고른 외부 직렬 저항을 답니다. 오픈 드레인/풀업 디지털 홀 스위치는 풀업이 전류를 정하므로 일반 스위치와 같습니다(`SWITCH`도 됨).
+2. **멀티미터로 극성 확인.** 키보드를 USB에 꽂은 채(보드 DUT 포트) 센서 VDD와 OUT을 GND 기준으로 잽니다: VDD, 쉴 때 OUT, 키를 끝까지 눌렀을 때 OUT. 자석 방향에 따라 눌렀을 때 OUT이 **내려가는** 배치와 **올라가는** 배치가 있습니다(같은 키보드 안에서는 보통 같음).
+3. **VSW 점퍼**를 센서 VDD(3.3 V/5 V)에 맞춥니다(조건 (c)). **B는 VSW보다 높은 곳에 절대 잇지 않습니다**(TMUX1101의 A/B는 0 V–VSW 안이어야 함, 넘으면 내부 ESD 다이오드로 전류가 흐름). 외부 직렬 저항을 쓰면 B 리드 쪽에 넣습니다.
+4. **리드 연결**(짧게, 10 cm 안팎, 꼬아서; `JP6` B=GND는 열어 둠, DUT USB로 GND 공통):
+
+| 눌렀을 때 OUT | A | B | `CLICKCH` |
+|---|---|---|---|
+| 내려감 | 센서 OUT | **같은 센서의 GND 핀** | `k<usage> gnd sense`(쉴 때 OUT이 SENSE 임계값, DUT 쪽 약 0.84 V보다 충분히 높으면) 또는 `gnd act` |
+| 올라감 | 센서 OUT | **같은 센서의 VDD 핀**(다른 레일이 아니라 그 센서의 전원 핀, ≤ VSW) | `k<usage> vcc act`(쉴 때 OUT이 이미 임계값 위라 `vcc sense`의 엣지가 없음) |
+
+5. **한계 설정.** 측정 전에 시리얼 터미널로 `CLOSERLIM HALL`을 보내고 `CLOSERLIM;profile=hall;max_ms=20;duty_pct=10` 응답을 확인합니다(웹 페이지는 이 명령을 보내지 않습니다. 터미널을 닫고 페이지를 연결해도 프로필은 리셋 전까지 유지되며, 페이지 로그의 `STATE`에서 `closer_lim=hall`로 확인). 보드가 리셋되면(`STATE reset=`) 다시 보냅니다.
+6. **계단 확인.** 스코프 포트(J17 1-2 → J8, 트리거 J3 MARKER)를 연결하고 먼저 `PULSE 1`, 그다음 `PULSE 20`을 보내 A 노드가 쉴 때 전압에서 B 레일 쪽으로 µs 안에 가고(외부 저항이면 V_closed와 τ를 기록) 펄스 뒤 원래 값으로 돌아오는지, 그리고 그동안 키 하나만 눌렸다 떼어지는지(다른 키가 같이 바뀌지 않는지) 봅니다. 전류는 R76 양단 전압 / 18 Ω으로 보고 **I_lim을 넘으면 즉시 멈추고**(`STOP`) 외부 저항(더 큰 값)이나 기계식으로 바꿉니다. 측정 중에는 J17을 빼 둡니다(tech-debt의 R74 메모).
+7. **측정.** `CLICKRUN <interval> <hold> <count>`, hold ≤ 20, hold/interval ≤ 10 %(예: `CLICKRUN 200 20 1000`; 듀티는 실제 닫힌 시간과 최악값 hold + 2 ms로 계산하므로 정확히 10 %인 패턴은 회차가 조금씩 늦어질 수 있음, `STATE closer_waits`). 키보드 소프트웨어의 작동점/래피드 트리거 설정은 측정 중 고정하고 기록합니다. `CLOSE`도 20 ms 펄스가 되지만 일부러 쓸 이유는 없습니다.
+
+**동작과 한계**
+- **SENSE 온셋(`gnd sense`)**: 쉴 때 선형 센서의 OUT은 보통 VDD/2 근처(3.3 V에서 약 1.65 V)라 임계값보다 높고, 닫히면 0 V 가까이 떨어져 엣지가 생깁니다. 노드가 레일로 가는 시간은 리드와 센서 출력 커패시턴스로 정해지며 µs 미만입니다. 쉴 때 OUT이 0.84 V에 가깝거나 아래이면 `act`(클로저 명령 시각, TMUX 턴온 수십 ns)를 씁니다.
+- **키보드 펌웨어가 순간적인 전 범위 점프를 센서 고장으로 볼 수 있습니다.** 일부 펌웨어는 보정 범위를 벗어난 값(레일에 붙은 값)이나 한 스캔 안의 큰 변화를 고장/분리로 보고 무시하거나 그 키를 끕니다. 6의 `PULSE 20`에서 리포트가 나오지 않으면 이 경우이고, 직결로는 잴 수 없습니다(7장).
+- **센서 전원을 스캔하는 키보드**(행마다 센서 전원을 껐다 켬): 꺼진 동안 OUT이 0 V라 열린 상태에서도 SENSE에 스캔 펄스가 보입니다(`EV;src=sense`가 계속). `act`를 씁니다. 올라가는 배치에서 B를 **같은 센서의 VDD 핀**에 잇는 이유도 이것입니다: 전원이 꺼질 때 B도 함께 0 V라 꺼진 센서의 OUT에 전원을 밀어 넣지 않습니다(다른 상시 레일에 이으면 출력 핀 ESD 다이오드로 역전류).
+- 결과는 "센서 출력이 레일로 간 순간 → 첫 리포트"입니다. 실제 키 누름에는 자석이 작동점까지 움직이는 시간과, 레일 점프가 아닌 완만한 변화에 대한 키보드의 ADC 필터/작동점 판정이 더 있으므로, 작동점 자체와 실제 누름 전체는 7장의 일입니다.
 
 ---
 
@@ -819,7 +903,7 @@ PCB는 0.2 mm 비아 옵션이 빠져 $71.37 → $33.87입니다(5장). SMT 부�
 
 ## 7. 후속 단계 (메모)
 
-- **Hall/자석축 키보드 작동점**: 센서 출력 직결(4.4.7, 펄스로만)은 출력이 GND로 간 순간부터 리포트까지의 전기적 지연만 잽니다. 작동점(몇 mm에서 눌림으로 보는지)은 리니어 스테이지로 키를 일정 속도로 누르고, 위치와 첫 리포트 시각을 같은 타이머로 찍어 작동점과 지연을 함께 구합니다.
+- **Hall/자석축 키보드 작동점**: 센서 출력 직결(4.4.7, 통전 전 전류 조건 + 펌웨어 `HALL` 한계 20 ms(물리 22 ms)/10 %)은 출력이 레일(GND 또는 센서 VDD)로 간 순간부터 리포트까지의 전기적 지연만 잽니다. 작동점(몇 mm에서 눌림으로 보는지)은 리니어 스테이지로 키를 일정 속도로 누르고, 위치와 첫 리포트 시각을 같은 타이머로 찍어 작동점과 지연을 함께 구합니다.
 - **클릭-투-포톤**: v0.9는 DUT만 재므로 범위 밖입니다(v0.8의 HS HID 출력과 PC IN 입력을 뺌). 필요해지면 별도 보드나 다음 판에서 다시 다룹니다.
 
 ## 8. 오너에게 확인할 사항

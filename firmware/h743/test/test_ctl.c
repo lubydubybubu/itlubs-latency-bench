@@ -21,7 +21,7 @@
  * level in test_guard.c.)
  *
  *   ./test_ctl                 all cases
- *   ./test_ctl legacy|astra|sweep|guard|dut|drain|click|state|stim   one group */
+ *   ./test_ctl legacy|astra|sweep|guard|dut|drain|click|state|stim|closer|failsafe|fuzz|iwdg   one group */
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -30,6 +30,7 @@
 
 #include "cmdq.h"
 #include "ctl.h"
+#include "iwdg.h"
 #include "loop.h"
 #include "timebase.h"
 
@@ -46,12 +47,31 @@ static int isr_mode, isr_point, isr_save_n, save_calls;
 static int irq_pending;
 enum { ISR_NONE, ISR_AT_POINT, ISR_IN_CRITICAL };
 
+/* every byte "the host" sends goes through here; the heartbeat filler below
+ * only adds a byte between whole lines */
+static uint8_t rx_last = '\n';
+/* '\x01' in the byte stream: the host drops DTR here (usbd_cdc_if.c calls
+ * cmdq_port_closed in the same interrupt context as the bytes); '\x02': the
+ * CDC is de-initialized (USB reset) */
+#define PORT_CLOSE "\x01"
+#define USB_RESET "\x02"
+static void rx(uint8_t c)
+{
+    if (c == 1 || c == 2) {
+        cmdq_port_closed(c == 1 ? CMDQ_WHY_PORT : CMDQ_WHY_USB);
+        rx_last = '\n';
+        return;
+    }
+    rx_last = c;
+    cmdq_rx_byte(c);
+}
+
 static void deliver(void)
 {
     assert(!irq_off); /* the ISR never runs with interrupts disabled */
     const char *s = isr_bytes;
     isr_bytes = NULL;
-    while (s && *s) cmdq_rx_byte((uint8_t)*s++);
+    while (s && *s) rx((uint8_t)*s++);
 }
 
 uint32_t port_irq_save(void)
@@ -94,7 +114,9 @@ static uint64_t cur_duration;       /* duration of the run last started (ticks),
 static uint64_t cur_gap;            /* interval - duration of that run */
 static int done_count, done_bad;
 
-static int any_pin(void) { return pin_sol || pin_em1 || pin_em2 || pin_marker; }
+int closer_state;
+static void closer_off(uint64_t t);
+static int any_pin(void) { return pin_sol || pin_em1 || pin_em2 || pin_marker || closer_state; }
 
 static void pin_set(int i, int v, uint64_t t)
 {
@@ -130,6 +152,7 @@ static void guard_fire(uint64_t at)
 {
     if (any_pin()) guard_trips++;
     for (int i = 0; i < NPIN; i++) pin_set(i, 0, at);
+    if (closer_state) closer_off(at); /* the closer is ISR-guarded like MARKER (guard.c, 0.11.5) */
 }
 
 /* Time passes: guard deadlines fire in order at their exact time. */
@@ -164,12 +187,32 @@ uint32_t port_rng_seed(int *hw)
     *hw = 1;
     return rng_next;
 }
-int closer_state;
+static uint64_t closer_on_since, closer_max_on; /* longest closure */
+#define CL_TRACE 4096
+static uint64_t cl_on_t[CL_TRACE], cl_off_t[CL_TRACE]; /* every closure (on, off) */
+static int cl_n;
+static void closer_off(uint64_t t)
+{
+    if (t - closer_on_since > closer_max_on) closer_max_on = t - closer_on_since;
+    if (cl_n < CL_TRACE) cl_off_t[cl_n++] = t;
+    closer_state = 0;
+}
 uint64_t port_closer(int on)
 {
-    closer_state = on;
+    if (on && !closer_state) {
+#ifndef FAKE_NO_MAXON
+        if (guard_hw && (!any_pin() || !guard_maxon_at)) guard_maxon_at = now_t + ms_to_ticks(CTL_MAX_ON_MS);
+#endif
+        closer_on_since = now_t;
+        if (cl_n < CL_TRACE) cl_on_t[cl_n] = now_t;
+        closer_state = 1;
+    }
+    if (!on && closer_state) closer_off(now_t);
     return now_t;
 }
+static int fake_latched;
+uint32_t port_guard_trips(void) { return (uint32_t)guard_trips; }
+uint32_t port_guard_latched(void) { return (uint32_t)fake_latched; }
 uint64_t tb_now(void) { return now_t; }
 
 static struct event evq[64];
@@ -180,11 +223,11 @@ void ev_push(const struct event *e)
     evq[ev_n++] = *e;
 }
 
-static char last_write[600];
+static char last_write[CTL_LINE_MAX + 8];
 static unsigned last_write_n;
 int port_write(const char *s, uint16_t n)
 {
-    char line[600];
+    char line[CTL_LINE_MAX + 8];
     assert(n < sizeof line);
     memcpy(line, s, n);
     line[n] = 0;
@@ -240,8 +283,10 @@ static void pump_events(void)
     ev_n = 0;
 }
 
+static int auto_hb = 1; /* the host sends a byte every pass (pages: STATUS every 1-2 s) */
 static void loop_pass(void)
 {
+    if (auto_hb && (rx_last == '\n' || rx_last == '\r')) rx('\n'); /* an empty line: heartbeat only */
     save_calls = 0;
     ctl_commands();
     ctl_poll(now_t);
@@ -251,7 +296,7 @@ static void loop_pass(void)
 
 static void feed(const char *s)
 {
-    while (*s) cmdq_rx_byte((uint8_t)*s++);
+    while (*s) rx((uint8_t)*s++);
 }
 
 static void reset(void)
@@ -276,7 +321,13 @@ static void reset(void)
     isr_mode = ISR_NONE;
     ev_n = 0;
     closer_state = 0;
+    closer_on_since = closer_max_on = 0;
+    cl_n = 0;
+    fake_latched = 0;
+    auto_hb = 1;
+    rx_last = '\n';
     sol_off_write = 0;
+    ctl_reset(); /* again, now that the fake clock and guard are reset */
 }
 
 static void drain(void)
@@ -285,6 +336,15 @@ static void drain(void)
 }
 
 static void advance_ms(uint32_t ms) { set_time(now_t + ms_to_ticks(ms)); }
+static void loop_pass(void);
+/* ms of main loop passing every 100 us (no guard cut from a stalled loop) */
+static void run_ms(uint32_t ms)
+{
+    for (uint32_t i = 0; i < ms * 10u; i++) {
+        set_time(now_t + ms_to_ticks(1) / 10u);
+        loop_pass();
+    }
+}
 static void at_ms(double ms) { set_time((uint64_t)(ms * (TB_HZ / 1000u))); }
 
 /* After the last STOPPED: no run was started by a line sent before the STOP,
@@ -334,7 +394,7 @@ static int legacy(void)
             for (size_t i = 0; i < len; i++) {
                 if (i == cut)
                     for (int p = 0; p < passes; p++) loop_pass();
-                cmdq_rx_byte((uint8_t)BURST[i]);
+                rx((uint8_t)BURST[i]);
             }
             drain();
             char what[64];
@@ -670,11 +730,15 @@ static int sweep(void)
         snprintf(cmd, sizeof cmd, "SOLRUN %u %u %u\r\n", iv, du, cnt);
         snprintf(what, sizeof what, "sweep gap it=%d %s", it, cmd);
         feed(cmd);
-        while (!done_count && now_t < ms_to_ticks(10000)) {
+        while (!done_count && !stopped_count && now_t < ms_to_ticks(10000)) {
             loop_pass();
             set_time(now_t + 1 + rnd(gmax * (TB_HZ / 1000000u)));
         }
-        if (!done_count || done_bad || any_pin()) fail(what, "done=%d bad=%d", done_count, done_bad);
+        /* 0.11.5: a pulse the guard had to cut (a poll later than the 2 ms
+         * margin) ends the run with a fail-safe stop instead of DONE */
+        int fs_stop = stopped_count && guard_trips && strstr(log_buf, "ERR;cmd=FAILSAFE;reason=guard|STOPPED|");
+        if ((!done_count && !fs_stop) || done_bad || stopped_bad || any_pin())
+            fail(what, "done=%d stopped=%d trips=%d bad=%d", done_count, stopped_count, guard_trips, done_bad);
         if (gap_min_seen < ms_to_ticks(iv - du)) fail(what, "off gap %.3f ms < %u", tms(gap_min_seen), iv - du);
         n++;
     }
@@ -864,8 +928,7 @@ static int dut_cases(void)
     loop_pass();
     uint64_t t_cmd = now_t;
     edge(EV_MOTION, 0, 1, t_cmd + 10000 * US);
-    advance_ms(300);
-    loop_pass();
+    run_ms(300);
     EXPECT("RES;1,0,3;motion_us=10000.000;total_us=-1.000;drive=cmd;drive_us=-1.000;stim=fixed;");
     dut_ready = 1;
     n++;
@@ -1310,6 +1373,7 @@ static int click_cases(void)
      * still matches; the next close comes no earlier than open + gap. */
     if (hid_parse_report(mouse5, sizeof mouse5, &lay[0])) fail("click", "mouse5 descriptor");
     reset();
+    guard_hw = 0; /* ctl.c's scheduling alone: on the board the guard opens at 10 ms and stops the run (failsafe) */
     dev_reset();
     cmd("CLICKCH b1 gnd act");
     log_buf[0] = 0;
@@ -1380,6 +1444,9 @@ static int state_cases(void)
         .resync = 4294967295ul, .hb = "unsupported", .report_period_us = "1365333.333", .pid_odd = 4294967295ul,
         .q_max = 4294967295ul, .isr_max_cyc = 4294967295ul, .isr_mean_cyc = 4294967295ul,
         .rpt_max_cyc = 4294967295ul, .rptlog_skipped = 4294967295ul, .tx_refused = 4294967295ul,
+        .closer_lim = "custom", .closer_max_ms = 4294967295ul, .closer_duty_pct = 4294967295ul,
+        .closer_waits = 4294967295ul, .hb_ms = 4294967295ul, .failsafes = 4294967295ul, .failsafe = "heartbeat",
+        .reset = "other",
     };
     char line[CTL_LINE_MAX + 1];
     int len = ctl_format_state(line, sizeof line, &st);
@@ -1388,7 +1455,10 @@ static int state_cases(void)
         exit(1);
     }
     out("%s", line);
-    static const char tail[] = ";rptlog_skipped=4294967295;tx_refused=4294967295\r\n";
+    /* the 0.11.4 fields unchanged, then the 0.11.5 safety fields */
+    static const char tail[] = ";rptlog_skipped=4294967295;tx_refused=4294967295;closer_lim=custom;closer_max_ms=4294967295;"
+                               "closer_duty_pct=4294967295;closer_waits=4294967295;hb_ms=4294967295;failsafes=4294967295;"
+                               "failsafe=heartbeat;reset=other\r\n";
     if (last_write_n != (unsigned)len + 2 || strcmp(last_write + len + 2 - (sizeof tail - 1), tail) ||
         strncmp(last_write, "STATE;fw=itlubs-bench-0.11.2;tb_hz=200000000;", 45) ||
         !strstr(last_write, ";dut_period_us=4096000;dut_lost=4294967295;dut_resync=4294967295;dut_hb=unsupported;"
@@ -1671,7 +1741,10 @@ static int stim_cases(void)
     cmd("STIM OFF");
     log_buf[0] = 0;
     cmd("CLICKRUN 1000 600 1");
-    EXPECT("RUN;mode=click;"); /* legacy form unchanged */
+    EXPECT("ERR;cmd=CLICKRUN;reason=hold|"); /* 0.11.5: the closer's per-closure maximum (498 ms) */
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1000 400 1");
+    EXPECT("RUN;mode=click;");
     log_buf[0] = 0;
     cmd("STIM RAND 50 90 10 20");
     EXPECT("ERR;cmd=STIM;reason=busy|");
@@ -1818,6 +1891,691 @@ static int stim_cases(void)
     return n;
 }
 
+/* ------------------------------------------------------------ closer limits (0.11.5)
+ * Every closer path (CLOSE, PULSE, CLICKRUN fixed / RAND / AB) under one
+ * per-closure maximum and one rolling duty limit (ctl.h). duty_bound()
+ * checks the physical closure trace (pin on to pin off, late polls and guard
+ * cuts included) against the promise: over any window from a closure's
+ * start to a later closure's end, on-time <= (max + guard margin + cutoff
+ * slack) + duty x window. No per-closure allowance: a late off edge is paid
+ * from the credit, never forgiven. */
+static void duty_bound(const char *what, uint32_t max_ms, uint32_t duty_pct)
+{
+    for (int i = 0; i < cl_n; i++) {
+        uint64_t on = 0;
+        for (int j = i; j < cl_n; j++) {
+            on += cl_off_t[j] - cl_on_t[j];
+            uint64_t w = cl_off_t[j] - cl_on_t[i];
+            uint64_t lim = ms_to_ticks(max_ms + CTL_GUARD_MARGIN_MS) + (uint64_t)CTL_CLOSER_CUT_SLACK_US * (TB_HZ / 1000000u) +
+                           w * duty_pct / 100u;
+            if (on > lim)
+                fail(what, "closures %d..%d: %.3f ms closed in %.3f ms (limit %.3f: %u ms + %u %%)", i, j, tms(on), tms(w),
+                     tms(lim), max_ms, duty_pct);
+        }
+    }
+}
+
+static int closer_cases(void)
+{
+    int n = 0;
+    /* PULSE bounds and strict numbers */
+    reset();
+    static const char *const bad_pulse[] = {"PULSE 0", "PULSE 499", "PULSE 5000", "PULSE -1", "PULSE +5", "PULSE 100abc",
+                                            "PULSE 4294967296", "PULSE 99999999999999999999", "PULSE 00000000000000000100",
+                                            "PULSE 0x10", "PULSE 1e2"};
+    for (unsigned i = 0; i < sizeof bad_pulse / sizeof *bad_pulse; i++) {
+        log_buf[0] = 0;
+        cmd(bad_pulse[i]);
+        if (!strstr(log_buf, "ERR;cmd=PULSE;reason=hold_ms;max_ms=498|") || closer_state)
+            fail("closer pulse args", "%s -> %s", bad_pulse[i], log_buf);
+        n++;
+    }
+    log_buf[0] = 0;
+    cmd("PULSE");
+    cmd("PULSE 10 20");
+    cmd("CLOSE 10");
+    cmd("OPEN 1");
+    if (!strstr(log_buf, "ERR;cmd=PULSE;reason=args|ERR;cmd=PULSE;reason=args|ERR;cmd=CLOSE;reason=args|ERR;cmd=OPEN;reason=args|"))
+        fail("closer args", "%s", log_buf);
+    n++;
+
+    /* PULSE 498: open at 498 ms; CLOSE = a 498 ms closure; the next one waits for credit */
+    reset();
+    cmd("PULSE 498");
+    if (!closer_state) fail("closer pulse", "not closed");
+    run_ms(600);
+    if (closer_state || closer_max_on < ms_to_ticks(498) || closer_max_on > ms_to_ticks(498) + ms_to_ticks(1) / 10u)
+        fail("closer pulse", "closed %.3f ms", tms(closer_max_on));
+    reset();
+    cmd("CLOSE");
+    run_ms(499);
+    if (closer_state || closer_max_on > ms_to_ticks(498) + ms_to_ticks(1) / 10u) fail("closer close", "closed %.3f ms", tms(closer_max_on));
+    log_buf[0] = 0;
+    cmd("CLOSE");
+    if (closer_state || !strstr(log_buf, "ERR;cmd=CLOSE;reason=duty;wait_ms=")) fail("closer duty", "%s", log_buf);
+    uint32_t wait = (uint32_t)atol(strstr(log_buf, "wait_ms=") + 8);
+    if (wait < 490 || wait > 500) fail("closer duty", "wait_ms=%u (about 498 expected at 50 %%)", wait);
+    run_ms(wait);
+    log_buf[0] = 0;
+    cmd("CLOSE");
+    if (!closer_state || strstr(log_buf, "ERR")) fail("closer duty", "refused after wait_ms: %s", log_buf);
+    cmd("OPEN");
+    if (closer_state) fail("closer open", "still closed");
+    n += 4;
+
+    /* random manual closures: the duty bound holds whatever the timing */
+    for (int it = 0; it < 40; it++) {
+        reset();
+        int hall = it & 1;
+        if (hall) cmd("CLOSERLIM HALL");
+        uint32_t mx = hall ? CTL_HALL_MAX_MS : CTL_CLOSER_MAX_MS, dp = hall ? CTL_HALL_DUTY_PCT : CTL_CLOSER_DUTY_PCT;
+        for (int k = 0; k < 300; k++) {
+            char line[40];
+            int c = (int)rnd(4);
+            if (c == 0) snprintf(line, sizeof line, "PULSE %u", 1 + rnd(mx));
+            else if (c == 1) snprintf(line, sizeof line, "CLOSE");
+            else if (c == 2) snprintf(line, sizeof line, "OPEN");
+            else snprintf(line, sizeof line, "PULSE %u", 1 + rnd(mx + 50));
+            cmd(line);
+            run_ms(1 + rnd(hall ? 60 : 600));
+        }
+        run_ms(600);
+        if (closer_state || closer_max_on > ms_to_ticks(mx) + ms_to_ticks(1) / 10u) fail("closer random", "closed %.3f ms", tms(closer_max_on));
+        duty_bound(hall ? "closer random hall" : "closer random switch", mx, dp);
+        n++;
+    }
+
+    /* CLICKRUN limits, SWITCH: hold <= 498, hold / interval <= 50 % */
+    reset();
+    cmd("CLICKCH b1 gnd act");
+    static const char *const sw_bad[][2] = {{"CLICKRUN 1000 499 1", "hold"}, {"CLICKRUN 100 51 1", "duty"},
+                                            {"CLICKRUN 2 2 1", "args"},      {"CLICKRUN 100 90 5", "duty"},
+                                            {"CLICKRUN 60000 59999 1", "hold"}};
+    for (unsigned i = 0; i < sizeof sw_bad / sizeof *sw_bad; i++) {
+        char want[64];
+        log_buf[0] = 0;
+        cmd(sw_bad[i][0]);
+        snprintf(want, sizeof want, "ERR;cmd=CLICKRUN;reason=%s", sw_bad[i][1]);
+        if (!strstr(log_buf, want) || ctl_run_active()) fail("closer clickrun switch", "%s -> %s", sw_bad[i][0], log_buf);
+        n++;
+    }
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1000 498 1"); /* the page's longest hold: 49.8 % */
+    if (!ctl_run_active()) fail("closer clickrun 498", "%s", log_buf);
+    feed("STOP\r\n");
+    loop_pass();
+    cmd("CLICKRUN 100 50 20"); /* exactly 50 % */
+    run_ms(2200);
+    if (!done_count || cl_n != 20) fail("closer clickrun 50%%", "closures %d: %s", cl_n, log_buf);
+    duty_bound("closer clickrun 50%", CTL_CLOSER_MAX_MS, CTL_CLOSER_DUTY_PCT);
+    n += 2;
+
+    /* HALL: 20 ms, 10 % */
+    reset();
+    log_buf[0] = 0;
+    cmd("CLOSERLIM HALL");
+    if (!strstr(log_buf, "CLOSERLIM;profile=hall;max_ms=20;duty_pct=10|")) fail("closerlim hall", "%s", log_buf);
+    cmd("CLICKCH k4 gnd act");
+    static const char *const hall_bad[][2] = {{"CLICKRUN 1000 21 1", "hold"}, {"CLICKRUN 199 20 1", "duty"},
+                                              {"CLICKRUN 100 40 1", "hold"}, {"CLICKRUN 49 5 1", "duty"}};
+    for (unsigned i = 0; i < sizeof hall_bad / sizeof *hall_bad; i++) {
+        char want[64];
+        log_buf[0] = 0;
+        cmd(hall_bad[i][0]);
+        snprintf(want, sizeof want, "ERR;cmd=CLICKRUN;reason=%s", hall_bad[i][1]);
+        if (!strstr(log_buf, want) || ctl_run_active()) fail("closer clickrun hall", "%s -> %s", hall_bad[i][0], log_buf);
+        n++;
+    }
+    log_buf[0] = 0;
+    cmd("STIM RAND 100 300 5 25"); /* hold_max over 20 */
+    cmd("CLICKRUN 200 20 10");
+    if (!strstr(log_buf, "ERR;cmd=CLICKRUN;reason=hold")) fail("closer hall rand hold", "%s", log_buf);
+    feed("STOP\r\n"); /* disarms */
+    loop_pass();
+    log_buf[0] = 0;
+    cmd("STIM RAND 21 100 5 20"); /* mean 12.5 / 60.5 = 21 % */
+    cmd("CLICKRUN 200 20 10");
+    if (!strstr(log_buf, "ERR;cmd=CLICKRUN;reason=duty")) fail("closer hall rand duty", "%s", log_buf);
+    feed("STOP\r\n");
+    loop_pass();
+    cmd("STIM RAND 150 300 5 20"); /* mean 12.5 / 225 = 5.6 %, single cycles up to 13 % */
+    log_buf[0] = 0;
+    cmd("CLICKRUN 200 20 200");
+    if (!ctl_run_active()) fail("closer hall rand", "%s", log_buf);
+    for (int i = 0; i < 700 && ctl_run_active(); i++) run_ms(100);
+    if (ctl_run_active() || !done_count || cl_n != 200) fail("closer hall rand", "closures %d", cl_n);
+    if (closer_max_on > ms_to_ticks(20) + ms_to_ticks(1) / 10u) fail("closer hall rand", "closure %.3f ms", tms(closer_max_on));
+    duty_bound("closer hall rand", CTL_HALL_MAX_MS, CTL_HALL_DUTY_PCT);
+    n += 3;
+    reset();
+    cmd("CLOSERLIM HALL");
+    cmd("CLICKCH b1 gnd act");
+    cmd("CLICKRUN 200 20 50"); /* exactly 10 % */
+    run_ms(10200);
+    if (!done_count || cl_n != 50) fail("closer hall 10%%", "closures %d", cl_n);
+    duty_bound("closer hall 10%", CTL_HALL_MAX_MS, CTL_HALL_DUTY_PCT);
+    n++;
+
+    /* SWITCH with long random holds: the rolling limit stretches gaps, never exceeded */
+    reset();
+    cmd("CLICKCH b1 gnd act");
+    cmd("STIM RAND 10 600 1 300 0x99"); /* clamped iv_min 301: mean 150.5 / 450.5 = 33 % */
+    log_buf[0] = 0;
+    cmd("CLICKRUN 1000 300 300");
+    if (!ctl_run_active()) fail("closer switch rand", "%s", log_buf);
+    for (int i = 0; i < 4000 && ctl_run_active(); i++) run_ms(100);
+    if (ctl_run_active() || cl_n != 300) fail("closer switch rand", "closures %d", cl_n);
+    duty_bound("closer switch rand", CTL_CLOSER_MAX_MS, CTL_CLOSER_DUTY_PCT);
+    n++;
+
+    /* late off edges at depleted credit (review of 8279969): HALL, PULSE 1
+     * every 12 ms, the release serviced `late` after the close (1 ms
+     * commanded, the 3 ms cutoff not reached), then open until the next
+     * PULSE. 0.11.5 as first written accepted all 100 (200 ms closed in
+     * 1200 ms): the overrun was forgiven at zero credit. Now the physical
+     * on-time is charged, closures are admitted on their worst case (hold +
+     * 2 ms + slack), PULSEs are refused for duty and the bound holds. */
+    for (uint32_t late = 1500; late <= 2900; late += 350) { /* > 1.2 ms: over 10 % physical */
+        reset();
+        cmd("CLOSERLIM HALL");
+        int refused = 0;
+        for (int k = 0; k < 100; k++) {
+            uint64_t t0 = ms_to_ticks(1) + (uint64_t)k * ms_to_ticks(12);
+            set_time(t0);
+            log_buf[0] = 0;
+            cmd("PULSE 1");
+            if (!closer_state) {
+                if (!strstr(log_buf, "ERR;cmd=PULSE;reason=duty;wait_ms=")) fail("closer late", "not closed: %s", log_buf);
+                refused++;
+            }
+            set_time(t0 + late * (TB_HZ / 1000000u));
+            loop_pass(); /* the late release */
+            if (closer_state) fail("closer late", "still closed after the release");
+        }
+        if (guard_trips || strstr(log_buf, "FAILSAFE")) fail("closer late", "guard cut at %u us", late);
+        if (!refused) fail("closer late", "late %u us: all 100 PULSEs accepted", late);
+        duty_bound("closer late", CTL_HALL_MAX_MS, CTL_HALL_DUTY_PCT);
+        n++;
+    }
+    /* the same through a run: CLICKRUN under HALL with the main loop
+     * polling only every 1.9 ms (each open up to 1.9 ms late) */
+    for (int sw = 0; sw < 2; sw++) {
+        reset();
+        if (!sw) cmd("CLOSERLIM HALL");
+        cmd("CLICKCH b1 gnd act");
+        cmd(sw ? "CLICKRUN 100 50 40" : "CLICKRUN 200 20 40");
+        for (int i = 0; i < 20000 && ctl_run_active(); i++) {
+            set_time(now_t + 1900 * (TB_HZ / 1000000u));
+            loop_pass();
+        }
+        if (ctl_run_active() || cl_n != 40 || guard_trips) fail("closer late run", "closures %d trips %d", cl_n, guard_trips);
+        duty_bound("closer late run", sw ? CTL_CLOSER_MAX_MS : CTL_HALL_MAX_MS, sw ? CTL_CLOSER_DUTY_PCT : CTL_HALL_DUTY_PCT);
+        n++;
+    }
+    /* worst-case admission: a 20 ms HALL closure needs credit for 22 ms
+     * (+ slack), not 20: with ~20.2 ms of credit it is refused, after the
+     * reported wait it is accepted */
+    reset();
+    cmd("CLOSERLIM HALL");
+    cmd("PULSE 20");
+    run_ms(21);  /* credit ~4.1 ms */
+    run_ms(161); /* ~20.2 ms */
+    log_buf[0] = 0;
+    cmd("PULSE 20");
+    if (closer_state || !strstr(log_buf, "ERR;cmd=PULSE;reason=duty;wait_ms=")) fail("closer worst", "%s", log_buf);
+    uint32_t w20 = (uint32_t)atol(strstr(log_buf, "wait_ms=") + 8);
+    if (w20 < 15 || w20 > 20) fail("closer worst", "wait_ms=%u (about 18 expected)", w20);
+    run_ms(w20);
+    log_buf[0] = 0;
+    cmd("PULSE 20");
+    if (!closer_state || strstr(log_buf, "ERR")) fail("closer worst", "refused after wait_ms: %s", log_buf);
+    n++;
+
+    /* CLOSERLIM: custom tighter only, busy, query */
+    reset();
+    static const char *const lim_bad[] = {"CLOSERLIM 499 10", "CLOSERLIM 100 51", "CLOSERLIM 0 10", "CLOSERLIM 10 0",
+                                          "CLOSERLIM 10", "CLOSERLIM 10 10 10", "CLOSERLIM hall", "CLOSERLIM -1 5",
+                                          "CLOSERLIM 99999999999 5", "CLOSERLIM HALL 1"};
+    for (unsigned i = 0; i < sizeof lim_bad / sizeof *lim_bad; i++) {
+        log_buf[0] = 0;
+        cmd(lim_bad[i]);
+        if (!strstr(log_buf, "ERR;cmd=CLOSERLIM;reason=args")) fail("closerlim args", "%s -> %s", lim_bad[i], log_buf);
+        n++;
+    }
+    log_buf[0] = 0;
+    cmd("CLOSERLIM 100 25");
+    cmd("CLOSERLIM");
+    if (!strstr(log_buf, "CLOSERLIM;profile=custom;max_ms=100;duty_pct=25|CLOSERLIM;profile=custom;max_ms=100;duty_pct=25|"))
+        fail("closerlim custom", "%s", log_buf);
+    cmd("PULSE 100");
+    log_buf[0] = 0;
+    cmd("CLOSERLIM SWITCH");
+    if (!strstr(log_buf, "ERR;cmd=CLOSERLIM;reason=busy")) fail("closerlim busy", "%s", log_buf);
+    run_ms(150);
+    log_buf[0] = 0;
+    cmd("CLOSERLIM SWITCH");
+    if (!strstr(log_buf, "CLOSERLIM;profile=switch;max_ms=498;duty_pct=50|")) fail("closerlim switch", "%s", log_buf);
+    n += 3;
+
+    /* manual closer during a run, STOP during a closure, guard latch */
+    reset();
+    cmd("CLICKCH b1 gnd act");
+    cmd("CLICKRUN 100 40 5");
+    log_buf[0] = 0;
+    cmd("CLOSE");
+    cmd("PULSE 10");
+    cmd("OPEN");
+    cmd("CLOSERLIM HALL");
+    if (!strstr(log_buf, "ERR;cmd=CLOSE;reason=busy|ERR;cmd=PULSE;reason=busy|ERR;cmd=OPEN;reason=busy|ERR;cmd=CLOSERLIM;reason=busy|"))
+        fail("closer busy", "%s", log_buf);
+    reset();
+    cmd("CLOSE");
+    feed("STOP\r\n");
+    loop_pass();
+    if (closer_state || !strstr(log_buf, "STOPPED|")) fail("closer stop", "closer %d", closer_state);
+    reset();
+    feed("PULSE 300\r\nCLICKCH b1\r\nCLICKRUN 100 40 5\r\nSTOP\r\n"); /* one burst: STOP wins over every line before it */
+    loop_pass();
+    loop_pass();
+    if (closer_state || cl_n || strstr(log_buf, "RUN;") || !strstr(log_buf, "STOPPED|")) fail("closer stop burst", "%s", log_buf);
+    reset();
+    fake_latched = 1;
+    log_buf[0] = 0;
+    cmd("CLOSE");
+    cmd("PULSE 10");
+    cmd("EMOUT FWD");
+    cmd("SOLRUN 300 150 1");
+    cmd("CLICKCH b1");
+    cmd("CLICKRUN 100 40 1");
+    if (!strstr(log_buf, "ERR;cmd=CLOSE;reason=guard|ERR;cmd=PULSE;reason=guard|ERR;cmd=EMOUT;reason=guard|"
+                         "ERR;cmd=SOLRUN;reason=guard|") || !strstr(log_buf, "ERR;cmd=CLICKRUN;reason=guard|") ||
+        closer_state || any_pin() || ctl_run_active())
+        fail("closer guard latched", "%s", log_buf);
+    n += 4;
+    return n;
+}
+
+/* ------------------------------------------------------------ fail-safe stops (0.11.5) */
+static void expect_failsafe(const char *what, const char *reason)
+{
+    char want[64];
+    snprintf(want, sizeof want, "ERR;cmd=FAILSAFE;reason=%s|STOPPED|", reason);
+    if (!strstr(log_buf, want) || ctl_run_active() || any_pin() || closer_state || stopped_bad)
+        fail(what, "want %s, run=%d pins=%d closer=%d log %s", want, ctl_run_active(), any_pin(), closer_state, log_buf);
+}
+
+static int failsafe_cases(void)
+{
+    int n = 0;
+    /* heartbeat: silent host, active run -> stop after hb_ms; bytes keep it alive */
+    reset();
+    auto_hb = 0;
+    cmd("SOLRUN 300 150 1000");
+    run_ms(CTL_HB_MS - 100);
+    if (!ctl_run_active() || strstr(log_buf, "FAILSAFE")) fail("hb early", "%s", log_buf);
+    run_ms(200);
+    expect_failsafe("hb", "heartbeat");
+    n++;
+    reset();
+    auto_hb = 0;
+    cmd("HEARTBEAT 3000");
+    cmd("CLICKCH b1 gnd act");
+    cmd("CLICKRUN 100 40 1000");
+    run_ms(2900);
+    if (!ctl_run_active()) fail("hb 3000 early", "%s", log_buf);
+    feed("\r\n"); /* any byte counts */
+    run_ms(2900);
+    if (!ctl_run_active()) fail("hb byte", "%s", log_buf);
+    run_ms(200);
+    expect_failsafe("hb 3000", "heartbeat");
+    n++;
+    reset();
+    log_buf[0] = 0;
+    cmd("HEARTBEAT 1999");
+    cmd("HEARTBEAT 60001");
+    cmd("HEARTBEAT 0");
+    cmd("HEARTBEAT x");
+    cmd("HEARTBEAT 5000 1");
+    cmd("HEARTBEAT");
+    if (!strstr(log_buf, "ERR;cmd=HEARTBEAT;reason=args|ERR;cmd=HEARTBEAT;reason=args|ERR;cmd=HEARTBEAT;reason=args|"
+                         "ERR;cmd=HEARTBEAT;reason=args|ERR;cmd=HEARTBEAT;reason=args|HEARTBEAT;ms=10000|"))
+        fail("hb args", "%s", log_buf);
+    n++;
+    reset(); /* host present (bytes every pass): a 30 s run is never stopped */
+    cmd("SOLRUN 300 150 100");
+    for (int i = 0; i < 310 && ctl_run_active(); i++) run_ms(100);
+    if (strstr(log_buf, "FAILSAFE") || !done_count) fail("hb alive", "%s", log_buf);
+    n++;
+    reset(); /* idle and silent: nothing happens */
+    auto_hb = 0;
+    run_ms(30000);
+    if (strstr(log_buf, "FAILSAFE") || strstr(log_buf, "STOPPED")) fail("hb idle", "%s", log_buf);
+    n++;
+    reset(); /* a manual closure is active too (it ends itself first: 498 < hb) */
+    auto_hb = 0;
+    cmd("HEARTBEAT 2000");
+    cmd("CLOSE");
+    run_ms(3000);
+    if (strstr(log_buf, "FAILSAFE") || closer_state) fail("hb close", "%s", log_buf);
+    n++;
+
+    /* host link: USB unconfigured or DTR dropped while active -> stop, queued lines discarded */
+    reset();
+    ctl_link(1, 1);
+    cmd("SOLRUN 300 150 10");
+    run_ms(20);
+    ctl_link(0, 1);
+    loop_pass();
+    expect_failsafe("usb", "usb");
+    n++;
+    reset();
+    ctl_link(1, 1);
+    cmd("CLICKCH b1 gnd act");
+    cmd("CLICKRUN 100 40 10");
+    run_ms(20);
+    if (!closer_state) fail("port", "not closed");
+    log_buf[0] = 0;
+    feed("CLICKRUN 100 40 10\r\nPULSE 10\r\nCLO"); /* queued and partial lines the closed port left behind */
+    ctl_link(1, 0);
+    run_ms(5);
+    feed("SE\r\n"); /* rest of the partial line: dropped */
+    run_ms(5);
+    expect_failsafe("port", "port");
+    if (strstr(log_buf, "RUN;") || cl_n != 1 || closer_state) fail("port flush", "closures %d: %s", cl_n, log_buf);
+    ctl_link(1, 1); /* the host comes back: the first line runs */
+    log_buf[0] = 0;
+    cmd("CLOSERLIM");
+    if (!strstr(log_buf, "CLOSERLIM;profile=switch")) fail("port reopen", "%s", log_buf);
+    n++;
+    reset(); /* idle link drops: no stop line, EM OUT off at once */
+    ctl_link(1, 1);
+    cmd("EMOUT FWD");
+    log_buf[0] = 0;
+    ctl_link(1, 0);
+    loop_pass();
+    if (strstr(log_buf, "STOPPED") || strstr(log_buf, "FAILSAFE") || any_pin()) fail("link idle", "em %d log %s", pin_em1, log_buf);
+    n++;
+    reset(); /* STOPPED is retried until it goes out; ERR first */
+    ctl_link(1, 1);
+    cmd("SOLRUN 300 150 10");
+    run_ms(20);
+    ack_fail = 3;
+    ctl_link(0, 0);
+    for (int i = 0; i < 5; i++) loop_pass();
+    expect_failsafe("usb retry", "usb");
+    n++;
+
+    /* DUT: configured during the run and gone -> stop; never there -> flag 3 run goes on */
+    reset();
+    dut_ready = 1;
+    cmd("SOLRUN 300 150 10");
+    run_ms(400);
+    dut_ready = 0;
+    run_ms(1);
+    expect_failsafe("dut", "dut");
+    dut_ready = 1;
+    n++;
+    reset();
+    dut_ready = 0;
+    cmd("SOLRUN 50 10 5");
+    run_ms(400);
+    if (strstr(log_buf, "FAILSAFE") || !done_count) fail("dut absent", "%s", log_buf);
+    dut_ready = 1;
+    n++;
+
+    /* guard trip during a run -> stop (the guard cut the output; the run must not go on) */
+    reset();
+    cmd("SOLRUN 300 150 10");
+    run_ms(20);
+    if (!pin_sol) fail("guard stop", "no pulse");
+    advance_ms(200); /* stalled loop: the guard cuts at 152 ms */
+    loop_pass(); /* sees the trip: stops */
+    loop_pass(); /* reports it */
+    expect_failsafe("guard stop", "guard");
+    run_ms(1000);
+    if (pin_sol || ctl_run_active()) fail("guard stop", "pulsed again");
+    n++;
+    reset(); /* EMOUT alone ending at the 500 ms guard is not a fail-safe stop */
+    cmd("EMOUT FWD");
+    run_ms(700);
+    if (strstr(log_buf, "FAILSAFE") || any_pin()) fail("guard em", "%s", log_buf);
+    n++;
+
+    /* manual closure ended by the guard (review of 8279969): the loop stalls
+     * after CLOSE / PULSE until the cutoff opens the pin. When it resumes,
+     * the release has come due as well; the trip is still a FAILSAFE stop
+     * (reported once), whichever ends the closure in ctl.c: the release,
+     * OPEN or STOP. */
+    for (int how = 0; how < 4; how++) {
+        reset();
+        if (how == 1) cmd("CLOSERLIM HALL");
+        cmd(how == 1 ? "PULSE 20" : "CLOSE");
+        if (!closer_state) fail("manual guard", "not closed");
+        advance_ms(how == 1 ? 30 : 600); /* stalled: the guard opens at hold + 2 ms */
+        if (closer_state || !guard_trips) fail("manual guard", "guard did not open");
+        log_buf[0] = 0;
+        if (how == 2) cmd("OPEN");
+        else if (how == 3) feed("STOP\r\n");
+        loop_pass();
+        loop_pass();
+        loop_pass();
+        expect_failsafe(how == 0 ? "manual guard close" : how == 1 ? "manual guard hall" : how == 2 ? "manual guard open" : "manual guard stop",
+                        "guard");
+        run_ms(100);
+        const char *f = strstr(log_buf, "FAILSAFE");
+        if (!f || strstr(f + 1, "FAILSAFE")) fail("manual guard", "reported %s: %s", f ? "twice" : "never", log_buf);
+        n++;
+    }
+    reset(); /* a manual closure that ends on time: no trip, no stop */
+    cmd("PULSE 100");
+    run_ms(300);
+    if (strstr(log_buf, "FAILSAFE") || guard_trips || closer_state) fail("manual on time", "%s", log_buf);
+    n++;
+
+    /* EMOUT: exactly one token; junk after it never arms the bridge */
+    reset();
+    static const char *const em_bad[] = {"EMOUT FWD x", "EMOUT REV 1", "EMOUT FWD FWD", "EMOUT OFF now", "EMOUT", "EMOUT fwd"};
+    for (unsigned i = 0; i < sizeof em_bad / sizeof *em_bad; i++) {
+        log_buf[0] = 0;
+        cmd(em_bad[i]);
+        if (!strstr(log_buf, "ERR;cmd=EMOUT;reason=args|") || any_pin() || guard_cut_at)
+            fail("emout args", "%s -> %s (em %d/%d)", em_bad[i], log_buf, pin_em1, pin_em2);
+        n++;
+    }
+    log_buf[0] = 0;
+    cmd("EMOUT REV");
+    if (!pin_em2 || pin_em1 || !strstr(log_buf, "EMOUT;state=REV|")) fail("emout rev", "%s", log_buf);
+    cmd("EMOUT OFF");
+    if (any_pin()) fail("emout off", "em %d/%d", pin_em1, pin_em2);
+    n++;
+
+    /* port closed and reopened within one main-loop pass (review of
+     * 8279969): DTR falls and rises again before ctl_link samples it, so
+     * both samples read 1. The close is latched in the USB interrupt
+     * (cmdq_port_closed): the run stops (FAILSAFE port, STOPPED), lines of
+     * the closed session (queued, partial, a STOP) never run, the reopened
+     * session's lines run after STOPPED. */
+    reset();
+    ctl_link(1, 1);
+    cmd("CLICKCH b1 gnd act");
+    cmd("CLICKRUN 100 40 10");
+    run_ms(20);
+    if (!closer_state) fail("port blip", "not closed");
+    log_buf[0] = 0;
+    feed("CLICKRUN 100 40 10\r\nPULSE 10\r\nCLO" PORT_CLOSE "STATUS\r\n");
+    loop_pass();
+    loop_pass();
+    loop_pass();
+    expect_failsafe("port blip", "port");
+    if (!strstr(log_buf, "ERR;cmd=FAILSAFE;reason=port|STOPPED|STATE|") || strstr(log_buf, "RUN;") || strstr(log_buf, "busy") ||
+        strstr(log_buf, "PULSE") || cl_n != 1)
+        fail("port blip", "closures %d: %s", cl_n, log_buf);
+    n++;
+    /* the close at every point of one command step where the USB IRQ can
+     * run (and raised inside each critical section): a line already popped
+     * before it may run, nothing queued before it runs after it, the run is
+     * stopped and the new session's STATUS answers after STOPPED */
+    for (int mode = 0; mode < 2; mode++) {
+        for (int pt = 0; pt < 4; pt++) {
+            reset();
+            ctl_link(1, 1);
+            cmd("SOLRUN 300 150 10");
+            run_ms(20);
+            log_buf[0] = 0;
+            feed("SOLRUN 300 150 10\r\nEMOUT FWD\r\n");
+            isr_bytes = PORT_CLOSE "STATUS\r\n";
+            isr_mode = mode ? ISR_IN_CRITICAL : ISR_AT_POINT;
+            isr_point = pt;
+            isr_save_n = pt + 1;
+            for (int i = 0; i < 6; i++) loop_pass();
+            if (isr_bytes) continue; /* this critical section does not exist in this path */
+            const char *f = strstr(log_buf, "ERR;cmd=FAILSAFE;reason=port|STOPPED|");
+            if (!f || strstr(f, "RUN;") || strstr(f, "EMOUT;") || !strstr(f, "STATE|") || ctl_run_active() || any_pin())
+                fail("port blip point", "mode %d point %d: %s", mode, pt, log_buf);
+            n++;
+        }
+    }
+    reset(); /* idle: no stop lines, EM OUT off at once, nothing queued before it runs */
+    ctl_link(1, 1);
+    cmd("EMOUT FWD");
+    log_buf[0] = 0;
+    feed("EMOUT FWD\r\n" PORT_CLOSE "STATUS\r\n");
+    loop_pass();
+    loop_pass();
+    if (strstr(log_buf, "STOPPED") || strstr(log_buf, "FAILSAFE") || strstr(log_buf, "EMOUT;") || any_pin() ||
+        !strstr(log_buf, "STATE|"))
+        fail("port blip idle", "em %d log %s", pin_em1, log_buf);
+    n++;
+    reset(); /* a USB reset between two passes: reason usb */
+    ctl_link(1, 1);
+    cmd("SOLRUN 300 150 10");
+    run_ms(20);
+    log_buf[0] = 0;
+    feed(USB_RESET);
+    loop_pass();
+    loop_pass();
+    expect_failsafe("usb blip", "usb");
+    n++;
+    reset(); /* a STOP of the closed session is answered by the fail-safe STOPPED; one after the reopen by its own */
+    ctl_link(1, 1);
+    cmd("SOLRUN 300 150 10");
+    run_ms(20);
+    log_buf[0] = 0;
+    feed("STOP\r\n" PORT_CLOSE);
+    for (int i = 0; i < 4; i++) loop_pass();
+    {
+        const char *st = strstr(log_buf, "ERR;cmd=FAILSAFE;reason=port|STOPPED|");
+        if (!st || strstr(st + 1, "STOPPED|STOPPED") || strstr(log_buf, "STOPPED|ERR")) fail("port blip stop", "%s", log_buf);
+    }
+    reset();
+    ctl_link(1, 1);
+    cmd("SOLRUN 300 150 10");
+    run_ms(20);
+    log_buf[0] = 0;
+    feed(PORT_CLOSE "STOP\r\n");
+    for (int i = 0; i < 4; i++) loop_pass();
+    if (!strstr(log_buf, "ERR;cmd=FAILSAFE;reason=port|STOPPED|STOPPED|")) fail("port blip new stop", "%s", log_buf);
+    n += 2;
+    return n;
+}
+
+/* ------------------------------------------------------------ fuzz: timing arguments (0.11.5)
+ * Random CLOSE / OPEN / PULSE / CLICKRUN / SOLRUN / EMRUN / STIM / CLOSERLIM /
+ * HEARTBEAT lines with hostile numbers (signs, 20 digits, 2^32, 2^63, hex,
+ * suffixes, leading zeros) mixed with valid ones, random time steps and
+ * STOPs. ASan/UBSan catch overflow; the invariants: every closure <= the
+ * active maximum, the duty bound, every RUN within its limits, solenoid on
+ * <= 500 ms, all off after STOP. */
+static const char *fuzz_num(char *b, int n)
+{
+    static const char *const hostile[] = {"0", "1", "-1", "+5", "4294967295", "4294967296", "18446744073709551615",
+                                          "18446744073709551616", "99999999999999999999", "2147483648", "9223372036854775808",
+                                          "00000000000000000001", "0001", "1e3", "0x10", "12abc", "60000", "60001", "498",
+                                          "499", "500", "20", "21", "100000", "100001", ""};
+    switch (rnd(4)) {
+    case 0: return hostile[rnd(sizeof hostile / sizeof *hostile)];
+    case 1: snprintf(b, (size_t)n, "%u", rnd(600)); return b;
+    case 2: snprintf(b, (size_t)n, "%u", 1 + rnd(60000)); return b;
+    default: {
+        int len = 1 + (int)rnd(24);
+        for (int i = 0; i < len && i < n - 1; i++) b[i] = (char)('0' + rnd(10));
+        b[len < n - 1 ? len : n - 1] = 0;
+        return b;
+    }
+    }
+}
+
+static int fuzz_cases(void)
+{
+    static const char *const cmds[] = {"CLOSE", "OPEN", "PULSE", "CLICKRUN", "SOLRUN", "EMRUN", "STIM RAND", "STIM AB",
+                                       "CLOSERLIM", "HEARTBEAT", "STOP", "CLICKCH b1 gnd act", "CLOSERLIM HALL",
+                                       "CLOSERLIM SWITCH", "EMOUT FWD", "EMOUT OFF"};
+    int n = 0;
+    for (int it = 0; it < 300; it++) {
+        reset();
+        cmd("CLICKCH b1 gnd act");
+        for (int k = 0; k < 60; k++) {
+            char line[CMDQ_LINE_MAX], a[4][32];
+            const char *c = cmds[rnd(sizeof cmds / sizeof *cmds)];
+            int na = (int)rnd(7);
+            int len = snprintf(line, sizeof line, "%s", c);
+            for (int i = 0; i < na && len < (int)sizeof line - 1; i++)
+                len += snprintf(line + len, sizeof line - (size_t)len, " %s", fuzz_num(a[i & 3], sizeof a[0]));
+            if (len >= (int)sizeof line - 1) continue; /* over-long lines are cmdq's (dropped) */
+            log_buf[0] = 0;
+            cmd(line);
+            const char *r = strstr(log_buf, "RUN;");
+            if (r && strstr(r, "actuator=")) {
+                uint32_t iv = (uint32_t)atol(strstr(r, "interval_ms=") + 12), du = (uint32_t)atol(strstr(r, "duration_ms=") + 12);
+                if (!iv || iv > CTL_MAX_INTERVAL_MS || !du || du >= iv || du > CTL_CLOSER_MAX_MS)
+                    fail("fuzz", "accepted %s -> %s", line, r);
+            }
+            run_ms(1 + rnd(rnd(8) ? 50 : 900));
+            if (closer_max_on > ms_to_ticks(CTL_CLOSER_MAX_MS) + ms_to_ticks(1) / 10u)
+                fail("fuzz", "closure %.3f ms after %s", tms(closer_max_on), line);
+            if (on_over) fail("fuzz", "output on past its limit after %s", line);
+            n++;
+        }
+        feed("STOP\r\n");
+        loop_pass();
+        loop_pass();
+        if (any_pin() || closer_state || ctl_run_active()) fail("fuzz", "outputs after STOP");
+    }
+    /* each line with a whole HALL session: bound by the HALL limits */
+    for (int it = 0; it < 60; it++) {
+        reset();
+        cmd("CLOSERLIM HALL");
+        cmd("CLICKCH b1 gnd act");
+        for (int k = 0; k < 40; k++) {
+            char line[CMDQ_LINE_MAX], a[3][32];
+            static const char *const hc[] = {"PULSE", "CLOSE", "CLICKRUN", "STIM RAND", "OPEN"};
+            const char *c = hc[rnd(5)];
+            snprintf(line, sizeof line, "%s %s %s %s", c, fuzz_num(a[0], 32), fuzz_num(a[1], 32), fuzz_num(a[2], 32));
+            if (strlen(line) >= CMDQ_LINE_MAX - 1) continue;
+            if (!strcmp(c, "CLOSE") || !strcmp(c, "OPEN")) snprintf(line, sizeof line, "%s", c);
+            cmd(line);
+            run_ms(1 + rnd(400));
+            if (closer_max_on > ms_to_ticks(CTL_HALL_MAX_MS) + ms_to_ticks(1) / 10u)
+                fail("fuzz hall", "closure %.3f ms after %s", tms(closer_max_on), line);
+            n++;
+        }
+        feed("STOP\r\n");
+        loop_pass();
+        duty_bound("fuzz hall", CTL_HALL_MAX_MS, CTL_HALL_DUTY_PCT);
+    }
+    printf("fuzz: %d hostile command lines, closer limits and duty held\n", n);
+    return n;
+}
+
+/* the watchdog window against the slowest normal main-loop pass (iwdg.h) */
+static int iwdg_cases(void)
+{
+    printf("iwdg: timeout %u..%u ms (LSI %u..%u Hz), pass budget %u ms\n", IWDG_MIN_TIMEOUT_MS, IWDG_MAX_TIMEOUT_MS,
+           IWDG_LSI_MIN_HZ, IWDG_LSI_MAX_HZ, IWDG_PASS_BUDGET_MS);
+    if (IWDG_MIN_TIMEOUT_MS < 900 || IWDG_MAX_TIMEOUT_MS > 1200) fail("iwdg", "window moved");
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *g = argc > 1 ? argv[1] : "all";
@@ -1831,6 +2589,10 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "click")) n += click_cases();
     if (all || !strcmp(g, "state")) n += state_cases();
     if (all || !strcmp(g, "stim")) n += stim_cases();
+    if (all || !strcmp(g, "closer")) n += closer_cases();
+    if (all || !strcmp(g, "failsafe")) n += failsafe_cases();
+    if (all || !strcmp(g, "fuzz")) n += fuzz_cases();
+    if (all || !strcmp(g, "iwdg")) n += iwdg_cases();
     printf("test_ctl: %d cases passed (%s)\n", n, g);
     return 0;
 }

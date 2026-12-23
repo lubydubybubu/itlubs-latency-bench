@@ -7,19 +7,36 @@
  *
  * Commands (one per line):
  *   STATUS
- *   CLOSE | OPEN | PULSE <ms>                      the closer (J7 "클릭·키 직결") by hand
+ *   CLOSE | OPEN | PULSE <ms>                      the closer (J7 "클릭·키 직결") by hand (0.11.5: PULSE
+ *                                                  1..max_ms, CLOSE = PULSE max_ms, it opens itself;
+ *                                                  refused during a run (busy), without duty credit
+ *                                                  (ERR;reason=duty;wait_ms=) or while the guard is
+ *                                                  latched (reason=guard); PULSE over max_ms:
+ *                                                  ERR;cmd=PULSE;reason=hold_ms;max_ms=)
+ *   CLOSERLIM [SWITCH | HALL | <max_ms> <duty_pct>]  closer limits for every closer path (0.11.5, ctl.h):
+ *                                                  per-closure maximum and rolling duty; SWITCH
+ *                                                  (boot) 498 ms / 50 %, HALL 20 ms / 10 % (push-pull
+ *                                                  hall output; physical <= 22 ms, guard cutoff; the
+ *                                                  current is qualified first, hardware README 4.4.7),
+ *                                                  duty on physical on-time; custom only tighter
+ *                                                  than SWITCH. Refused during a run or a closure.
+ *                                                  Reply CLOSERLIM;profile=;max_ms=;duty_pct=
+ *   HEARTBEAT [<ms>]                               host silence (no byte) that stops an active run or
+ *                                                  closure, 2000..60000, default 10000 (0.11.5)
  *   SOLRUN <interval_ms> <duration_ms> <count>     sensor jig run (mouse-move-latch): the
  *                                                  solenoid pushes the plate; EMRUN = alias;
  *                                                  commanded duration <= 498 ms (hardware cutoff
  *                                                  duration + 2 ms <= 500 ms, guard.c),
  *                                                  interval <= 60000 ms (0.11.3; as CLICKRUN)
- *   EMOUT FWD | REV | OFF                          EM OUT H-bridge by hand (use unknown)
+ *   EMOUT FWD | REV | OFF                          EM OUT H-bridge by hand (use unknown); exactly one token
  *   CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act]
  *                                                  set up the closer for click/key runs: target
  *                                                  button n / key usage, how the leads sit on the
  *                                                  switch (ctl.h), onset (default sense; matrix
  *                                                  release is always act). Refused during a run.
- *   CLICKRUN <interval_ms> <hold_ms> <count>       click/key run (CLICKCH first). Each cycle:
+ *   CLICKRUN <interval_ms> <hold_ms> <count>       click/key run (CLICKCH first; 0.11.5: hold <= max_ms
+ *                                                  else reason=hold, hold/interval (RAND: mean of the
+ *                                                  ranges) <= duty_pct else reason=duty). Each cycle:
  *                                                  closer on -> SENSE edge to the closed level ->
  *                                                  first report with the target down; closer off
  *                                                  -> edge to the open level -> ... up
@@ -99,8 +116,15 @@
  *   STATE;...   ERR;...                            ERR;cmd=RX;reason=overflow;dropped=<n>
  *                                                  ERR;cmd=GUARD;reason=<pulse|max_on>;trips=<n>
  *                                                  (hardware guard forced the actuators off, guard.c)
+ *                                                  ERR;cmd=FAILSAFE;reason=<heartbeat|usb|port|dut|guard>
+ *                                                  then STOPPED: the board stopped by itself (0.11.5,
+ *                                                  ctl.c): host silent for hb_ms, CDC unconfigured,
+ *                                                  DTR dropped, DUT gone mid-run, guard trip in a run
+ *   STATE;... (0.11.5 appends) ;closer_lim=;closer_max_ms=;closer_duty_pct=;closer_waits=;hb_ms=;
+ *        failsafes=;failsafe=<last reason|none>;reset=<por|pin|bor|sw|iwdg|wwdg|lpwr|other>
  * The CSV part of RES is the existing result row format "index,latency,flag".
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -122,10 +146,13 @@
 #include "usbd_desc.h"
 #include "rngseed.h"
 #include "usbh.h"
+#include "iwdg.h"
 
-#define FW_VERSION "0.11.4"
+#define FW_VERSION "0.11.5"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
+
+static const char *reset_cause = "other"; /* read_reset_cause() at boot */
 
 /* ------------------------------------------------------------ port (ctl.h) */
 /* BASEPRI, never PRIMASK: the guard IRQs stay live (irq.h). port_sol,
@@ -143,10 +170,9 @@ int port_write(const char *s, uint16_t n)
 }
 
 /* ------------------------------------------------------------ closer */
-static uint64_t closer_release_at;
-
-/* Timestamp and pin change back to back with interrupts off. MARKER mirrors
- * every closer command for scope / logic-analyzer checks. */
+/* Timestamp and pin change back to back with interrupts off. The pin and its
+ * MARKER mirror are written by guard.c (guard_closer: pulse cutoff, 500 ms
+ * max-on, latch); every limit (per-closure maximum, duty) is ctl.c's. */
 static uint64_t closer(int on)
 {
     struct event e = {0};
@@ -154,8 +180,7 @@ static uint64_t closer(int on)
     e.level = (uint8_t)on;
     uint32_t m = irq_mask_save();
     e.t = tb_now();
-    HAL_GPIO_WritePin(CTRL_PORT, CTRL_PIN, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
-    port_marker(on); /* guarded like the other actuator outputs (max-on) */
+    guard_closer(on);
     irq_mask_restore(m);
     ev_push(&e);
     return e.t;
@@ -312,12 +337,12 @@ static void dut_poll(uint64_t now)
  * can run after STOPPED. Lines that do not fit are reported as
  * ERR;cmd=RX;reason=overflow. */
 void cmd_rx_byte(uint8_t c) { cmdq_rx_byte(c); } /* USB interrupt context */
+_Static_assert(CMD_CLOSED_PORT == CMDQ_WHY_PORT && CMD_CLOSED_USB == CMDQ_WHY_USB, "close reasons");
+void cmd_port_closed(uint8_t why) { cmdq_port_closed(why); } /* USB interrupt context, same as cmd_rx_byte */
 
 void port_stop_board(void)
 {
-    closer_release_at = 0;
-    closer(0);
-    pr_cancel(); /* STOP discards a POLLRATE capture or dump */
+    pr_cancel(); /* STOP discards a POLLRATE capture or dump (ctl.c opened the closer) */
 }
 
 void port_command(char *cmd, char *a1, char *a2, char *a3)
@@ -331,6 +356,8 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
             if (in->ifc[i].polled) f = &in->ifc[i];
         char per[16], line[CTL_LINE_MAX + 1];
         uint32_t isr_n = usbh_isr_count();
+        struct ctl_safety sf;
+        ctl_safety(&sf);
         struct ctl_state st = {
             .fw = FW_VERSION,
             .tb_hz = TB_HZ,
@@ -358,27 +385,17 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
             .rpt_max_cyc = rpt_cyc_max,
             .rptlog_skipped = rpt_log_skipped,
             .tx_refused = txpace_refused(),
+            .closer_lim = sf.closer_lim,
+            .closer_max_ms = sf.closer_max_ms,
+            .closer_duty_pct = sf.closer_duty_pct,
+            .closer_waits = sf.closer_waits,
+            .hb_ms = sf.hb_ms,
+            .failsafes = sf.failsafes,
+            .failsafe = sf.failsafe,
+            .reset = reset_cause,
         };
         ctl_format_state(line, sizeof line, &st);
         out("%s", line);
-    } else if (!strcmp(cmd, "CLOSE") || !strcmp(cmd, "OPEN") || !strcmp(cmd, "PULSE")) {
-        if (cmd[0] == 'C' && !a1) {
-            closer_release_at = 0;
-            closer(1);
-        } else if (cmd[0] == 'O' && !a1) {
-            closer_release_at = 0;
-            closer(0);
-        } else if (cmd[1] == 'U') {
-            long ms = a1 ? atol(a1) : 0;
-            if (ms <= 0 || ms > 5000) {
-                out("ERR;cmd=PULSE;reason=hold_ms");
-            } else {
-                closer(1);
-                closer_release_at = tb_now() + ms_to_ticks((uint32_t)ms);
-            }
-        } else {
-            out("ERR;cmd=%s;reason=args", cmd);
-        }
     } else if (!strcmp(cmd, "DUTPOLL")) {
         if (a1 && (!strcmp(a1, "FRAME") || !strcmp(a1, "BINTERVAL"))) {
             usbh_set_poll_frame(a1[0] == 'F');
@@ -548,37 +565,152 @@ static void usb_init(void)
     usbh_start(); /* OTG_HS: DUT host from boot */
 }
 
-/* Closer open from the first instruction of main: through reset and boot
- * the CTRL pin is analog (high impedance) and the 100k pulldown on CTRL1
- * (closers sheet) holds TMUX SEL / the photoMOS LED low; here it becomes a
- * driven-low output before anything else runs (clock setup takes
- * milliseconds). gpio_init repeats it. Faults: guard_fault_off (guard.c). */
-static void closer_open_at_boot(void)
+/* Every actuator output and the closer driven low as the first thing the
+ * core does after reset. Reset_Handler (framework startup_stm32h743xx.S)
+ * sets SP and then calls ExitRun0Mode, SystemInit, the .data copy, the .bss
+ * fill, the static constructors and main. The link wraps the first of those
+ * (platformio.ini: -Wl,--wrap=ExitRun0Mode), so this runs before the power
+ * supply setup, SystemInit and the C runtime init.
+ *
+ * Until the supply is ready (PWR_CSR1.ACTVOSRDY) the core is in Run* mode
+ * and RAM must not be written (RM0433 6.4.1), and that includes the stack.
+ * So this is a naked assembly routine, the same in every build type: no
+ * push, no stack and no RAM access, only loads and stores to RCC and GPIO
+ * registers through r0-r2 (caller-saved; Reset_Handler keeps nothing in
+ * them). LR is never touched, and the routine ends in a tail branch, b, to
+ * the real ExitRun0Mode. That function (CMSIS system_stm32h7xx.c, built with
+ * USE_PWR_LDO_SUPPLY from platformio.ini) enables the LDO, waits for
+ * ACTVOSRDY and returns to Reset_Handler through the same LR. Only then do
+ * SystemInit and the .data/.bss init touch RAM. clock_config's
+ * HAL_PWREx_ConfigSupply(PWR_LDO_SUPPLY) later finds the supply locked with
+ * the same setting and returns HAL_OK.
+ *
+ * While NRST is held, and from reset to here (a few instructions at the
+ * 64 MHz HSI), the pins are in their reset state, analog (high impedance),
+ * and only the board pulldowns hold them low (no MCU drive at all):
+ *   CTRL1 (PE8)  100k: TMUX1101 SEL / photoMOS LED off (closer open)
+ *   SOL_IN (PE13) 100k + gate 100k: solenoid MOSFET off
+ *   EM IN1/IN2 (PE9/PE11): DRV8871 internal pulldowns (coast)
+ *   MARKER (PD8): J3 only (a probe input), no load.
+ * Here each becomes a driven-low push-pull output (BSRR reset bits first,
+ * then MODER = 01; OTYPER reset 0 = push-pull). gpio_init in main repeats
+ * it and guard_init hands PE9/11/13 to TIM1. Faults: guard_fault_off
+ * (guard.c). The constants are plain numbers (a naked function takes only
+ * basic asm) and are checked against the CMSIS definitions below. */
+#define BOOT_RCC_AHB4ENR 0x580244E0
+#define BOOT_GPIOD 0x58020C00
+#define BOOT_GPIOE 0x58021000
+#define BOOT_AHB4_EN 0x18            /* GPIODEN | GPIOEEN */
+#define BOOT_E_BSRR_LOW 0x2B000000   /* reset PE8/9/11/13 */
+#define BOOT_E_MODER_CLR 0x0CCF0000  /* MODER8/9/11/13 */
+#define BOOT_E_MODER_OUT 0x04450000  /* 01 for each */
+#define BOOT_D_BSRR_LOW 0x01000000   /* reset PD8 */
+#define BOOT_D_MODER_CLR 0x00030000  /* MODER8 */
+#define BOOT_D_MODER_OUT 0x00010000
+#define BOOT_S_(x) #x
+#define BOOT_S(x) BOOT_S_(x)
+void __real_ExitRun0Mode(void);
+void __wrap_ExitRun0Mode(void) __attribute__((naked, used));
+void __wrap_ExitRun0Mode(void)
 {
-    __HAL_RCC_GPIOE_CLK_ENABLE();
-    gpio_out(CTRL_PORT, CTRL_PIN);
+    __asm__ volatile("ldr   r0, =" BOOT_S(BOOT_RCC_AHB4ENR) "\n" /* RCC->AHB4ENR */
+                     "ldr   r1, [r0]        \n"
+                     "orr   r1, r1, #" BOOT_S(BOOT_AHB4_EN) "\n" /* GPIODEN | GPIOEEN */
+                     "str   r1, [r0]        \n"
+                     "ldr   r1, [r0]        \n" /* read back: clock on before the first port access */
+                     "dsb                   \n"
+                     "ldr   r0, =" BOOT_S(BOOT_GPIOE) "\n" /* GPIOE */
+                     "ldr   r1, =" BOOT_S(BOOT_E_BSRR_LOW) "\n"
+                     "str   r1, [r0, #0x18] \n" /* BSRR: PE8/9/11/13 low */
+                     "ldr   r1, [r0]        \n" /* MODER */
+                     "ldr   r2, =" BOOT_S(BOOT_E_MODER_CLR) "\n"
+                     "bic   r1, r1, r2      \n"
+                     "ldr   r2, =" BOOT_S(BOOT_E_MODER_OUT) "\n"
+                     "orr   r1, r1, r2      \n"
+                     "str   r1, [r0]        \n"
+                     "ldr   r0, =" BOOT_S(BOOT_GPIOD) "\n" /* GPIOD */
+                     "ldr   r1, =" BOOT_S(BOOT_D_BSRR_LOW) "\n"
+                     "str   r1, [r0, #0x18] \n" /* BSRR: PD8 low */
+                     "ldr   r1, [r0]        \n" /* MODER */
+                     "bic   r1, r1, #" BOOT_S(BOOT_D_MODER_CLR) "\n"
+                     "orr   r1, r1, #" BOOT_S(BOOT_D_MODER_OUT) "\n"
+                     "str   r1, [r0]        \n"
+                     "dsb                   \n"
+                     "b     __real_ExitRun0Mode \n" /* LR unchanged: returns to Reset_Handler */
+                     ".ltorg                \n");
 }
+_Static_assert(CTRL_PIN == GPIO_PIN_8 && EM_IN1_PIN == GPIO_PIN_9 && EM_IN2_PIN == GPIO_PIN_11 && SOL_IN_PIN == GPIO_PIN_13 &&
+                   MARKER_PIN == GPIO_PIN_8,
+               "boot output-low masks assume PE8/9/11/13 and PD8 (board.h)");
+_Static_assert(RCC_BASE + offsetof(RCC_TypeDef, AHB4ENR) == BOOT_RCC_AHB4ENR && GPIOD_BASE == BOOT_GPIOD && GPIOE_BASE == BOOT_GPIOE &&
+                   offsetof(GPIO_TypeDef, BSRR) == 0x18u && offsetof(GPIO_TypeDef, MODER) == 0u &&
+                   (RCC_AHB4ENR_GPIODEN | RCC_AHB4ENR_GPIOEEN) == BOOT_AHB4_EN,
+               "boot asm: register addresses");
+_Static_assert(((uint32_t)(CTRL_PIN | EM_IN1_PIN | EM_IN2_PIN | SOL_IN_PIN) << 16) == BOOT_E_BSRR_LOW &&
+                   ((uint32_t)MARKER_PIN << 16) == BOOT_D_BSRR_LOW &&
+                   ((3u << 16) | (3u << 18) | (3u << 22) | (3u << 26)) == BOOT_E_MODER_CLR &&
+                   ((1u << 16) | (1u << 18) | (1u << 22) | (1u << 26)) == BOOT_E_MODER_OUT && (3u << 16) == BOOT_D_MODER_CLR &&
+                   (1u << 16) == BOOT_D_MODER_OUT,
+               "boot asm: pin masks");
+
+/* Reset cause (RCC_RSR), read once at boot and cleared: STATE reset=. A
+ * fault halts with the outputs off (guard.c) and the IWDG resets it: iwdg. */
+static void read_reset_cause(void)
+{
+    uint32_t r = RCC->RSR;
+    reset_cause = (r & RCC_RSR_IWDG1RSTF)   ? "iwdg"
+                  : (r & RCC_RSR_WWDG1RSTF) ? "wwdg"
+                  : (r & RCC_RSR_LPWRRSTF)  ? "lpwr"
+                  : (r & RCC_RSR_SFTRSTF)   ? "sw"
+                  : (r & RCC_RSR_PORRSTF)   ? "por"
+                  : (r & RCC_RSR_BORRSTF)   ? "bor"
+                  : (r & RCC_RSR_PINRSTF)   ? "pin"
+                                            : "other";
+    RCC->RSR |= RCC_RSR_RMVF;
+}
+
+/* Independent watchdog (IWDG1, LSI 32 kHz, iwdg.h): refreshed once per
+ * main-loop pass. A pass normally takes microseconds and at most a few tens
+ * of ms (TXPACE_PASS_MS CDC budget, RNG seed retries); the window is
+ * >= IWDG_MIN_TIMEOUT_MS at the fastest LSI. A hung loop or a halted fault
+ * handler (outputs already off) resets the board. Frozen while the core is
+ * halted by a debugger (DBGMCU), so stepping does not reset it. */
+static void iwdg_start(void)
+{
+    DBGMCU->APB4FZ1 |= DBGMCU_APB4FZ1_DBG_IWDG1;
+    IWDG1->KR = 0xCCCCu; /* start (LSI turns on) */
+    IWDG1->KR = 0x5555u; /* unlock PR / RLR */
+    IWDG1->PR = IWDG_PR_VALUE;
+    IWDG1->RLR = IWDG_RELOAD;
+    uint32_t t0 = HAL_GetTick();
+    while (IWDG1->SR && HAL_GetTick() - t0 < 50u) {
+    }
+    IWDG1->KR = 0xAAAAu;
+}
+static inline void iwdg_kick(void) { IWDG1->KR = 0xAAAAu; }
 
 int main(void)
 {
-    closer_open_at_boot();
+    /* outputs already low: __wrap_ExitRun0Mode, before the C runtime init */
+    read_reset_cause();
     SCB_EnableICache();
     HAL_Init();
     clock_config();
     gpio_init();
     tb_init();
     guard_init();
+    ctl_reset(); /* closer limits SWITCH, heartbeat CTL_HB_MS, fail-safe state */
     usb_init();
     guard_audit(); /* every IRQ is configured now */
+    iwdg_start();
 
     for (;;) {
         uint64_t now = tb_now();
+        iwdg_kick();
         txpace_pass();
+        /* host link first: an unplug, suspend or closed port stops before any queued line runs */
+        ctl_link(usbd_ctl.dev_state == USBD_STATE_CONFIGURED, cdc_dtr());
         ctl_commands(); /* STOP (all actuators off, then STOPPED) or one command line */
-        if (closer_release_at && now >= closer_release_at) {
-            closer_release_at = 0;
-            closer(0);
-        }
         dut_poll(now);
         /* edges and DUT reports up to now in timestamp order, then the run
          * timing (loop.c: no window times out with its match still queued;

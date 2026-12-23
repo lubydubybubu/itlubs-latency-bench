@@ -16,7 +16,7 @@ void port_sol(int on);             /* solenoid gate command SOL_IN (PE13) */
 void port_em(int in1, int in2);    /* DRV8871 IN1/IN2 (EM OUT H-bridge) */
 void port_marker(int on);          /* MARKER mirror output */
 int port_write(const char *s, uint16_t n); /* CONTROL CDC; 0 = sent */
-void port_stop_board(void);        /* open the closer (main.c) */
+void port_stop_board(void);        /* STOP side effects outside ctl.c (POLLRATE discard, main.c) */
 void port_command(char *cmd, char *a1, char *a2, char *a3); /* every other command */
 /* Hardware safety (guard.c on the target): arms the cutoff for the drive
  * that follows: the TIM1 run a SOL/EM drive starts ends `us` microseconds
@@ -30,12 +30,74 @@ void port_guard_pulse(uint32_t us);
 #define CTL_MAX_ON_MS 500u     /* absolute limit for any continuous on period */
 #define CTL_MAX_INTERVAL_MS 60000u /* SOLRUN / CLICKRUN interval limit (plans are 32-bit us) */
 #define CTL_MIN_OFF_US 1000u   /* every solenoid off gap, whatever the plan says */
+/* Guard state for ctl.c (guard.c on the target): trips so far (pulse + max_on,
+ * a new trip during a run or a manual drive is a FAILSAFE stop), and the latch
+ * (nonzero: every drive is refused; ctl.c refuses the commands up front). */
+uint32_t port_guard_trips(void);
+uint32_t port_guard_latched(void);
 uint64_t tb_now(void);
 void ev_push(const struct event *e);
 int port_dut_ready(void);          /* DUT enumerated and its HID endpoints polled */
 /* The closer (CTRL1, J7 "클릭·키 직결") on/off; returns the command timestamp
- * (taken with the pin write in one critical section, like the solenoid gate). */
+ * (taken with the pin write in one critical section, like the solenoid gate).
+ * The pin is written by guard.c (ISR-guarded like MARKER since 0.11.5: the
+ * pulse cutoff armed by port_guard_pulse and the 500 ms max-on open it). */
 uint64_t port_closer(int on);
+
+/* ---- closer limits (0.11.5, ctl.c) ----
+ * Every path that closes the closer (CLOSE, PULSE, CLICKRUN fixed/RAND/AB/ABX)
+ * goes through one limiter. Two kinds of limit:
+ *   commanded  the closure ctl.c asks for: hold <= max_ms (the closer opens
+ *              itself at that time; commands asking for more are refused);
+ *   physical   how long the pin can actually stay closed: until the guard
+ *              pulse cutoff (TIM6, armed before the pin goes on) at
+ *              hold + CTL_GUARD_MARGIN_MS, i.e. at most max_ms + 2 ms
+ *              (+ CTL_CLOSER_CUT_SLACK_US: the 10 us timer tick and ISR entry),
+ *              whatever the main loop does. A closure the cutoff ends is a
+ *              guard trip and a FAILSAFE stop.
+ * Rolling duty: an on-time credit (signed) refills at duty x elapsed time and
+ * is charged the actual physical on-time of each closure (from its close
+ * timestamp to its open timestamp or the cutoff, whichever is first). It is
+ * never forgiven: a late open leaves the credit lower (or in debt). A closure
+ * starts only when the credit covers its worst-case physical on-time
+ * (hold + margin + slack), and the credit holds at most one worst-case
+ * maximum closure. So over any window W the closer is physically closed at
+ * most (max_ms + 2 ms + slack) + duty x W, late polls included.
+ * Profiles (CLOSERLIM):
+ *   SWITCH (boot default): 498 ms, 50 %  mechanical switch / matrix nodes
+ *                                        (physical <= 500 ms, the guard max-on)
+ *   HALL:                   20 ms, 10 %  a push-pull (hall sensor) output forced
+ *                                        through R76 18 ohm (hardware/README 4.4.7);
+ *                                        physical <= 22 ms (TIM6)
+ *   custom <max_ms> <duty_pct>: only tighter than SWITCH (max <= 498, duty <= 50).
+ * There is no override above SWITCH: the 500 ms guard bounds it anyway. The
+ * limits are time limits only: they never make a current through the
+ * TMUX1101 or R76 acceptable (4.4.7 qualifies the current before energizing). */
+#define CTL_CLOSER_MAX_MS (CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS) /* 498 */
+#define CTL_CLOSER_DUTY_PCT 50u
+#define CTL_HALL_MAX_MS 20u
+#define CTL_HALL_DUTY_PCT 10u
+#define CTL_CLOSER_CUT_SLACK_US 20u /* cutoff timer rounding (10 us tick) + ISR entry, budgeted per closure */
+/* Host heartbeat: while a run, a closure or EM OUT is active and no line
+ * (any command, STATUS included) arrives for this long, ctl.c stops with
+ * ERR;cmd=FAILSAFE;reason=heartbeat. HEARTBEAT <ms> sets it (2000..60000);
+ * both pages send STATUS every 1-2 s. */
+#define CTL_HB_MS 10000u
+#define CTL_HB_MIN_MS 2000u
+#define CTL_HB_MAX_MS 60000u
+/* Host link, every main-loop pass (main.c): usb_up = CONTROL CDC configured
+ * (not suspended, not reset), dtr = the host's DTR (port open). A drop of
+ * either (up 1 -> 0, dtr 1 -> 0) while anything is active stops with
+ * ERR;cmd=FAILSAFE;reason=usb|port. */
+void ctl_link(int usb_up, int dtr);
+/* STATE fields of the safety state (appended to STATE by main.c) */
+struct ctl_safety {
+    const char *closer_lim;    /* switch | hall | custom */
+    unsigned long closer_max_ms, closer_duty_pct, closer_waits;
+    unsigned long hb_ms, failsafes;
+    const char *failsafe;      /* last FAILSAFE reason, none */
+};
+void ctl_safety(struct ctl_safety *s);
 /* 32-bit seed for a randomized run (STIM, stim.h): the STM32H7 hardware RNG;
  * *hw = 0 when it failed and the seed was mixed from TIM2 and the UID. */
 uint32_t port_rng_seed(int *hw);
@@ -58,8 +120,8 @@ struct click_cfg {
 
 /* ---- core ---- */
 /* out(): one text line, at most CTL_LINE_MAX characters before the CR LF
- * (the CDC transmit buffer is 512 bytes, usbd_cdc_if.c); longer is cut. */
-#define CTL_LINE_MAX 509
+ * (the CDC transmit buffer is 768 bytes since 0.11.5, usbd_cdc_if.c); longer is cut. */
+#define CTL_LINE_MAX 765
 int out(const char *fmt, ...);
 
 /* STATUS reply (main.c fills it; formatted here so the host test sees the
@@ -78,6 +140,11 @@ struct ctl_state {
     const char *report_period_us;
     unsigned long pid_odd, q_max, isr_max_cyc, isr_mean_cyc, rpt_max_cyc, rptlog_skipped;
     unsigned long tx_refused; /* lines not sent: the pass's CDC wait budget was spent (txpace.h) */
+    /* 0.11.5: closer limits, heartbeat, fail-safe stops, reset cause */
+    const char *closer_lim;
+    unsigned long closer_max_ms, closer_duty_pct, closer_waits, hb_ms, failsafes;
+    const char *failsafe;
+    const char *reset;        /* por | pin | bor | sw | iwdg | wwdg | lpwr | other */
 };
 /* STATE;... into buf (n >= CTL_LINE_MAX + 1); returns its length */
 int ctl_format_state(char *buf, unsigned n, const struct ctl_state *s);
@@ -103,4 +170,4 @@ void ctl_report(const struct dut_report *r);
 void ctl_dut_lost(uint64_t t); /* a report was lost (ring overflow, transfer error) */
 void ctl_dut_reset(void);      /* device attached/detached: forget its last state */
 int ctl_run_active(void);
-void ctl_reset(void);                  /* host test only */
+void ctl_reset(void);                  /* boot (main.c, after guard_init) and host test: limits, fail-safe state */

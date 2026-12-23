@@ -18,7 +18,7 @@ STIM ABX <block> <iv_min_ms> <iv_max_ms> <hold_min_ms> <hold_max_ms> [seed]
 ```
 
 - `STIM`은 **다음 `CLICKRUN` / `SOLRUN` 한 번**에만 적용됩니다(일회성). 그 실행이 시작되면 다시 고정으로 돌아가고, `STOP`도 무장을 풉니다. 실행 중에는 `ERR;cmd=STIM;reason=busy`. 그래서 `STIM`을 모르는 페이지는 언제나 기존 고정 동작을 받습니다.
-- `CLICKRUN` / `SOLRUN`의 형식과 검사는 그대로이고, 0.11.3부터 `SOLRUN`도 `CLICKRUN`처럼 간격 60000 ms 이하만 받습니다(그보다 길면 `ERR;cmd=SOLRUN;reason=args`. 계획을 32비트 µs로 다루므로 그 이상은 표현할 수 없고, 페이지도 60000까지만 보냅니다). `RAND`에서는 두 명령의 `interval`/`hold`는 검사만 하고 타이밍에는 쓰지 않습니다(`RUN` 줄에 그대로 찍힘). `AB`/`ABX`에서는 그 값이 A 블록의 고정 패턴이고, 이때 유지 시간은 498 ms 이하여야 합니다(`ERR;cmd=CLICKRUN|SOLRUN;reason=hold`).
+- `CLICKRUN` / `SOLRUN`의 형식과 검사는 그대로이고, 0.11.3부터 `SOLRUN`도 `CLICKRUN`처럼 간격 60000 ms 이하만 받습니다(그보다 길면 `ERR;cmd=SOLRUN;reason=args`. 계획을 32비트 µs로 다루므로 그 이상은 표현할 수 없고, 페이지도 60000까지만 보냅니다). `RAND`에서는 두 명령의 `interval`/`hold`는 검사만 하고 타이밍에는 쓰지 않습니다(`RUN` 줄에 그대로 찍힘). `AB`/`ABX`에서는 그 값이 A 블록의 고정 패턴이고, 이때 유지 시간은 498 ms 이하여야 합니다(`ERR;cmd=CLICKRUN|SOLRUN;reason=hold`). 0.11.5부터 `CLICKRUN`은 클로저 한계(`CLOSERLIM`, `hardware/README.md` 4.1)도 봅니다: 고정 hold와 STIM의 `hold_max`가 1회 최대 이하(넘으면 `reason=hold`), 고정 패턴의 hold/interval과 RAND 범위의 평균 듀티 (hold_min + hold_max)/(iv_min + iv_max)가 듀티 한계 이하(넘으면 `reason=duty`, AB/ABX는 둘 다). 실행 중 무작위 hold가 몰려 이동 듀티 크레딧이 모자라면 그 회차의 시작만 늦춥니다(`RES`의 `dt_us`에 보이고 `STATE closer_waits`가 셈). 평균이 한계 안이면 드뭅니다.
 - **RAND**: 주기마다 간격 `U[iv_min, iv_max]`, 유지 `U[hold_min, hold_max]`(둘 다 µs 단위로 뽑음), 위상 `U[0, 999] µs`. 다음 주기의 시작 = 이번 시작 + 간격 + 위상.
 - **AB**: `block` 주기씩의 블록을 두 개씩 묶어 **쌍**으로 돌립니다. 블록 `2p`와 `2p+1`이 쌍 `p`이고, 그 안에 A 하나와 B 하나가 **쌍마다 무작위 순서**(실행 RNG에서 뽑음)로 들어갑니다. A = 실행 명령의 간격·유지 + 주기마다 0–999 µs 위상(밀리초 단위 패턴은 그대로, USB 프레임과의 위상 고정만 없앰). B = RAND. 패턴 감지 확인의 기본 모드입니다. 순서를 무작위로 하는 이유는 아래 판정 통계(쌍 단위 무작위화 검정)입니다.
 - **ABX**: AB와 같지만 A가 **정확한 기존 패턴**(위상 0)입니다. A가 USB 폴링과 위상 고정될 수 있어 A/B 차이가 감지 때문인지 위상 고정 때문인지 구분할 수 없습니다(아래 시뮬레이션). 참고용입니다.
@@ -31,7 +31,7 @@ STIM ABX <block> <iv_min_ms> <iv_max_ms> <hold_min_ms> <hold_max_ms> [seed]
 
 | 값 | 한계 | 이유 |
 |---|---|---|
-| `hold_max_ms` | ≤ 498 | **명령 유지 시간** 한계 = 구동 출력 가드 500 ms − 여유 2 ms. 솔레노이드는 TIM1 하드웨어 차단(매 주기 `hold + 2 ms`로 무장, 최대 500 ms), 클로저는 MARKER 미러가 같은 가드 대상 |
+| `hold_max_ms` | ≤ 498 | **명령 유지 시간** 한계 = 구동 출력 가드 500 ms − 여유 2 ms. 솔레노이드는 TIM1 하드웨어 차단(매 주기 `hold + 2 ms`로 무장, 최대 500 ms), 클로저는 0.11.5부터 핀 자체가 가드 대상(매 닫힘 `hold + 2 ms` ISR 차단) |
 | `hold_min_ms` | 1–498, ≤ `hold_max_ms` | |
 | `iv_min_ms` | ≤ 60000, > `hold_max_ms` (올림) | 모든 주기가 1 ms 이상 꺼져 있음 = 고정 `SOLRUN`이 허용하는 최대 듀티(498/499)를 넘지 않음 |
 | `iv_max_ms` | ≤ 60000, ≥ `iv_min_ms` | `CLICKRUN` / `SOLRUN` 간격 한계. 계획은 32비트 µs라 이 한계에서도 넘치지 않음 |

@@ -44,10 +44,14 @@ int ctl_format_state(char *buf, unsigned n, const struct ctl_state *s)
                     "STATE;fw=itlubs-bench-%s;tb_hz=%lu;ctl=%d;run=%d;drops=%lu;guard_latched=%lu;guard_crit_cyc=%lu;"
                     "dut=%s;dut_vid=%04x;dut_pid=%04x;dut_speed=%s;dut_binterval=%u;dut_period_us=%lu;dut_lost=%lu;dut_resync=%lu"
                     ";dut_hb=%s;dut_report_period_us=%s;dut_pid_odd=%lu;dut_q_max=%lu;usbh_isr_max_cyc=%lu;"
-                    "usbh_isr_mean_cyc=%lu;rpt_max_cyc=%lu;rptlog_skipped=%lu;tx_refused=%lu",
+                    "usbh_isr_mean_cyc=%lu;rpt_max_cyc=%lu;rptlog_skipped=%lu;tx_refused=%lu"
+                    ";closer_lim=%s;closer_max_ms=%lu;closer_duty_pct=%lu;closer_waits=%lu;hb_ms=%lu;failsafes=%lu;"
+                    "failsafe=%s;reset=%s",
                     s->fw, s->tb_hz, s->ctl, s->run, s->drops, s->guard_latched, s->guard_crit_cyc, s->dut, s->vid,
                     s->pid, s->speed, s->binterval, s->period_us, s->lost, s->resync, s->hb, s->report_period_us,
-                    s->pid_odd, s->q_max, s->isr_max_cyc, s->isr_mean_cyc, s->rpt_max_cyc, s->rptlog_skipped, s->tx_refused);
+                    s->pid_odd, s->q_max, s->isr_max_cyc, s->isr_mean_cyc, s->rpt_max_cyc, s->rptlog_skipped, s->tx_refused,
+                    s->closer_lim ? s->closer_lim : "switch", s->closer_max_ms, s->closer_duty_pct, s->closer_waits,
+                    s->hb_ms, s->failsafes, s->failsafe ? s->failsafe : "none", s->reset ? s->reset : "other");
 }
 
 uint64_t ms_to_ticks(uint32_t ms) { return (uint64_t)ms * (TB_HZ / 1000u); }
@@ -85,6 +89,7 @@ static struct {
     struct stim_cycle cyc;
     uint64_t t_on_prev, dt;
     int have_dt, seed_hw;
+    int planned, duty_wait; /* click: this cycle is planned and waits for closer credit */
 } run;
 
 /* STIM armed for the next CLICKRUN / SOLRUN (one-shot: used and cleared by
@@ -96,6 +101,112 @@ static struct click_cfg cfg;
 
 /* last DUT state seen (all reports, run or not): the condition at window open */
 static struct hid_state dut_last;
+
+static uint64_t us_to_ticks(uint32_t us) { return (uint64_t)us * (TB_HZ / 1000000u); }
+
+/* ------------------------------------------------------------ closer limiter (ctl.h)
+ * credit is on-time in ticks x 100, signed: it refills at duty_pct per
+ * elapsed tick and is charged 100 per tick of physical on-time: from the
+ * close timestamp to the open timestamp, or to the guard cutoff (cut_at) if
+ * that comes first. Nothing saturates it at zero: a closure that stayed on
+ * longer than commanded (a late poll) is paid in full, as debt if need be.
+ * It holds at most one worst-case maximum closure (cl_cap). A closure of
+ * `hold` may start only when credit >= its worst-case physical on-time
+ * (cl_worst: hold + guard margin + cutoff slack) x 100, so the credit never
+ * goes below zero from an admitted closure and over any window W the
+ * physical on-time is <= cl_worst(max) + duty x W. */
+enum { CL_SWITCH, CL_HALL, CL_CUSTOM };
+static const char *const cl_name[] = {"switch", "hall", "custom"};
+static struct {
+    uint8_t prof;
+    uint32_t max_ms, duty;     /* active limits */
+    int64_t credit;            /* as of t; negative = debt */
+    uint64_t t;
+    int on;                    /* closer closed (pin commanded) */
+    uint64_t cut_at;           /* this closure physically ends by then at the latest (guard cutoff + slack) */
+    uint32_t trips0;           /* guard trips when it closed (a trip while closed: FAILSAFE, safety_poll) */
+    int tripped;               /* a closure ended with a guard trip since it closed */
+    uint64_t release_at;       /* manual CLOSE / PULSE: open at this time, 0 = none */
+    uint32_t waits;            /* run closures delayed for credit (STATE closer_waits) */
+} cl;
+
+/* the closure ctl.c commands: never more than the per-closure maximum */
+static uint64_t cl_hold(uint64_t hold)
+{
+    uint64_t lim = ms_to_ticks(cl.max_ms);
+    return hold < lim ? hold : lim;
+}
+
+/* worst-case physical on-time of a closure commanded for hold ticks: the
+ * guard cutoff armed for it (guard_us) plus the cutoff slack */
+static uint64_t cl_worst(uint64_t hold)
+{
+    return us_to_ticks(guard_us(cl_hold(hold))) + us_to_ticks(CTL_CLOSER_CUT_SLACK_US);
+}
+
+static int64_t cl_cap(void) { return (int64_t)cl_worst(ms_to_ticks(cl.max_ms)) * 100; }
+
+static void cl_update(uint64_t now)
+{
+    if (now <= cl.t) return;
+    uint64_t dt = now - cl.t, on = 0;
+    if (cl.on && cl.cut_at > cl.t) on = (now < cl.cut_at ? now : cl.cut_at) - cl.t;
+    cl.t = now;
+    if (dt > ((uint64_t)1 << 40)) dt = (uint64_t)1 << 40; /* ~1.5 h: far beyond any refill, no overflow */
+    if (on > dt) on = dt;
+    int64_t c = cl.credit + (int64_t)(dt * cl.duty) - (int64_t)(on * 100u);
+    cl.credit = c > cl_cap() ? cl_cap() : c;
+}
+
+/* credit covers the worst case of a closure of hold ticks now */
+static int cl_ok(uint64_t now, uint64_t hold)
+{
+    cl_update(now);
+    return cl.credit >= (int64_t)cl_worst(hold) * 100;
+}
+
+/* ms until a closure of hold ticks would be allowed (rounded up) */
+static uint32_t cl_wait_ms(uint64_t hold)
+{
+    int64_t need = (int64_t)cl_worst(hold) * 100, per_ms = (int64_t)(ms_to_ticks(1) * cl.duty);
+    return cl.credit >= need ? 0 : (uint32_t)((need - cl.credit + per_ms - 1) / per_ms);
+}
+
+static void cl_set_limits(uint8_t prof, uint32_t max_ms, uint32_t duty)
+{
+    cl_update(tb_now());
+    cl.prof = prof, cl.max_ms = max_ms, cl.duty = duty;
+    if (cl.credit > cl_cap()) cl.credit = cl_cap();
+}
+
+static void cl_reset(void)
+{
+    memset(&cl, 0, sizeof(cl));
+    cl.prof = CL_SWITCH, cl.max_ms = CTL_CLOSER_MAX_MS, cl.duty = CTL_CLOSER_DUTY_PCT;
+    cl.t = tb_now();
+    cl.credit = cl_cap(); /* boot: a full closure is allowed */
+    cl.trips0 = port_guard_trips();
+}
+
+/* The only closer write in ctl.c: pin, timestamp, credit. A close arms the
+ * guard pulse cutoff (hold + margin, the per-closure maximum at most) first:
+ * that is the physical end of the closure whatever the main loop does. */
+static uint64_t closer_set(int on, uint64_t hold)
+{
+    if (on) port_guard_pulse(guard_us(cl_hold(hold)));
+    uint64_t t = port_closer(on);
+    cl_update(t); /* the time up to t at the old state */
+    if (on) {
+        uint64_t cut = t + cl_worst(hold);
+        if (!cl.on || cut < cl.cut_at) cl.cut_at = cut; /* the cutoff only ever moves earlier */
+        if (!cl.on) cl.trips0 = port_guard_trips();
+    } else if (cl.on && port_guard_trips() != cl.trips0) {
+        cl.tripped = 1; /* the guard ended (or cut into) this closure */
+    }
+    cl.on = on;
+    if (!on) cl.release_at = 0;
+    return t;
+}
 
 static void sol_drive(int on)
 {
@@ -145,8 +256,6 @@ static void actuators_off(void)
 
 static uint64_t t_drive(void) { return run.have_sense ? run.t_sense : run.t_cmd; }
 
-static uint64_t us_to_ticks(uint32_t us) { return (uint64_t)us * (TB_HZ / 1000000u); }
-
 /* Plan the next cycle (stim.h) before its actuator goes on: hold, and the
  * off gap that follows it (interval - hold + phase). Done in 64-bit ticks.
  * The solenoid's commanded limits are enforced here whatever the plan says
@@ -164,6 +273,7 @@ static void cycle_plan(void)
     uint64_t span = us_to_ticks(run.cyc.iv_us) + us_to_ticks(run.cyc.phase_us);
     if (run.kind == RUN_SENSOR && hold > ms_to_ticks(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS))
         hold = ms_to_ticks(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS);
+    if (run.kind == RUN_CLICK && hold > ms_to_ticks(cl.max_ms)) hold = ms_to_ticks(cl.max_ms); /* closer limit */
     run.duration = hold;
     run.gap = span > hold ? span - hold : 0;
     if (run.kind == RUN_SENSOR && run.gap < us_to_ticks(CTL_MIN_OFF_US)) run.gap = us_to_ticks(CTL_MIN_OFF_US);
@@ -299,7 +409,7 @@ static void stim_take(uint32_t interval_ms, uint32_t duration_ms)
 static void run_start(uint32_t interval_ms, uint32_t duration_ms, uint32_t count)
 {
     actuators_off(); /* a run restarted mid-pulse must not leave the solenoid on */
-    if (run.closer_on) port_closer(0);
+    if (cl.on) closer_set(0, 0);
     memset(&run, 0, sizeof(run));
     run.kind = RUN_SENSOR;
     run.interval = ms_to_ticks(interval_ms);
@@ -318,7 +428,7 @@ static const char *const wiring_name[] = {"gnd", "vcc", "matrix"};
 static void click_start(uint32_t interval_ms, uint32_t hold_ms, uint32_t count)
 {
     actuators_off();
-    if (run.closer_on) port_closer(0);
+    if (cl.on) closer_set(0, 0);
     memset(&run, 0, sizeof(run));
     run.kind = RUN_CLICK;
     run.interval = ms_to_ticks(interval_ms);
@@ -346,7 +456,7 @@ static void click_poll(uint64_t now)
     if (run.closer_on) {
         if (now < run.off_at) return;
         if (run.waiting) click_result(); /* press window timed out */
-        run.t_act = port_closer(0);
+        run.t_act = closer_set(0, 0);
         run.closer_on = 0;
         run.off_done = run.t_act;
         /* the release window and the next close run from the actual open,
@@ -358,16 +468,28 @@ static void click_poll(uint64_t now)
         if (run.onset_act) lm_onset(&run.m, run.t_act);
         return;
     }
-    if (now < run.next_on) return;
-    if (run.waiting) click_result(); /* release window timed out */
-    if (run.index >= run.count) {
-        run_done();
+    if (!run.planned) {
+        if (now < run.next_on) return;
+        if (run.waiting) click_result(); /* release window timed out */
+        if (run.index >= run.count) {
+            run_done();
+            return;
+        }
+        if (run.index > 0 && now < run.off_done + run.gap) return;
+        run.index++;
+        cycle_plan(); /* this cycle's hold and the gap after it (planned once) */
+        run.planned = 1;
+    }
+    /* rolling duty limit: wait until the closer credit covers this hold
+     * (the command checks keep the mean duty inside it, so this only
+     * stretches an off gap after a run of long random holds) */
+    if (!cl_ok(now, run.duration)) {
+        if (!run.duty_wait) cl.waits++;
+        run.duty_wait = 1;
         return;
     }
-    if (run.index > 0 && now < run.off_done + run.gap) return;
-    run.index++;
-    cycle_plan(); /* this cycle's hold and the gap after it */
-    run.t_act = port_closer(1);
+    run.planned = run.duty_wait = 0;
+    run.t_act = closer_set(1, run.duration);
     cycle_on(run.t_act);
     run.closer_on = 1;
     run.off_at = run.t_act + run.duration; /* from the actual close */
@@ -385,9 +507,13 @@ static void click_poll(uint64_t now)
  *    one went off, so a late off edge never merges two pulses into one;
  * so the outputs are off whenever DONE or STOPPED is written. The hardware
  * guard (port_guard_pulse, guard.c) bounds the on time independently. */
+static void safety_poll(uint64_t now);
+
 void ctl_poll(uint64_t now)
 {
     if (run.sol_on && now >= run.off_at) sol_drive(0);
+    if (cl.on && cl.release_at && now >= cl.release_at) closer_set(0, 0); /* manual CLOSE / PULSE ends */
+    safety_poll(now);
     if (run.kind == RUN_CLICK) {
         click_poll(now);
         return;
@@ -466,11 +592,175 @@ static void ctl_stop(void)
 {
     run.active = 0;
     run.waiting = 0;
-    run.closer_on = 0; /* port_stop_board opens the closer */
+    run.closer_on = 0;
+    run.planned = run.duty_wait = 0;
     memset(&stim_armed, 0, sizeof(stim_armed)); /* STOP also disarms STIM */
     actuators_off();
+    closer_set(0, 0); /* unconditionally, whatever cl.on says */
     port_stop_board();
     stop_ack_pending = 1;
+}
+
+/* ------------------------------------------------------------ fail-safe stops (0.11.5)
+ * A stop the board makes by itself: everything a STOP does (all outputs off,
+ * closer open, run ended, STIM disarmed), then ERR;cmd=FAILSAFE;reason=<why>
+ * followed by STOPPED (both retried until sent, nothing else is executed in
+ * between). Reasons:
+ *   heartbeat  no byte from the host for hb_ms while something was active
+ *   usb        the CONTROL CDC left the configured state (unplug, suspend, reset)
+ *   port       the host dropped DTR (port closed)
+ *   dut        the DUT was configured during the run and went away
+ *   guard      the hardware guard forced the outputs off during a run or closure */
+static struct {
+    uint32_t hb_ms, rx_seen, guard_seen, count;
+    uint64_t hb_t;
+    int up, dtr, report, dut_seen;
+    const char *last;
+} fs;
+
+static int active(void) { return run.active || cl.on; }
+
+static void failsafe(const char *why, int flush)
+{
+    if (flush) cmdq_flush(); /* the host is gone: nothing it queued may run */
+    ctl_stop();
+    fs.last = why;
+    fs.count++;
+    fs.report = 1;
+}
+
+static void safety_poll(uint64_t now)
+{
+    uint32_t rx = cmdq_rx_bytes(), g = port_guard_trips();
+    if (rx != fs.rx_seen) fs.rx_seen = rx, fs.hb_t = now;
+    if (!active()) fs.hb_t = now; /* the timeout counts from when something became active */
+    /* A trip while anything is active, or one that ended a closure which
+     * has been released since (a manual CLOSE / PULSE whose release came due
+     * after the cutoff, OPEN, STOP: cl.on is already 0 here, closer_set
+     * recorded it), stops with FAILSAFE guard. */
+    if (g != fs.guard_seen) {
+        fs.guard_seen = g;
+        if (active() || cl.tripped) {
+            cl.tripped = 0;
+            failsafe("guard", 0);
+            return;
+        }
+    }
+    cl.tripped = 0; /* already reported (the stop that opened it saw the trip) */
+    int dut = port_dut_ready();
+    if (run.active && dut) fs.dut_seen = 1;
+    if (run.active && fs.dut_seen && !dut) {
+        failsafe("dut", 0);
+        return;
+    }
+    if (!run.active) fs.dut_seen = 0;
+    if (active() && now - fs.hb_t > ms_to_ticks(fs.hb_ms ? fs.hb_ms : CTL_HB_MS)) failsafe("heartbeat", 0);
+}
+
+/* The host went away (1 = usb, 2 = port). flush: discard the queue here
+ * (a level drop); a latched close (cmdq_port_closed) already cut the queue
+ * at the moment it happened, so lines of a reopened session are kept. */
+static void link_lost(int drop, int flush)
+{
+    if (active()) {
+        failsafe(drop == 1 ? "usb" : "port", flush);
+    } else {
+        if (flush) cmdq_flush();
+        actuators_off(); /* e.g. EMOUT left on: off now, not at the 500 ms guard */
+    }
+}
+
+void ctl_link(int up, int dtr)
+{
+    int drop = (fs.up && !up) ? 1 : (fs.dtr && !dtr) ? 2 : 0;
+    fs.up = up, fs.dtr = dtr;
+    if (drop) link_lost(drop, 1);
+}
+
+void ctl_safety(struct ctl_safety *s)
+{
+    s->closer_lim = cl_name[cl.prof];
+    s->closer_max_ms = cl.max_ms;
+    s->closer_duty_pct = cl.duty;
+    s->closer_waits = cl.waits;
+    s->hb_ms = fs.hb_ms;
+    s->failsafes = fs.count;
+    s->failsafe = fs.last ? fs.last : "none";
+}
+
+/* Timing arguments: plain decimal digits only (no sign, no space, no
+ * suffix), at most `max`. atol() took "100abc", "-0", overflowed on
+ * 20-digit input (undefined) and wrapped through long on 32-bit targets. */
+static int arg_u32(const char *a, uint32_t max, uint32_t *v)
+{
+    if (!a || !*a) return -1;
+    uint64_t x = 0;
+    for (const char *p = a; *p; p++) {
+        if (*p < '0' || *p > '9' || p - a >= 10) return -1;
+        x = x * 10u + (uint64_t)(*p - '0');
+    }
+    if (x > max) return -1;
+    *v = (uint32_t)x;
+    return 0;
+}
+
+/* Closer limits a click run (fixed, or the STIM armed for it) must fit:
+ * 0 ok, else the ERR reason. Per-closure: every hold <= max_ms. Duty: the
+ * fixed pattern hold/interval, a random range its mean (hold_min + hold_max)
+ * / (iv_min + iv_max) (uniform draws), AB/ABX both. */
+static const char *click_limits(uint32_t iv, uint32_t du)
+{
+    const struct stim_cfg *c = &stim_armed;
+    int fixed = c->mode == STIM_FIXED, a = c->mode == STIM_AB || c->mode == STIM_ABX;
+    if ((fixed || a) && du > cl.max_ms) return "hold";
+    if (!fixed && c->hold_max_ms > cl.max_ms) return "hold";
+    if ((fixed || a) && (uint64_t)du * 100u > (uint64_t)cl.duty * iv) return "duty";
+    if (!fixed && ((uint64_t)c->hold_min_ms + c->hold_max_ms) * 100u > (uint64_t)cl.duty * ((uint64_t)c->iv_min_ms + c->iv_max_ms))
+        return "duty";
+    return 0;
+}
+
+static void closerlim_reply(void)
+{
+    out("CLOSERLIM;profile=%s;max_ms=%lu;duty_pct=%lu", cl_name[cl.prof], (unsigned long)cl.max_ms, (unsigned long)cl.duty);
+}
+
+/* CLOSE | OPEN | PULSE <ms>: the closer by hand. CLOSE = PULSE <max_ms>
+ * (it opens itself at the per-closure maximum). Refused during a run (STOP
+ * is the way to end one), while the guard latch is set, over the maximum
+ * (reason=hold_ms) or without duty credit (reason=duty;wait_ms=). */
+static void closer_cmd(const char *cmd, const char *a1, const char *a2)
+{
+    uint32_t ms = cl.max_ms;
+    int pulse = cmd[0] == 'P', open = cmd[0] == 'O';
+    if (a2 || (!pulse && a1) || (pulse && !a1)) {
+        out("ERR;cmd=%s;reason=args", cmd);
+        return;
+    }
+    if (pulse && (arg_u32(a1, 0xffffffffu, &ms) || ms == 0 || ms > cl.max_ms)) {
+        out("ERR;cmd=PULSE;reason=hold_ms;max_ms=%lu", (unsigned long)cl.max_ms);
+        return;
+    }
+    if (run.active) {
+        out("ERR;cmd=%s;reason=busy", cmd);
+        return;
+    }
+    if (open) {
+        closer_set(0, 0);
+        return;
+    }
+    if (port_guard_latched()) {
+        out("ERR;cmd=%s;reason=guard", cmd);
+        return;
+    }
+    uint64_t hold = ms_to_ticks(ms);
+    if (cl.on) closer_set(0, 0); /* a new closure never extends the current one */
+    if (!cl_ok(tb_now(), hold)) {
+        out("ERR;cmd=%s;reason=duty;wait_ms=%lu", cmd, (unsigned long)cl_wait_ms(hold));
+        return;
+    }
+    uint64_t t = closer_set(1, hold);
+    cl.release_at = t + hold;
 }
 
 /* "<b<n>|k<usage>>", wiring, onset -> c; -1 if invalid. NULL wiring = gnd,
@@ -525,15 +815,18 @@ static void command(char *s)
     char *a1 = av[0], *a2 = av[1], *a3 = av[2], *a4 = av[3];
     if (!cmd) return;
     /* EMRUN: alias kept for older web pages; the jig is driven by the solenoid */
+    uint32_t iv = 0, du = 0, n = 0;
+    int targs = !arg_u32(a1, CTL_MAX_INTERVAL_MS, &iv) && !arg_u32(a2, CTL_MAX_INTERVAL_MS, &du) &&
+                !arg_u32(a3, 100000u, &n) && iv && du && n && du < iv && !a4;
     if (!strcmp(cmd, "SOLRUN") || !strcmp(cmd, "EMRUN")) {
-        long iv = a1 ? atol(a1) : 0, du = a2 ? atol(a2) : 0, n = a3 ? atol(a3) : 0;
-        if (iv <= 0 || iv > (long)CTL_MAX_INTERVAL_MS || du <= 0 || du >= iv ||
-            du > (long)(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS) || n <= 0 || n > 100000)
+        if (!targs || du > CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS)
             out("ERR;cmd=%s;reason=args", cmd);
-        else if (!stim_base_ok(du))
+        else if (!stim_base_ok((long)du))
             out("ERR;cmd=%s;reason=hold", cmd);
+        else if (port_guard_latched())
+            out("ERR;cmd=%s;reason=guard", cmd);
         else
-            run_start((uint32_t)iv, (uint32_t)du, (uint32_t)n);
+            run_start(iv, du, n);
     } else if (!strcmp(cmd, "CLICKCH")) {
         /* CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act] */
         struct click_cfg c;
@@ -551,15 +844,19 @@ static void command(char *s)
         }
     } else if (!strcmp(cmd, "CLICKRUN")) {
         /* CLICKRUN <interval_ms> <hold_ms> <count>   target and wiring set up by CLICKCH */
-        long iv = a1 ? atol(a1) : 0, du = a2 ? atol(a2) : 0, n = a3 ? atol(a3) : 0;
-        if (iv <= 0 || iv > (long)CTL_MAX_INTERVAL_MS || du <= 0 || du >= iv || n <= 0 || n > 100000 || a4)
+        const char *lim = targs ? click_limits(iv, du) : 0;
+        if (!targs)
             out("ERR;cmd=CLICKRUN;reason=args");
         else if (!cfg.kind)
             out("ERR;cmd=CLICKRUN;reason=unconfigured");
-        else if (!stim_base_ok(du))
+        else if (!stim_base_ok((long)du) || (lim && !strcmp(lim, "hold")))
             out("ERR;cmd=CLICKRUN;reason=hold");
+        else if (lim)
+            out("ERR;cmd=CLICKRUN;reason=duty;duty_pct=%lu;max_ms=%lu", (unsigned long)cl.duty, (unsigned long)cl.max_ms);
+        else if (port_guard_latched())
+            out("ERR;cmd=CLICKRUN;reason=guard");
         else
-            click_start((uint32_t)iv, (uint32_t)du, (uint32_t)n);
+            click_start(iv, du, n);
     } else if (!strcmp(cmd, "STIM")) {
         /* STIM [OFF | FIXED | RAND <iv_min> <iv_max> <hold_min> <hold_max> [seed]
          *       | AB|ABX <block> <iv_min> <iv_max> <hold_min> <hold_max> [seed]]
@@ -575,8 +872,12 @@ static void command(char *s)
         }
     } else if (!strcmp(cmd, "EMOUT")) { /* EM OUT H-bridge, manual (use on the jig unknown) */
         int in1 = a1 && !strcmp(a1, "FWD"), in2 = a1 && !strcmp(a1, "REV");
-        if (!in1 && !in2 && !(a1 && !strcmp(a1, "OFF"))) {
+        if (a2 || (!in1 && !in2 && !(a1 && !strcmp(a1, "OFF")))) { /* exactly one token: nothing arms on junk */
             out("ERR;cmd=EMOUT;reason=args");
+            return;
+        }
+        if ((in1 || in2) && port_guard_latched()) {
+            out("ERR;cmd=EMOUT;reason=guard");
             return;
         }
         /* no commanded width: the hardware cutoff is the max-on limit */
@@ -585,6 +886,31 @@ static void command(char *s)
         port_em(in1, in2);
         port_irq_restore(s);
         out("EMOUT;state=%s", a1);
+    } else if (!strcmp(cmd, "CLOSE") || !strcmp(cmd, "OPEN") || !strcmp(cmd, "PULSE")) {
+        closer_cmd(cmd, a1, a2);
+    } else if (!strcmp(cmd, "CLOSERLIM")) {
+        /* CLOSERLIM [SWITCH | HALL | <max_ms> <duty_pct>]: closer limits (ctl.h) */
+        uint32_t mx = 0, dt = 0;
+        int sw = a1 && !strcmp(a1, "SWITCH") && !a2, hall = a1 && !strcmp(a1, "HALL") && !a2;
+        int custom = a1 && a2 && !a3 && !arg_u32(a1, CTL_CLOSER_MAX_MS, &mx) && !arg_u32(a2, CTL_CLOSER_DUTY_PCT, &dt) &&
+                     mx && dt;
+        if (!a1) closerlim_reply();
+        else if (!sw && !hall && !custom) out("ERR;cmd=CLOSERLIM;reason=args;max_ms=%u;duty_pct=%u", CTL_CLOSER_MAX_MS, CTL_CLOSER_DUTY_PCT);
+        else if (run.active || cl.on) out("ERR;cmd=CLOSERLIM;reason=busy");
+        else {
+            if (sw) cl_set_limits(CL_SWITCH, CTL_CLOSER_MAX_MS, CTL_CLOSER_DUTY_PCT);
+            else if (hall) cl_set_limits(CL_HALL, CTL_HALL_MAX_MS, CTL_HALL_DUTY_PCT);
+            else cl_set_limits(CL_CUSTOM, mx, dt);
+            closerlim_reply();
+        }
+    } else if (!strcmp(cmd, "HEARTBEAT")) {
+        /* HEARTBEAT [<ms>]: host silence that stops an active run (2000..60000) */
+        uint32_t v = 0;
+        if (a1 && (a2 || arg_u32(a1, CTL_HB_MAX_MS, &v) || v < CTL_HB_MIN_MS)) out("ERR;cmd=HEARTBEAT;reason=args");
+        else {
+            if (a1) fs.hb_ms = v;
+            out("HEARTBEAT;ms=%lu", (unsigned long)fs.hb_ms);
+        }
     } else if (!strcmp(cmd, "STOP")) { /* never queued (cmdq), kept for completeness */
         ctl_stop();
     } else {
@@ -594,8 +920,10 @@ static void command(char *s)
 
 static int send_ack(void)
 {
-    if (stop_ack_pending && out("STOPPED") == 0) stop_ack_pending = 0;
-    return !stop_ack_pending;
+    /* a fail-safe stop reports its reason first, then its STOPPED */
+    if (fs.report && out("ERR;cmd=FAILSAFE;reason=%s", fs.last) == 0) fs.report = 0;
+    if (!fs.report && stop_ack_pending && out("STOPPED") == 0) stop_ack_pending = 0;
+    return !stop_ack_pending && !fs.report;
 }
 
 void ctl_commands(void)
@@ -611,6 +939,12 @@ void ctl_commands(void)
             ctl_stop(); /* every actuator off before STOPPED is written */
             ISR_POINT(2);
             send_ack();
+        } else if (k == CMDQ_CLOSED) {
+            /* the port closed (DTR fell, USB reset) since the last pass, even
+             * if it is open again now: the queue was cut at that moment
+             * (cmdq.h), whatever runs is stopped before any later line */
+            link_lost(cmdq_closed_why() & CMDQ_WHY_USB ? 1 : 2, 0);
+            send_ack();
         } else if (k == CMDQ_LINE) {
             command(line);
         }
@@ -624,6 +958,12 @@ void ctl_commands(void)
 
 void ctl_reset(void)
 {
+    memset(&fs, 0, sizeof(fs));
+    fs.hb_ms = CTL_HB_MS;
+    fs.guard_seen = port_guard_trips();
+    fs.rx_seen = cmdq_rx_bytes();
+    fs.hb_t = tb_now();
+    cl_reset();
     memset(&run, 0, sizeof(run));
     memset(&cfg, 0, sizeof(cfg));
     memset(&stim_armed, 0, sizeof(stim_armed));

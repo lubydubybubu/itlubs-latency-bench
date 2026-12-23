@@ -5,9 +5,14 @@
 #                  click: click/key runs (one closer) through the real HID decoder
 #                  (mouse bit masks, boot/NKRO keys, wiring direction, switch chatter,
 #                  matrix scan onset, lost reports, timeouts, poll slip vs the off gap)
+#                  closer (0.11.5): per-closure maximum and rolling duty on every closer path
+#                  (CLOSE/PULSE/CLICKRUN fixed/RAND/AB, SWITCH/HALL/custom), duty bound over
+#                  every window; failsafe: heartbeat, USB/port drop, DUT detach, guard trip
+#                  -> ERR;cmd=FAILSAFE + STOPPED; fuzz: hostile timing arguments; iwdg window
 #   test_guard     src/guard.c + src/ctl.c + src/cmdq.c on simulated STM32H7
 #                  registers: TIM1 hardware cutoff, expiry latch, IRQ priorities,
-#                  fault vectors (closer open, every actuator pin low)
+#                  fault vectors (closer open, every actuator pin low), the closer pin
+#                  under the guard (stuck loop: open at hold + 2 ms / 500 ms; stalled run stops)
 #   test_hidparse  src/hidparse.c: configuration/report descriptors, report decoding
 #   test_match     src/match.c: onset/report pairing, press/release, lost reports, timeouts
 #   test_usbh      src/usbh.c + src/hidparse.c on a simulated OTG_HS core/HAL HCD/device:

@@ -26,7 +26,7 @@
  * is stopped (only a running counter, which ends itself, may drive one).
  *
  *   ./test_guard                 all groups
- *   ./test_guard hw|masked|repeat|solrun|load|mask|latch|stall|fuzz|fault   one group */
+ *   ./test_guard hw|masked|repeat|solrun|closer|load|mask|latch|stall|fuzz|fault   one group */
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -145,8 +145,8 @@ static void tick(struct simtim *s)
 }
 
 /* ------------------------------------------------------------ pins */
-enum { P_EM1, P_EM2, P_SOL, P_MARKER, P_COIL, NP };
-static const char *pname[NP] = {"EM_IN1", "EM_IN2", "SOL_IN", "MARKER", "EM coil"};
+enum { P_EM1, P_EM2, P_SOL, P_MARKER, P_COIL, P_CLOSER, NP };
+static const char *pname[NP] = {"EM_IN1", "EM_IN2", "SOL_IN", "MARKER", "EM coil", "CLOSER"};
 static int lvl[NP];
 static uint64_t on_since[NP], max_on[NP], periods[NP];
 static int high_while_latched;
@@ -186,7 +186,8 @@ static void observe(void)
     v[P_SOL] = pin_level(&fake_gpioe, 13, 3);
     v[P_MARKER] = pin_level(&fake_gpiod, 8, 0);
     v[P_COIL] = v[P_EM1] || v[P_EM2];
-    fake_gpioe.IDR = (uint32_t)(v[P_EM1] << 9 | v[P_EM2] << 11 | v[P_SOL] << 13) | (stuck_high_idr & 0xFFFFu);
+    v[P_CLOSER] = pin_level(&fake_gpioe, 8, 0);
+    fake_gpioe.IDR = (uint32_t)(v[P_EM1] << 9 | v[P_EM2] << 11 | v[P_SOL] << 13 | v[P_CLOSER] << 8) | (stuck_high_idr & 0xFFFFu);
     fake_gpiod.IDR = (uint32_t)(v[P_MARKER] << 8);
     for (int i = 0; i < NP; i++) {
         if (v[i] && !lvl[i]) on_since[i] = now;
@@ -197,7 +198,7 @@ static void observe(void)
         }
         lvl[i] = v[i];
     }
-    if (guard_latched() && (v[P_EM1] || v[P_EM2] || v[P_SOL] || v[P_MARKER])) high_while_latched++;
+    if (guard_latched() && (v[P_EM1] || v[P_EM2] || v[P_SOL] || v[P_MARKER] || v[P_CLOSER])) high_while_latched++;
     if (!(fake_tim1.CR1 & TIM_CR1_CEN) && (v[P_EM1] || v[P_EM2] || v[P_SOL])) high_while_stopped++;
 }
 
@@ -394,7 +395,16 @@ int port_write(const char *s, uint16_t n)
 void port_stop_board(void) {}
 int port_dut_ready(void) { return 1; }
 uint32_t port_rng_seed(int *hw) { *hw = 1; return 0x1234abcdu; }
-uint64_t port_closer(int on) { (void)on; return tb_now(); }
+uint64_t tb_now(void);
+/* = main.c closer(): timestamp and the guarded pin write (guard_closer) */
+uint64_t port_closer(int on)
+{
+    uint32_t m = irq_mask_save();
+    uint64_t t = tb_now();
+    guard_closer(on);
+    irq_mask_restore(m);
+    return t;
+}
 void port_command(char *cmd, char *a1, char *a2, char *a3)
 {
     (void)a1, (void)a2, (void)a3;
@@ -448,8 +458,8 @@ static void board_reset(void)
     nv_prio[77] = IRQ_PRIO_USBH, nv_en[77] = 1; /* OTG_HS (DUT host) */
     nv_prio[101] = 6, nv_en[101] = 1;           /* OTG_FS */
     cmdq_reset();
-    ctl_reset();
     guard_init();
+    ctl_reset(); /* after guard_init, as in main.c (trip count baseline) */
     guard_audit();
     sync();
 }
@@ -646,6 +656,80 @@ static int g_solrun(void)
     check_common("solrun 498", 0);
     if (count("ERR;cmd=GUARD") || periods[P_SOL] != 2) fail("solrun 498", "tripped or pulses=%llu", (unsigned long long)periods[P_SOL]);
     printf("solrun: 12 + 2 pulses, no trip, widths exact\n");
+    return 0;
+}
+
+/* The closer (0.11.5): ISR-guarded like MARKER, with the per-closure maximum
+ * and duty from ctl.c. A stuck main loop cannot keep it closed past the
+ * pulse cutoff (hold + 2 ms) or the 500 ms max-on; a live loop opens it at
+ * the commanded time and never trips the guard. */
+static int g_closer(void)
+{
+    /* CLOSE = a 498 ms closure; main loop stuck right after it */
+    board_reset();
+    cmd("CLOSE");
+    sync();
+    if (!lvl[P_CLOSER] || !lvl[P_MARKER]) fail("closer close", "closer %d marker %d", lvl[P_CLOSER], lvl[P_MARKER]);
+    advance_to(now + MS(2000));
+    check_common("closer close", 0);
+    if (lvl[P_CLOSER] || max_on[P_CLOSER] > MS(CTL_CLOSER_MAX_MS + CTL_GUARD_MARGIN_MS))
+        fail("closer close", "closer on %.3f ms, still %d", tms(on_max(P_CLOSER)), lvl[P_CLOSER]);
+    if (!guard_latched()) fail("closer close", "no trip latched for a closure the loop never ended");
+    loop_pass();
+    loop_pass();
+    if (!count("ERR;cmd=GUARD;reason=pulse") || guard_latched()) fail("closer close", "trip not reported / latch kept");
+    /* the release came due during the stall too: the trip is still a
+     * fail-safe stop, reported once (ctl.c records it when the closure ends) */
+    if (count("ERR;cmd=FAILSAFE;reason=guard\r\nSTOPPED") != 1) fail("closer close", "no FAILSAFE guard + STOPPED for the cut closure");
+    double stuck = tms(max_on[P_CLOSER]);
+
+    /* HALL: PULSE 20 with the loop stuck: open at 20 + 2 ms */
+    board_reset();
+    cmd("CLOSERLIM HALL");
+    cmd("PULSE 20");
+    advance_to(now + MS(1000));
+    check_common("closer hall", 0);
+    if (lvl[P_CLOSER] || max_on[P_CLOSER] > MS(CTL_HALL_MAX_MS + CTL_GUARD_MARGIN_MS) || periods[P_CLOSER] != 1)
+        fail("closer hall", "closer on %.3f ms (limit %u + %u)", tms(max_on[P_CLOSER]), CTL_HALL_MAX_MS, CTL_GUARD_MARGIN_MS);
+    run_until(now + MS(10), US(100));
+    if (count("ERR;cmd=FAILSAFE;reason=guard\r\nSTOPPED") != 1) fail("closer hall", "no FAILSAFE guard for the cut PULSE");
+    double hall = tms(max_on[P_CLOSER]);
+
+    /* the same with the loop alive: opened on time, no trip */
+    board_reset();
+    cmd("CLOSERLIM HALL");
+    cmd("PULSE 20");
+    run_until(now + MS(300), US(100));
+    check_common("closer hall live", 0);
+    if (count("ERR;cmd=GUARD") || periods[P_CLOSER] != 1 || max_on[P_CLOSER] > MS(20) + US(100) || max_on[P_CLOSER] < MS(20))
+        fail("closer hall live", "periods %llu, on %.3f ms", (unsigned long long)periods[P_CLOSER], tms(max_on[P_CLOSER]));
+
+    /* click run: every closure exact, no trip */
+    board_reset();
+    cmd("CLICKCH b1 gnd act");
+    cmd("CLICKRUN 100 40 10");
+    run_until(now + MS(1200), US(100));
+    check_common("closer clickrun", 0);
+    if (count("ERR;cmd=GUARD") || count("FAILSAFE") || periods[P_CLOSER] != 10 || max_on[P_CLOSER] > MS(40) + US(100) ||
+        !count("DONE;count=10"))
+        fail("closer clickrun", "periods %llu, on %.3f ms", (unsigned long long)periods[P_CLOSER], tms(max_on[P_CLOSER]));
+
+    /* a click run whose loop stalls mid-closure: the guard opens the closer,
+     * ctl.c stops the run (FAILSAFE guard) and nothing closes again */
+    board_reset();
+    cmd("CLICKCH b1 gnd act");
+    cmd("CLICKRUN 100 40 10");
+    run_until(now + MS(30), US(100));
+    if (!lvl[P_CLOSER]) fail("closer stall", "not closed at 30 ms");
+    advance_to(now + MS(300)); /* stall */
+    run_until(now + MS(1500), US(100));
+    check_common("closer stall", 0);
+    if (!count("ERR;cmd=FAILSAFE;reason=guard\r\nSTOPPED") || periods[P_CLOSER] != 1 || ctl_run_active() ||
+        max_on[P_CLOSER] > MS(40 + CTL_GUARD_MARGIN_MS))
+        fail("closer stall", "periods %llu, on %.3f ms, run %d", (unsigned long long)periods[P_CLOSER], tms(max_on[P_CLOSER]),
+             ctl_run_active());
+    printf("closer: CLOSE stuck loop cut at %.3f ms, HALL PULSE 20 cut at %.3f ms, live loop exact, stalled run stopped\n",
+           stuck, hall);
     return 0;
 }
 
@@ -868,7 +952,7 @@ static int g_fault(void)
             char what[64];
             snprintf(what, sizeof what, "fault %s state %d", vname[v], st);
             board_reset();
-            CTRL_PORT->ODR |= CTRL_PIN; /* closer closed */
+            guard_closer(1); /* closer closed (guarded since 0.11.5) */
             if (st == 0) {
                 port_marker(1);
             } else if (st == 1) {
@@ -911,6 +995,7 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "masked")) n += g_masked() == 0;
     if (all || !strcmp(g, "repeat")) n += g_repeat() == 0;
     if (all || !strcmp(g, "solrun")) n += g_solrun() == 0;
+    if (all || !strcmp(g, "closer")) n += g_closer() == 0;
     if (all || !strcmp(g, "load")) n += g_load() == 0;
     if (all || !strcmp(g, "mask")) n += g_mask() == 0;
     if (all || !strcmp(g, "latch")) n += g_latch() == 0;
