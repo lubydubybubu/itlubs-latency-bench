@@ -58,6 +58,9 @@
           <div><dt>펌웨어</dt><dd id="infoFw">—</dd></div>
           <div><dt>타이머</dt><dd id="infoTb">—</dd></div>
           <div><dt>안전 가드</dt><dd id="infoGuard">—</dd></div>
+          <div><dt>클로저 한계</dt><dd id="infoCloser">—</dd></div>
+          <div><dt>하트비트</dt><dd id="infoHb">—</dd></div>
+          <div><dt>리셋 원인</dt><dd id="infoReset">—</dd></div>
         </dl>
       </section>
 
@@ -115,7 +118,7 @@
             </select></div>
           <div class="field"><label for="clickInterval">간격 (ms)</label>
             <input id="clickInterval" type="number" min="2" max="60000" value="100"></div>
-          <div class="field"><label for="clickHold">누름 유지 (ms, 최대 498)</label>
+          <div class="field"><label for="clickHold">누름 유지 (ms, 최대 498, 홀 20)</label>
             <input id="clickHold" type="number" min="1" max="498" value="40"></div>
           <div class="field"><label for="clickCount">횟수</label>
             <input id="clickCount" type="number" min="1" max="100000" value="1010"></div>
@@ -126,6 +129,25 @@
             </select></div>
         </div>
         <p class="hint est" id="clickEst"></p>
+        <div class="closer-row">
+          <div class="field"><label for="closerMode">클로저 모드 <small>(펌웨어 0.11.5 이상)</small></label>
+            <select id="closerMode" aria-describedby="closerInfo">
+              <option value="switch" selected>일반 스위치 (기본)</option>
+              <option value="hall">홀 센서 출력 (HALL)</option>
+            </select></div>
+          <p class="hint" id="closerInfo"></p>
+        </div>
+        <p class="hint closer-check" id="closerCheck" aria-live="polite"></p>
+        <details class="note hall-help" id="hallHelp">
+          <summary>홀 센서 출력에 직접 물릴 때 (요약)</summary>
+          <p>아날로그 홀 센서(래피드 트리거 키보드)의 푸시풀 출력을 클로저로 레일에 붙잡으면 출력단이 R76 18 Ω과 TMUX1101을 거쳐 <b>단락</b>됩니다. ‘홀 센서 출력’은 보드에 <code>CLOSERLIM HALL</code>을 보내 닫힘을 <b>1회 20 ms, 듀티 10 %</b>로 묶지만, 이것은 <b>시간 한계일 뿐 전류를 허용해 주지 않습니다</b>.</p>
+          <ol>
+            <li><b>센서 전류 정격 확인</b>: 데이터시트에서 그 배선 방향의 출력 전류(GND 공통 = source, VCC 공통 = sink)를 시간 제한 없이 보장하는지 봅니다. 확인할 수 없으면 전기적으로 잇지 마세요. 반복 단락이 안전하다는 보장이 없으면 B 리드에 외부 직렬 저항을 답니다(값 계산은 전체 절차).</li>
+            <li><b>B 고르기</b>: 멀티미터로 쉴 때와 끝까지 눌렀을 때 OUT을 잽니다. 눌렀을 때 <b>내려가면 B = 같은 센서의 GND</b>(배선 GND 공통), <b>올라가면 B = 같은 센서의 VDD</b>(배선 VCC 공통, 온셋 act). VSW 점퍼를 센서 VDD에 맞추고 <b>B를 VSW보다 높은 곳에 절대 잇지 마세요</b>.</li>
+            <li><b>그 밖에는 기계식</b>: 정격을 확인할 수 없거나 키보드 펌웨어가 레일 점프를 센서 고장으로 보면(리포트 없음) 직결로는 잴 수 없습니다. 센서에 아무것도 잇지 말고 솔레노이드나 스테이지로 키를 실제로 누릅니다.</li>
+          </ol>
+          <p>보드가 리셋되면 한계가 일반 스위치로 돌아가므로 이 페이지가 측정 시작 때 <code>CLOSERLIM HALL</code>을 다시 보냅니다. 전체 절차와 계산: <a href="../../hardware/README.md">hardware/README.md</a> 4.4.7.</p>
+        </details>
         <div class="note warn" id="jp6Note">
           <b>JP6 (B=GND) 솔더 점퍼</b>: 기본은 <b>열어 둡니다</b>. 배터리로 도는 <b>무선 마우스</b>이고 B 리드가 확실히 GND일 때(GND 공통 배선)만 납으로 잇습니다. 유선 기기는 USB로 GND가 이미 공통입니다. <b>VCC 공통·매트릭스 배선에서는 절대 잇지 마세요</b> (기기 전원이나 스캔 선이 단락됩니다).
         </div>
@@ -182,6 +204,9 @@
         </div>
         <div class="note" id="guardNote">
           <b>안전 가드</b>: 펌웨어는 솔레노이드·EM·MARKER 출력을 한 번에 <b>최대 500 ms</b>만 켭니다(하드웨어 타이머가 끊음). 그래서 이 페이지는 솔레노이드 구동과 누름 유지를 <b>498 ms</b>(500 − 여유 2 ms)까지만 보냅니다. 가드가 걸리면 보드가 <code>ERR;cmd=GUARD</code>를 보내고, 해제될 때까지 측정을 막습니다.
+        </div>
+        <div class="note" id="failsafeNote">
+          <b>클로저 한계와 안전 정지 (펌웨어 0.11.5)</b>: 클로저도 가드 아래에 있고, 닫힘마다 1회 최대 시간과 듀티(누름 유지 ÷ 간격, 무작위면 범위의 평균)를 보드가 강제합니다. 이 페이지는 같은 한계를 먼저 검사해 보드가 거부할 설정은 보내지 않습니다. 측정 중 PC 신호가 <b>10초</b> 끊기거나(이 페이지는 2초마다 STATUS를 보냄), 포트가 닫히거나, USB·DUT가 빠지거나, 가드가 걸리면 보드가 스스로 모든 출력을 끄고 <code>ERR;cmd=FAILSAFE</code>와 <code>STOPPED</code>를 보냅니다. 그때까지의 결과는 저장할 수 있습니다.
         </div>
       </details>
     </section>
@@ -249,6 +274,7 @@
   <script src="lib/upload.js"></script>
   <script src="lib/mock-board.js"></script>
   <script src="lib/ui.js"></script>
+  <script src="lib/heartbeat.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

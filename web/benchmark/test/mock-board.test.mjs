@@ -25,9 +25,10 @@ test("STATUS -> STATE in the firmware format", () => {
   const { lines, send } = rig();
   send("STATUS");
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^STATE;fw=itlubs-bench-0\.11\.3;tb_hz=200000000;ctl=\d+;run=0;drops=0;guard_latched=0;guard_crit_cyc=\d+;dut=configured;dut_vid=[0-9a-f]{4};dut_pid=[0-9a-f]{4};dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0;dut_hb=1;dut_report_period_us=1000;dut_pid_odd=\d+;dut_q_max=\d+;usbh_isr_max_cyc=\d+;usbh_isr_mean_cyc=\d+;rpt_max_cyc=\d+;rptlog_skipped=\d+;tx_refused=\d+$/);
+  assert.match(lines[0], /^STATE;fw=itlubs-bench-0\.11\.5;tb_hz=200000000;ctl=\d+;run=0;drops=0;guard_latched=0;guard_crit_cyc=\d+;dut=configured;dut_vid=[0-9a-f]{4};dut_pid=[0-9a-f]{4};dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0;dut_hb=1;dut_report_period_us=1000;dut_pid_odd=\d+;dut_q_max=\d+;usbh_isr_max_cyc=\d+;usbh_isr_mean_cyc=\d+;rpt_max_cyc=\d+;rptlog_skipped=\d+;tx_refused=\d+;closer_lim=switch;closer_max_ms=498;closer_duty_pct=50;closer_waits=0;hb_ms=10000;failsafes=0;failsafe=none;reset=por$/);
   const m = P.parseLine(lines[0]);
   assert.ok(P.checkFirmware(m.fw).ok);
+  assert.deepEqual([m.closerLim, m.closerMaxMs, m.closerDutyPct, m.closerWaits, m.hbMs, m.failsafes, m.failsafe, m.reset], ["switch", 498, 50, 0, 10000, 0, "none", "por"]);
 });
 
 test("argument checks like ctl.c", () => {
@@ -159,8 +160,8 @@ test("STOP: outputs off, STOPPED, nothing after it", () => {
   assert.equal(clock.pending(), 0);
 });
 
-test("hold of 500 ms or more trips the MARKER max-on guard (why the page caps hold at 498 ms)", () => {
-  const { lines, send, clock } = rig({ flagRate: 0 });
+test("hold of 500 ms or more trips the MARKER max-on guard (why the page caps hold at 498 ms; up to 0.11.4)", () => {
+  const { lines, send, clock } = rig({ flagRate: 0, fw: "0.11.4" });
   send("CLICKCH b1 gnd sense");
   send("CLICKRUN 1000 600 1");
   clock.advance(700);
@@ -178,7 +179,7 @@ test("DUT attach / detach lines", () => {
   assert.match(lines[2], /^DUT;state=configured;vid=[0-9a-f]{4};pid=[0-9a-f]{4};speed=full;ifaces=1;poll=binterval$/);
 });
 
-test("test options: delayed replies survive STOP, dropped RUN still runs, detach keeps the run going", () => {
+test("test options: delayed replies survive STOP, dropped RUN still runs, detach keeps the run going (up to 0.11.4)", () => {
   let { b, lines, send, clock } = rig({ flagRate: 0, replyDelayMs: { CLICKCH: 500 } });
   send("CLICKCH b1 gnd sense");
   assert.equal(lines.length, 0);
@@ -186,7 +187,7 @@ test("test options: delayed replies survive STOP, dropped RUN still runs, detach
   assert.equal(lines.at(-1), "STOPPED");
   clock.advance(600);
   assert.equal(lines.at(-1), "CLICKCH;target=b1;wiring=gnd;onset=sense", "already sent before the STOP");
-  ({ b, lines, send, clock } = rig({ flagRate: 0, dropReplies: ["RUN"] }));
+  ({ b, lines, send, clock } = rig({ flagRate: 0, dropReplies: ["RUN"], fw: "0.11.4" }));
   send("SOLRUN 50 20 100");
   assert.ok(!lines.some((l) => l.startsWith("RUN;")));
   b.detach();

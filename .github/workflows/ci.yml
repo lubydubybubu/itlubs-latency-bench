@@ -61,7 +61,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: v0.9 page units (page flow - steps, progress/ETA, friendly errors, remembered settings, CSP-clean page; protocol parsing against the firmware's formats, run plans and send gate within the 500 ms guard, stats, histogram, latency-derived 실 폴링레이트, polling-rate analysis, A/B block-pair statistic, CSV/JSON export, disabled DB adapter, virtual board)
+      - name: v0.9 page units (page flow - steps, progress/ETA, friendly errors, remembered settings, CSP-clean page; protocol parsing against the firmware's formats, run plans and send gate within the 500 ms guard and the 0.11.5 closer limits (duty, HALL, RAND/AB, suggestions), fail-safe messages, heartbeat worker fallback, stats, histogram, latency-derived 실 폴링레이트, polling-rate analysis, A/B block-pair statistic, CSV/JSON export, disabled DB adapter, virtual board)
         run: node --test web/benchmark/test/
       - name: legacy page logic (web/benchmark-legacy, unchanged; strict press/release pairing, onset basis, CLICKCH commit-on-confirm, DB Save refuses H743 results)
         run: node --test web/benchmark-legacy/test/
@@ -79,7 +79,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - name: v0.9 page end to end on the virtual board (click/key and sensor - connect, run, stats, 실 폴링레이트, export; guard limits, STOP, firmware check, Web Serial path)
+      - name: v0.9 page end to end on the virtual board (click/key and sensor - connect, run, stats, 실 폴링레이트, export; guard and closer limits, 클로저 모드 HALL, FAILSAFE heartbeat/port/dut/guard, hidden-tab heartbeat, STOP, firmware check, Web Serial path)
         run: SCREENSHOT_DIR=screenshots-ci npx playwright test
       - uses: actions/upload-artifact@v4
         if: always()

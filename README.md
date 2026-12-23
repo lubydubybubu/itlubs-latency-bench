@@ -80,6 +80,8 @@ v0.9 보드 전용 페이지입니다(펌웨어 `firmware/h743` 0.11.x). 빌드 
 
 **안전.** 펌웨어 가드는 솔레노이드·EM·MARKER 출력을 한 번에 500 ms까지만 켭니다(하드웨어 차단, 물리적 상한). 페이지는 솔레노이드 구동과 누름 유지(클로저를 따라가는 MARKER도 가드 대상)를 **498 ms**(500 − 여유 2 ms)까지만 받습니다. 498 ms는 *명령* 유지 시간이고, 메인 루프가 늦으면 핀은 그보다 조금 더 켜질 수 있지만 500 ms에서 하드웨어가 끊습니다(이때는 가드 트립)(자세히: `firmware/h743/STIMULUS.md`). 페이지는 보내기 직전에 모든 명령을 한 번 더 검사합니다. `EMOUT`, `CLOSE`, `PULSE` 같은 수동 명령은 보내지 않습니다. 보드가 `ERR;cmd=GUARD`를 보내면 경고를 띄우고 측정을 멈추며, `STATUS`의 `guard_latched`가 풀릴 때까지 새 측정을 막습니다. 펌웨어 0.11.5부터 클로저도 가드 대상이고, 클로저 경로 전체(`CLOSE`, `PULSE`, `CLICKRUN`)에 1회 최대 닫힘(기본 498 ms, 홀 센서 직결용 `CLOSERLIM HALL`은 명령 20 ms, 가드 차단으로 물리 22 ms)과 실제 닫힌 시간 기준 이동 듀티(기본 50 %, `HALL` 10 %)를 펌웨어가 강제합니다. 이 한계는 시간 한계일 뿐이라, 홀 센서 직결 전에는 `hardware/README.md` 4.4.7의 전류 조건(센서 최대 단락 전류 ≤ 55 mA 등)을 확인하거나 외부 직렬 저항을 답니다. 호스트가 10초 동안 아무것도 보내지 않거나(페이지는 2초마다 `STATUS`), USB 연결·포트가 닫히거나, 측정 중 DUT가 빠지거나, 측정 중 가드가 트립하면 보드가 스스로 멈추고 `ERR;cmd=FAILSAFE;reason=…`와 `STOPPED`를 보냅니다. 독립 워치독(약 1초)이 멈춘 펌웨어를 리셋합니다(`hardware/README.md` 4.1).
 
+**페이지의 클로저 한계와 안전 정지 (펌웨어 0.11.5).** 페이지는 보드와 같은 한계(`click_limits`: 1회 최대, 누름 유지 ÷ 간격 듀티, 무작위면 범위 평균과 유지 최대, A/B는 둘 다)를 먼저 검사해, 넘는 설정은 보내지 않고 이유와 가능한 설정(예: `간격을 102 ms 이상으로`)을 설정 칸 아래와 시작할 때 보여 줍니다. 0.11.5 이전 0.11.x 보드에도 같은 498 ms · 50 %를 적용합니다. 클릭·키 모드의 **클로저 모드**(일반 스위치 / 홀 센서 출력)는 `CLOSERLIM`을 보내고, 보드 정보에 현재 한계·하트비트·안전 정지 횟수·리셋 원인(`STATE`)을 보여 줍니다. 보드에는 고른 모드와 보드의 현재 한계 중 각 값의 더 엄격한 쪽을 겁니다: 이미 더 엄격하면 그대로 두고, 한 값만 더 엄격하면 둘을 모두 만족하는 사용자 값(`CLOSERLIM <max_ms> <duty_pct>`)을 보냅니다. 측정을 시작할 때마다 새 `STATUS`로 보드 한계를 다시 읽어(리셋으로 `SWITCH`로 돌아갔으면 다시 보냄) 계획을 다시 검사하고, `CLICKRUN` 직전에 한 번 더 확인합니다. 한계를 바꾸는 중에는 시작과 모드 변경을 막습니다. 홀 센서 직결 요약(전류 정격, B = GND/VDD 고르기, 그 밖에는 기계식)은 그 아래에 있고 전체 절차는 `hardware/README.md` 4.4.7입니다. `ERR;cmd=FAILSAFE;reason=heartbeat|usb|port|dut|guard`는 이유와 다음 할 일을 한국어로 띄우고, 멈춘 데까지의 결과를 저장할 수 있습니다(`failsafe` 내보내기 필드). 다시 연결했을 때 이전 연결의 `port`/`usb` 정지가 먼저 오면 정보로만 보여 줍니다. 하트비트용 `STATUS`는 보드가 알려 준 `hb_ms`의 1/3마다(최대 2초, `HEARTBEAT 2000`이면 약 0.67초) 모든 상태에서 나갑니다. 숨긴 탭에서는 브라우저가 페이지 타이머를 늦추므로(Chrome: 몇 분 뒤 1분에 한 번) 워커(`lib/heartbeat-worker.js`)가 박자를 유지합니다. 파일(`file://`)로 연 페이지나 CSP가 워커를 막는 사이트에서는 워커를 쓸 수 없어 측정 중 탭이 숨겨지면 경고합니다(사이트라면 탭을 화면에 두라고 안내). 사이트에 올릴 때는 `lib/heartbeat-worker.js`를 그 URL로 제공하고, `lib/heartbeat.js`를 페이지 스크립트로 허용하고, CSP에 `worker-src 'self'`(또는 워커의 정확한 URL)를 넣으세요. 그래도 멈추면 보드가 10초 안에 안전하게 멈춥니다. 백그라운드에서 오래 잴 때는 `http://localhost`로 여세요.
+
 **가상 보드.** `가상 보드 (하드웨어 없이 시험)`를 켜고 연결하면 펌웨어와 같은 줄 형식과 인자 검사로 응답하는 가상 보드(`web/benchmark/lib/mock-board.js`)에 붙습니다. 값은 만든 숫자이며 결과 파일에 `virtual_board,yes`로 표시됩니다. 같은 가상 보드를 단위 테스트와 브라우저 E2E 테스트(Playwright)가 씁니다.
 
 | 클릭·키 모드: 누름·뗌의 실 폴링레이트 + 단독 리포트 간격 측정 (가상 보드) | 센서 모드: 실 폴링레이트 + 측정 중 리포트 간격 (가상 보드) |
@@ -96,7 +98,11 @@ v0.9 보드 전용 페이지입니다(펌웨어 `firmware/h743` 0.11.x). 빌드 
 
 ![치팅 검사 결과: 벤치마크 감지 가상 기기 → 패턴 감지 의심 (가상 보드, 실측 아님)](web/benchmark/screenshots/ab-suspect.png)
 
-테스트: `node --test web/benchmark/test/`(프로토콜 파싱, 실행 계획·전송 검사, 통계, 실 폴링레이트(1/4/8 kHz 균일 흔들림, 가상 보드 지연이 DUT 폴링을 따름), 리포트 간격 계산, CSV/JSON, DB 어댑터, 가상 보드의 1000/4000/8000 Hz 리포트 흐름, `test/stim.test.mjs`: STIM 파싱·계획·전송 검사, 가상 보드 STIM 추첨이 펌웨어와 비트 단위로 같음, 고대역 필드·선언값, A/B 판정과 내보내기 필드) · `cd web && npm ci && npx playwright install chromium && npx playwright test`(두 모드 연결 → 측정 → 결과 → 내보내기, 두 모드의 실 폴링레이트와 표본 부족, 리포트 간격 단독·센서 측정, 0.11.0 보드, 자극 타이밍(무작위 기본, STIM 순서·seed·clamped, 0.11.2 보드는 고정), 치팅 검사(벤치마크 감지 가상 기기는 패턴 감지 의심, 보통 기기는 차이 없음, 쌍 부족은 표본 부족), 고대역·4/8 kHz 가상 DUT, 단계 표시·상태 칩, 아래 막대의 정지·Esc, 설정 기억, 탭 키보드 이동, 친절한 시리얼·펌웨어 오류). 페이지 흐름 도우미(`lib/ui.js`: 단계, 진행률·남은 시간, 오류 문구, 설정 저장 형식)는 `test/ui.test.mjs`가 봅니다. 둘 다 CI에서 돕니다.
+![클로저 모드: 홀 센서 출력, 한계 검사와 직결 요약 (가상 보드)](web/benchmark/screenshots/closer-mode.png)
+
+![보드 정보: 클로저 한계, 하트비트, 리셋 원인 (가상 보드, 워치독 리셋 흉내)](web/benchmark/screenshots/closer-board-info.png)
+
+테스트: `node --test web/benchmark/test/`(프로토콜 파싱, 실행 계획·전송 검사, 통계, 실 폴링레이트(1/4/8 kHz 균일 흔들림, 가상 보드 지연이 DUT 폴링을 따름), 리포트 간격 계산, CSV/JSON, DB 어댑터, 가상 보드의 1000/4000/8000 Hz 리포트 흐름, `test/stim.test.mjs`: STIM 파싱·계획·전송 검사, 가상 보드 STIM 추첨이 펌웨어와 비트 단위로 같음, 고대역 필드·선언값, A/B 판정과 내보내기 필드, `test/safety.test.mjs`: 0.11.5 `STATE` 꼬리·`CLOSERLIM`·`FAILSAFE` 파싱, 듀티·1회 최대·RAND/AB 검사와 제안값, 하트비트 워커 대체, 가상 보드의 클로저 한계·페일세이프, 페이지 검사와 가상 보드 `click_limits`가 1500개 조합에서 같은 판정) · `cd web && npm ci && npx playwright install chromium && npx playwright test`(두 모드 연결 → 측정 → 결과 → 내보내기, 두 모드의 실 폴링레이트와 표본 부족, 리포트 간격 단독·센서 측정, 0.11.0 보드, 자극 타이밍(무작위 기본, STIM 순서·seed·clamped, 0.11.2 보드는 고정), 치팅 검사(벤치마크 감지 가상 기기는 패턴 감지 의심, 보통 기기는 차이 없음, 쌍 부족은 표본 부족), 고대역·4/8 kHz 가상 DUT, 단계 표시·상태 칩, 아래 막대의 정지·Esc, 설정 기억, 탭 키보드 이동, 친절한 시리얼·펌웨어 오류, 0.11.5 클로저 한계(듀티 거부와 제안, 홀 센서 모드, 리셋 뒤 다시 보냄, 터미널에서 건 한계 유지, 0.11.4 보드), 페일세이프(하트비트, 포트, DUT, 가드), 정상 사용에서 하트비트 유지, 숨긴 탭(파일: 경고, http: 워커가 STATUS 유지)). 페이지 흐름 도우미(`lib/ui.js`: 단계, 진행률·남은 시간, 오류 문구, 설정 저장 형식)는 `test/ui.test.mjs`가 봅니다. 둘 다 CI에서 돕니다.
 
 이전 페이지(XLAT / TAB Rabbit / RabbitBridge, 더 이상 쓰지 않음)는 동작을 바꾸지 않고 [`web/benchmark-legacy`](web/benchmark-legacy)로 옮겼습니다.
 
@@ -106,7 +112,7 @@ v0.9 보드 전용 페이지입니다(펌웨어 `firmware/h743` 0.11.x). 빌드 
 
 ```
 web/benchmark/              v0.9 board measurement page (Web Serial, FW 0.11.x): index.html, app.js, lib/ (protocol, stats,
-                            export, page-flow helpers, disabled DB adapter, virtual board), test/ (node --test), e2e/ (Playwright)
+                            export, page-flow helpers, heartbeat clock, disabled DB adapter, virtual board), test/ (node --test), e2e/ (Playwright)
 web/benchmark-legacy/       previous page (XLAT + TAB Rabbit + H743 adapter), moved unchanged, with its node tests
 web/package.json            test tooling only (Playwright); the pages need no build
 web/database/index.html     results database page (admin edit + public list)

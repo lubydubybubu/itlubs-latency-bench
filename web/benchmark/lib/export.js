@@ -14,6 +14,9 @@
  * Per latency series (press / release, sensor latency) the metadata and JSON stats also carry the latency-derived
  * 실 폴링레이트 (BenchStats.effectivePolling): <series>_mean_us, _std_us, _t_eff_us, _eff_poll_hz, _eff_poll_range_hz.
  *
+ * Firmware 0.11.5: click runs add closer_profile / closer_max_ms / closer_duty_pct (the limits checked before the run),
+ * every session failsafe (ERR;cmd=FAILSAFE reason that ended it, "" otherwise), both after the older keys.
+ *
  * Stimulus timing (firmware 0.11.3+, STIM): session.stim = the RUN line's { stim, seed, seedSrc, block, ivMinMs, ..., clamped }
  * (null: older firmware, fixed). CSV rows carry the cycle plan (stim, blk, iv_us, hold_us, phase_us, dt_us); metadata
  * stim_*; for AB / ABX runs the block-pair test (lib/abtest.js) per series: <s>_ab_n_a ... <s>_ab_verdict, and the
@@ -76,6 +79,10 @@
     out.push(...pollingMeta(session.polling));
     if (s.mode !== "sensor")
       out.push(["closer_offset_note", "SENSE edge detection delay ~0.67 us (simulation, range 0.22-5.48 us) NOT subtracted; needs calibration on hardware"]);
+    // firmware 0.11.5: the closer limits the run was checked against, and a fail-safe stop that ended it (appended:
+    // the keys above keep their order)
+    if (s.mode !== "sensor" && s.closer) out.push(["closer_profile", s.closer.profile || ""], ["closer_max_ms", s.closer.maxMs ?? ""], ["closer_duty_pct", s.closer.dutyPct ?? ""]);
+    out.push(["failsafe", session.failsafe || ""]);
     return out;
   }
 

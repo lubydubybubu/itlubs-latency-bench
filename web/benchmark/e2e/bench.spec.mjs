@@ -4,7 +4,8 @@
 // Run from web/: npx playwright test   (SCREENSHOT_DIR=benchmark/screenshots also writes the PR screenshots)
 import { test, expect } from "@playwright/test";
 import { pathToFileURL } from "node:url";
-import { readFileSync, mkdirSync } from "node:fs";
+import { readFileSync, mkdirSync, existsSync } from "node:fs";
+import { createServer } from "node:http";
 import path from "node:path";
 
 const PAGE = pathToFileURL(path.resolve(import.meta.dirname, "../index.html")).href;
@@ -21,7 +22,7 @@ async function open(page, mockOptions = {}) {
   return errors;
 }
 
-async function connectMock(page, fw = "0.11.3") {
+async function connectMock(page, fw = "0.11.5") {
   await page.check("#useMock");
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
@@ -33,6 +34,20 @@ async function download(page, button) {
   const [dl] = await Promise.all([page.waitForEvent("download"), page.click(button)]);
   const file = await dl.path();
   return { name: dl.suggestedFilename(), text: readFileSync(file, "utf8") };
+}
+
+// web/benchmark over http (the worker clock needs it); headers: extra response headers (CSP)
+async function serveBench(headers = {}) {
+  const root = path.resolve(import.meta.dirname, "..");
+  const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" };
+  const server = createServer((req, res) => {
+    const rel = decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/^\/+/, "") || "index.html";
+    const file = path.resolve(root, rel);
+    if (!file.startsWith(root) || !existsSync(file)) return void res.writeHead(404).end();
+    res.writeHead(200, { "content-type": types[path.extname(file)] || "application/octet-stream", ...headers }).end(readFileSync(file));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { url: `http://127.0.0.1:${server.address().port}/index.html`, close: () => server.close() };
 }
 
 const csvBody = (text) => text.replace(/^﻿/, "").trim().split("\r\n").filter((l) => !l.startsWith("# "));
@@ -76,7 +91,7 @@ test("click/key mode: connect, run, stats, histogram, CSV and JSON export", asyn
   const csv = await download(page, "#exportCsv");
   expect(csv.name).toMatch(/^itlubs-h743_click_.+_virtual\.csv$/);
   expect(csv.text).toContain("# device_name,가상 유선 마우스");
-  expect(csv.text).toContain("# firmware,0.11.3");
+  expect(csv.text).toContain("# firmware,0.11.5");
   expect(csv.text).toContain("# virtual_board,yes");
   expect(csv.text).toContain("# hold_ms,15");
   const rows = csvBody(csv.text);
@@ -205,7 +220,7 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("보드 연결됨");
   await expect(page.locator("#infoLink")).toHaveText("Web Serial · CONTROL CDC");
-  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.3 · 지원");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.5 · 지원");
   const serial = await page.evaluate(() => window.__serial);
   expect(serial.filters).toEqual([{ usbVendorId: 0x1209, usbProductId: 0x0001 }]);
   await page.fill("#deviceName", "serial path");
@@ -216,7 +231,8 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await expect(page.locator("#progressText")).toContainText("5 / 5 회", { timeout: 10_000 });
   await expect(page.locator("#progressText")).toContainText("완료 (DONE)");
   const written = await page.evaluate(() => window.__serial.written);
-  expect(written).toContain("STATUS\r\nDUTPOLL BINTERVAL\r\nCLICKCH b1 gnd sense\r\nSTIM RAND 24 56 9 21\r\nCLICKRUN 40 15 5\r\n");
+  // a fresh STATUS opens the start sequence and another checks the board right before STIM + CLICKRUN
+  expect(written).toContain("STATUS\r\nDUTPOLL BINTERVAL\r\nCLICKCH b1 gnd sense\r\nSTATUS\r\nSTIM RAND 24 56 9 21\r\nCLICKRUN 40 15 5\r\n");
   await expect(page.locator("#sampleRows tr")).toHaveCount(10);
   await page.click("#disconnectBtn");
   await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
@@ -269,9 +285,9 @@ test("missing RUN reply: page sends STOP on the timeout and resets", async ({ pa
 
 // STOP path 2b: the link drops mid-run (no chance to send STOP), the board keeps running; on reconnect the page
 // sees STATE;run=1 and stops it before anything else.
-test("reconnect mid-run: page finds the active run and stops it", async ({ page }) => {
-  await open(page, { flagRate: 0 });
-  await connectMock(page);
+test("reconnect mid-run (0.11.4 board, keeps running without a host): page finds the active run and stops it", async ({ page }) => {
+  await open(page, { flagRate: 0, fw: "0.11.4" });
+  await connectMock(page, "0.11.4");
   await page.fill("#deviceName", "reconnect");
   await page.fill("#clickCount", "1000");
   await page.click("#startBtn");
@@ -741,7 +757,7 @@ test("step flow and status bar follow connect, DUT, name, run and results; disab
   await page.fill("#deviceName", "");
   await connectMock(page);
   await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "ok");
-  await expect(page.locator("#chipFw")).toContainText("0.11.3");
+  await expect(page.locator("#chipFw")).toContainText("0.11.5");
   await expect(page.locator("#chipDut")).toHaveAttribute("data-kind", "ok");
   await expect(page.locator("#chipDut")).toContainText("1209:");
   await expect(page.locator("#chipGuard")).toContainText("정상");
@@ -1269,3 +1285,444 @@ test("high-bandwidth and fast virtual DUTs: decimal period, hb, declared rate wi
   }
   expect(errors).toEqual([]);
 });
+
+// ------------------------------------------------------------ firmware 0.11.5 safety: closer limits, fail-safe stops
+// lines the page itself wrote (the tests also write to the virtual board directly, as a terminal would)
+const nonStatus = (page) => page.evaluate(() => window.benchApp.log.filter((l) => l.startsWith("> ")).map((l) => l.slice(2)).filter((l) => l !== "STATUS"));
+
+test("closer limits: a plan over the 50 % duty is explained with a valid setting before start; nothing goes to the board", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await expect(page.locator("#infoCloser")).toHaveText("일반 스위치 · 1회 최대 498 ms · 듀티 50 %");
+  await expect(page.locator("#infoHb")).toContainText("10 s 안에 PC 신호 필요 · 페이지가 2 s마다 STATUS");
+  await expect(page.locator("#infoHb")).toContainText("안전 정지 없음");
+  await expect(page.locator("#infoReset")).toHaveText("전원 투입 (POR) (por)");
+  await expect(page.locator("#closerInfo")).toContainText("보드: 일반 스위치 · 1회 최대 498 ms · 듀티 50 %");
+  await page.fill("#deviceName", "duty");
+  await page.selectOption("#stimMode", "fixed");
+  await page.fill("#clickInterval", "100");
+  await page.fill("#clickHold", "51");
+  // shown live under the settings, before anything is sent
+  await expect(page.locator("#closerCheck")).toContainText("누름 유지/간격(듀티) 51 %가 최대 50 %를 넘습니다 (펌웨어 클로저 한계, 일반 스위치)");
+  await expect(page.locator("#closerCheck")).toContainText("누름 유지를 50 ms 이하로 줄이기 또는 간격을 102 ms 이상으로 늘리기");
+  await expect(page.locator("#closerCheck")).toHaveAttribute("data-warn", "true");
+  await page.click("#startBtn");
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("최대 50 %");
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("간격을 102 ms 이상으로 늘리기");
+  expect((await nonStatus(page)).filter((l) => /^(CLICKCH|CLICKRUN|STIM|DUTPOLL|CLOSERLIM)/.test(l))).toEqual([]);
+  // RAND: the range mean (36-84 / 85-140 ms = 53.3 %) is refused even though the board would only see CLICKRUN 100 60
+  await page.selectOption("#stimMode", "rand");
+  await page.fill("#clickHold", "60");
+  await expect(page.locator("#closerCheck")).toContainText("무작위 범위의 평균 듀티 53.3 %");
+  // the default random settings pass, with a note on the worst random cycle
+  await page.fill("#clickHold", "40");
+  await expect(page.locator("#closerCheck")).toHaveAttribute("data-warn", "false");
+  await expect(page.locator("#closerCheck")).toContainText("56/60 ms");
+  await page.fill("#clickInterval", "50");
+  await page.fill("#clickHold", "25");
+  await page.selectOption("#stimMode", "fixed");
+  await page.fill("#clickCount", "10");
+  await expect(page.locator("#closerCheck")).toHaveText("");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  expect(await nonStatus(page)).toContain("CLICKRUN 50 25 10");
+  expect(errors).toEqual([]);
+});
+
+test("클로저 모드 홀 센서: sends CLOSERLIM HALL, shows the active limits, checks runs against 20 ms / 10 %, resends after a board reset", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "hall keyboard");
+  await expect(page.locator("#closerMode")).toHaveValue("switch");
+  await expect(page.locator("#hallHelp summary")).toHaveText("홀 센서 출력에 직접 물릴 때 (요약)");
+  await page.click("#hallHelp summary");
+  await expect(page.locator("#hallHelp")).toContainText("시간 한계일 뿐 전류를 허용해 주지 않습니다");
+  await expect(page.locator("#hallHelp")).toContainText("B = 같은 센서의 GND");
+  await expect(page.locator("#hallHelp")).toContainText("B = 같은 센서의 VDD");
+  await expect(page.locator("#hallHelp")).toContainText("기계식");
+  await expect(page.locator('#hallHelp a[href="../../hardware/README.md"]')).toHaveCount(1);
+  await page.selectOption("#closerMode", "hall");
+  await expect(page.locator("#infoCloser")).toHaveText("홀 센서 · 1회 최대 20 ms · 듀티 10 %");
+  expect(await nonStatus(page)).toEqual(["CLOSERLIM HALL"]);
+  await expect(page.locator('.alert[data-key="closer"]')).toContainText("홀 센서 (1회 최대 20 ms, 듀티 10 %)");
+  // default 100 / 40 does not fit HALL: reason + suggestion, nothing sent
+  await expect(page.locator("#closerCheck")).toContainText("무작위 유지 최대 56 ms가 클로저 한계(홀 센서: 1회 최대 20 ms)를 넘습니다");
+  await page.click("#startBtn");
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("누름 유지를 10 ms 이하로 줄이기");
+  expect((await nonStatus(page)).filter((l) => /^(CLICKCH|CLICKRUN)/.test(l))).toEqual([]);
+  await page.fill("#clickInterval", "200");
+  await page.fill("#clickHold", "14");
+  await page.fill("#clickCount", "8");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  let sent = await nonStatus(page);
+  expect(sent.filter((l) => l.startsWith("CLOSERLIM"))).toEqual(["CLOSERLIM HALL"]); // the board is already at HALL
+  expect(sent).toContain("CLICKRUN 200 14 8");
+  await expect(page.locator("#resultMeta")).toContainText("클로저 홀 센서 (20 ms/10 %)");
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.meta.closer_profile).toBe("hall");
+  expect(json.meta.closer_max_ms).toBe(20);
+  expect(json.meta.closer_duty_pct).toBe(10);
+  expect(json.meta.failsafe).toBe("");
+  // the board resets (watchdog): limits back to SWITCH, reset cause shown, HALL goes out again before the next run
+  await page.evaluate(() => window.benchApp.t.board.reboot("iwdg"));
+  await expect(page.locator('.alert[data-key="reset"]')).toContainText("워치독 (IWDG)", { timeout: 5000 });
+  await expect(page.locator("#infoReset")).toHaveText("워치독 (IWDG): 펌웨어가 멈춰 재시작됨 (iwdg)");
+  await expect(page.locator("#infoReset")).toHaveAttribute("data-warn", "true");
+  await expect(page.locator("#infoCloser")).toHaveText("일반 스위치 · 1회 최대 498 ms · 듀티 50 %");
+  await expect(page.locator("#closerMode")).toHaveValue("hall");
+  await expect(page.locator("#closerInfo")).toContainText("측정 시작 때 CLOSERLIM HALL을 보냅니다");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  sent = await nonStatus(page);
+  const last = sent.lastIndexOf("CLOSERLIM HALL");
+  expect(sent.slice(last)).toEqual(["CLOSERLIM HALL", "DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "STIM RAND 120 280 8 20", "CLICKRUN 200 14 8"]);
+  await expect(page.locator("#infoCloser")).toHaveText("홀 센서 · 1회 최대 20 ms · 듀티 10 %");
+  if (shots) {
+    mkdirSync(shots, { recursive: true });
+    await page.locator("#connCard").screenshot({ path: path.join(shots, "closer-board-info.png") });
+    await page.locator("#clickForm").screenshot({ path: path.join(shots, "closer-mode.png") });
+  }
+  // back to SWITCH by hand
+  await page.selectOption("#closerMode", "switch");
+  await expect(page.locator("#infoCloser")).toHaveText("일반 스위치 · 1회 최대 498 ms · 듀티 50 %");
+  expect((await nonStatus(page)).at(-1)).toBe("CLOSERLIM SWITCH");
+  expect(errors).toEqual([]);
+});
+
+test("a board set to HALL elsewhere (terminal) pulls the control to HALL; the page never loosens it on its own", async ({ page }) => {
+  await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "terminal hall");
+  await page.evaluate(() => window.benchApp.t.board.write("CLOSERLIM HALL\r\n"));
+  await expect(page.locator("#closerMode")).toHaveValue("hall", { timeout: 5000 });
+  await expect(page.locator('.alert[data-key="closer"]')).toContainText("‘클로저 모드’를 홀 센서 출력으로 맞췄습니다");
+  // a custom terminal profile tighter than HALL: the page checks against it and sends no CLOSERLIM
+  await page.evaluate(() => window.benchApp.t.board.write("CLOSERLIM 10 5\r\n"));
+  await expect(page.locator("#infoCloser")).toHaveText("사용자 한계 · 1회 최대 10 ms · 듀티 5 %");
+  await page.fill("#clickInterval", "200");
+  await page.fill("#clickHold", "14");
+  await expect(page.locator("#closerCheck")).toContainText("사용자 한계: 1회 최대 10 ms");
+  await page.selectOption("#stimMode", "fixed");
+  await page.fill("#clickHold", "10");
+  await page.fill("#clickCount", "3");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  const sent = await nonStatus(page);
+  expect(sent.filter((l) => l.startsWith("CLOSERLIM"))).toEqual([]);
+  expect(sent).toContain("CLICKRUN 200 10 3");
+});
+
+test("클로저 모드 홀 센서: a reset just before Start (no STATE seen yet) still runs under HALL: fresh STATUS, CLOSERLIM, verify", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "reset race");
+  await page.selectOption("#closerMode", "hall");
+  await expect(page.locator("#infoCloser")).toHaveText("홀 센서 · 1회 최대 20 ms · 듀티 10 %");
+  await page.fill("#clickInterval", "200");
+  await page.fill("#clickHold", "14");
+  await page.fill("#clickCount", "8");
+  // the watchdog resets the board and Start is pressed before the next heartbeat STATUS: the page still believes HALL
+  await page.evaluate(() => {
+    window.benchApp.t.board.reboot("iwdg");
+    document.getElementById("startBtn").click();
+  });
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  const sent = await nonStatus(page);
+  const last = sent.lastIndexOf("CLOSERLIM HALL");
+  expect(last).toBeGreaterThan(0);
+  expect(sent.slice(last)).toEqual(["CLOSERLIM HALL", "DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "STIM RAND 120 280 8 20", "CLICKRUN 200 14 8"]);
+  // a fresh STATUS opened the start sequence, another came right before STIM + CLICKRUN
+  const log = await page.evaluate(() => window.benchApp.log.filter((l) => l.startsWith("> ")).map((l) => l.slice(2)));
+  const run = log.lastIndexOf("CLICKRUN 200 14 8");
+  expect(log.slice(run - 2, run + 1)).toEqual(["STATUS", "STIM RAND 120 280 8 20", "CLICKRUN 200 14 8"]);
+  expect(log.slice(log.lastIndexOf("CLOSERLIM HALL") - 1, log.lastIndexOf("CLOSERLIM HALL") + 1)).toEqual(["STATUS", "CLOSERLIM HALL"]);
+  expect(await page.evaluate(() => window.benchApp.t.board.cl.prof)).toBe("hall");
+  expect(errors).toEqual([]);
+});
+
+test("클로저 모드: tighter custom board limits are kept, looser ones are tightened to the component-wise minimum", async ({ page }) => {
+  await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "custom limits");
+  // a terminal line to the board once it is idle again (a run just done: STATUS run=0 seen, Start back)
+  const board = async (l) => {
+    await expect(page.locator("#startBtn")).toBeEnabled();
+    await page.evaluate((l) => window.benchApp.t.board.write(`${l}\r\n`), l);
+  };
+  const boardCl = () => page.evaluate(() => (({ prof, maxMs, duty }) => ({ prof, maxMs, duty }))(window.benchApp.t.board.cl));
+  // CLOSERLIM 10 5 from a terminal, then 홀 센서 chosen: the board stays at 10 ms / 5 %, nothing is sent
+  await board("CLOSERLIM 10 5");
+  await expect(page.locator("#infoCloser")).toHaveText("사용자 한계 · 1회 최대 10 ms · 듀티 5 %");
+  await page.selectOption("#closerMode", "hall");
+  await expect(page.locator('.alert[data-key="closer"]')).toContainText("보드가 이미 더 엄격한 한계(사용자 한계: 1회 최대 10 ms, 듀티 5 %)라 그대로 둡니다");
+  expect((await nonStatus(page)).filter((l) => l.startsWith("CLOSERLIM"))).toEqual([]);
+  expect(await boardCl()).toEqual({ prof: "custom", maxMs: 10, duty: 5 });
+  await page.selectOption("#stimMode", "fixed");
+  await page.fill("#clickInterval", "200");
+  await page.fill("#clickHold", "10");
+  await page.fill("#clickCount", "3");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  expect((await nonStatus(page)).filter((l) => l.startsWith("CLOSERLIM"))).toEqual([]);
+  expect(await boardCl()).toEqual({ prof: "custom", maxMs: 10, duty: 5 });
+  // a looser custom board (100 ms / 30 %) with 홀 센서 chosen: Start sets HALL first
+  await board("CLOSERLIM 100 30");
+  await expect(page.locator("#infoCloser")).toHaveText("사용자 한계 · 1회 최대 100 ms · 듀티 30 %");
+  await expect(page.locator("#closerInfo")).toContainText("측정 시작 때 CLOSERLIM HALL을 보냅니다");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  let sent = await nonStatus(page);
+  expect(sent.slice(sent.lastIndexOf("CLOSERLIM HALL"))).toEqual(["CLOSERLIM HALL", "DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "STIM FIXED", "CLICKRUN 200 10 3"]);
+  expect(await boardCl()).toEqual({ prof: "hall", maxMs: 20, duty: 10 });
+  // tighter in one value only (10 ms / 30 %): custom limits that keep both (10 ms / 10 %)
+  await board("CLOSERLIM 10 30");
+  await expect(page.locator("#infoCloser")).toHaveText("사용자 한계 · 1회 최대 10 ms · 듀티 30 %");
+  await expect(page.locator("#closerInfo")).toContainText("측정 시작 때 CLOSERLIM 10 10을 보냅니다");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  sent = await nonStatus(page);
+  expect(sent).toContain("CLOSERLIM 10 10");
+  expect(await boardCl()).toEqual({ prof: "custom", maxMs: 10, duty: 10 });
+  await expect(page.locator("#resultMeta")).toContainText("10 ms/10 %");
+  // the page set those custom limits itself: 일반 스위치 returns them to SWITCH
+  await page.selectOption("#closerMode", "switch");
+  await expect(page.locator("#infoCloser")).toHaveText("일반 스위치 · 1회 최대 498 ms · 듀티 50 %");
+});
+
+test("클로저 모드: while a CLOSERLIM is pending, Start and the mode control are blocked (no shared reply)", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0, replyDelayMs: { CLOSERLIM: 1000 } });
+  await connectMock(page);
+  await page.fill("#deviceName", "busy");
+  await expect(page.locator("#startBtn")).toBeEnabled();
+  await page.selectOption("#closerMode", "hall");
+  await expect(page.locator("#startBtn")).toBeDisabled();
+  await expect(page.locator("#closerMode")).toBeDisabled();
+  await expect(page.locator("#startBtn")).toHaveAttribute("title", /클로저 한계를 바꾸는 중/);
+  await expect(page.locator("#infoCloser")).toHaveText("홀 센서 · 1회 최대 20 ms · 듀티 10 %", { timeout: 5000 });
+  await expect(page.locator("#startBtn")).toBeEnabled();
+  await expect(page.locator("#closerMode")).toBeEnabled();
+  expect((await nonStatus(page)).filter((l) => l.startsWith("CLOSERLIM"))).toEqual(["CLOSERLIM HALL"]);
+  expect(errors).toEqual([]);
+});
+
+test("firmware 0.11.4: no closer limits on the board, the page keeps 498 ms / 50 % and refuses the hall mode", async ({ page }) => {
+  await open(page, { flagRate: 0, fw: "0.11.4" });
+  await connectMock(page, "0.11.4");
+  await page.fill("#deviceName", "old fw");
+  await expect(page.locator("#infoCloser")).toHaveText("펌웨어에 없음 (페이지가 498 ms · 50 %로 막음)");
+  await expect(page.locator("#infoReset")).toHaveText("없음 (펌웨어 0.11.4, 0.11.5부터)");
+  await page.selectOption("#closerMode", "hall");
+  await expect(page.locator("#closerInfo")).toContainText("0.11.5 이상 필요");
+  await page.click("#startBtn");
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("클로저 한계(CLOSERLIM)가 없어 홀 센서 출력을 구동할 수 없습니다");
+  expect((await nonStatus(page)).filter((l) => /^(CLOSERLIM|CLICKCH|CLICKRUN)/.test(l))).toEqual([]);
+  await page.selectOption("#closerMode", "switch");
+  await page.selectOption("#stimMode", "fixed");
+  await page.fill("#clickHold", "51");
+  await page.click("#startBtn");
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("최대 50 %");
+});
+
+test("fail-safe heartbeat: a page that stops talking gets a board stop, a Korean explanation and an exportable partial run", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.evaluate(() => window.benchApp.t.board.write("HEARTBEAT 2000\r\n"));
+  await page.fill("#deviceName", "frozen tab");
+  await page.fill("#clickInterval", "50");
+  await page.fill("#clickHold", "20");
+  await page.fill("#clickCount", "1000");
+  await page.click("#startBtn");
+  await expect.poll(() => page.evaluate(() => window.benchApp.session?.samples.length || 0)).toBeGreaterThan(4);
+  // the tab "freezes": no more STATUS (as if the browser stopped every timer of the page)
+  await page.evaluate(() => window.benchApp.statusTimer.stop());
+  await expect(page.locator('.alert[data-key="failsafe"]')).toContainText("PC 응답 없음으로 보드가 측정을 멈췄습니다 (하트비트 2 s)", { timeout: 6000 });
+  await expect(page.locator('.alert[data-key="failsafe"]')).toContainText("모든 출력이 꺼졌습니다");
+  await expect(page.locator('.alert[data-key="failsafe"]')).toContainText("PC 절전을 끄고");
+  await expect(page.locator("#progressText")).toContainText("중지됨 (STOPPED) · 보드 안전 정지 (heartbeat)");
+  await expect(page.locator("#infoHb")).toContainText("안전 정지 1회 (마지막: heartbeat)");
+  await expect(page.locator("#startBtn")).toBeEnabled();
+  expect(await page.evaluate(() => window.benchApp.t.board.run)).toBeNull();
+  const csv = await download(page, "#exportCsv");
+  expect(csv.text).toContain("# end,stopped");
+  expect(csv.text).toContain("# failsafe,heartbeat");
+  expect(csv.text).toContain("# closer_profile,switch");
+  // a new run clears the message
+  await page.evaluate(() => window.benchApp.t.board.write("HEARTBEAT 10000\r\n"));
+  await page.fill("#clickCount", "3");
+  await page.click("#startBtn");
+  await expect(page.locator('.alert[data-key="failsafe"]')).toHaveCount(0);
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  expect(errors).toEqual([]);
+});
+
+test("heartbeat in normal use: STATUS keeps a 3 s board heartbeat alive through a run, configuring included", async ({ page }) => {
+  await open(page, { flagRate: 0, replyDelayMs: { CLICKCH: 1200 } });
+  await connectMock(page);
+  await page.evaluate(() => window.benchApp.t.board.write("HEARTBEAT 3000\r\n"));
+  await page.fill("#deviceName", "alive");
+  await page.fill("#clickInterval", "40");
+  await page.fill("#clickHold", "15");
+  await page.fill("#clickCount", "200"); // ~8 s
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 20_000 });
+  const log = await page.evaluate(() => window.benchApp.log);
+  expect(log.some((l) => l.includes("FAILSAFE"))).toBe(false);
+  // STATUS kept its 2 s pace while running
+  const statuses = await page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l === "STATUS").length);
+  expect(statuses).toBeGreaterThanOrEqual(4);
+});
+
+test("heartbeat at the 2 s minimum: STATUS every hb_ms / 3 survives a STATUS delivered 100 ms late", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.evaluate(() => window.benchApp.t.board.write("HEARTBEAT 2000\r\n"));
+  await expect.poll(() => page.evaluate(() => window.benchApp.statusTimer.every)).toBe(666);
+  await expect(page.locator("#infoHb")).toContainText("2 s 안에 PC 신호 필요 · 페이지가 0.666 s마다 STATUS");
+  // every second STATUS reaches the board 100 ms late (lines keep their order)
+  await page.evaluate(() => {
+    const t = window.benchApp.t;
+    const orig = t.send;
+    let n = 0;
+    let q = Promise.resolve();
+    t.send = (l) => (q = q.then(() => new Promise((r) => setTimeout(r, l === "STATUS" && ++n % 2 === 0 ? 100 : 0))).then(() => orig(l)));
+  });
+  await page.fill("#deviceName", "hb 2000");
+  await page.fill("#clickInterval", "40");
+  await page.fill("#clickHold", "15");
+  await page.fill("#clickCount", "200"); // ~8 s
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 20_000 });
+  const log = await page.evaluate(() => window.benchApp.log);
+  expect(log.some((l) => l.includes("FAILSAFE"))).toBe(false);
+  expect(errors).toEqual([]);
+});
+
+test("background tab: opened from disk the heartbeat is a page timer, and a hidden tab during a run says what will happen", async ({ page }) => {
+  await open(page, { flagRate: 0 });
+  await connectMock(page);
+  expect(await page.evaluate(() => window.benchApp.statusTimer.kind)).toBe("timer");
+  await expect(page.locator("#infoHb")).toContainText("탭이 앞에 있을 때만 확실 (파일로 열림)");
+  await page.fill("#deviceName", "hidden");
+  await page.fill("#clickCount", "1000");
+  await page.click("#startBtn");
+  await expect(page.locator("#runState")).toHaveText("측정 중…");
+  const setVis = (v) =>
+    page.evaluate((v) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, v);
+  await setVis("hidden");
+  await expect(page.locator('.alert[data-key="hidden"]')).toContainText("보드가 10초 안에 측정을 안전하게 멈춥니다(FAILSAFE heartbeat)");
+  await setVis("visible");
+  await expect(page.locator('.alert[data-key="hidden"]')).toHaveCount(0);
+  await page.click("#stopBtn");
+  await expect(page.locator("#runState")).toContainText("준비됨");
+});
+
+test("background tab over http: the worker clock keeps STATUS going with the page's own timer gone (throttled)", async ({ page }) => {
+  const server = await serveBench();
+  try {
+    await page.addInitScript(() => (window.BENCH_MOCK_OPTIONS = { seed: 5, flagRate: 0 }));
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto(server.url);
+    await page.check("#useMock");
+    await page.click("#connectBtn");
+    await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
+    await expect.poll(() => page.evaluate(() => window.benchApp.statusTimer.kind)).toBe("worker");
+    await expect(page.locator("#infoHb")).toContainText("백그라운드에서도 유지 (워커)");
+    await page.evaluate(() => window.benchApp.t.board.write("HEARTBEAT 3000\r\n"));
+    // the clocks restart at hb_ms / 3 once the board reports it; wait for that (and the new worker) first
+    await expect.poll(() => page.evaluate(() => window.benchApp.statusTimer.every)).toBe(1000);
+    await expect.poll(() => page.evaluate(() => window.benchApp.statusTimer.kind)).toBe("worker");
+    // the main-thread clock is gone, as in a throttled hidden tab; only the worker drives STATUS now
+    await page.evaluate(() => clearInterval(window.benchApp.statusTimer.timer));
+    await page.fill("#deviceName", "worker");
+    await page.fill("#clickInterval", "40");
+    await page.fill("#clickHold", "15");
+    await page.fill("#clickCount", "200");
+    await page.click("#startBtn");
+    await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 20_000 });
+    const st = await page.evaluate(() => ({ ticks: window.benchApp.statusTimer.ticks, log: window.benchApp.log.filter((l) => l.includes("FAILSAFE")) }));
+    expect(st.log).toEqual([]);
+    expect(st.ticks.worker).toBeGreaterThanOrEqual(3);
+    expect(errors).toEqual([]);
+  } finally {
+    server.close();
+  }
+});
+
+test("background tab on a site whose CSP blocks the worker: timer clock, and the warning says the background clock is unavailable (not file://)", async ({ page }) => {
+  const server = await serveBench({ "content-security-policy": "default-src 'self'; script-src 'self'; worker-src 'none'" });
+  try {
+    await page.addInitScript(() => (window.BENCH_MOCK_OPTIONS = { seed: 5, flagRate: 0 }));
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto(server.url);
+    await page.check("#useMock");
+    await page.click("#connectBtn");
+    await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
+    await page.waitForTimeout(500);
+    expect(await page.evaluate(() => window.benchApp.statusTimer.kind)).toBe("timer");
+    await expect(page.locator("#infoHb")).toContainText("탭이 앞에 있을 때만 확실 (백그라운드 클록(워커) 사용 불가)");
+    await page.fill("#deviceName", "csp");
+    await page.fill("#clickCount", "1000");
+    await page.click("#startBtn");
+    await expect(page.locator("#runState")).toHaveText("측정 중…");
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const hidden = page.locator('.alert[data-key="hidden"]');
+    await expect(hidden).toContainText("백그라운드 하트비트(워커)를 쓸 수 없어(사이트 보안 설정 등으로 막힘)");
+    await expect(hidden).toContainText("이 탭을 화면에 보이게 앞에 두세요");
+    await expect(hidden).not.toContainText("file://");
+    await page.click("#stopBtn");
+    await expect(page.locator("#runState")).toContainText("준비됨");
+    expect(errors).toEqual([]);
+  } finally {
+    server.close();
+  }
+});
+
+test("fail-safe port: the leftover stop from the previous connection is shown as information and the page connects normally", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "port");
+  await page.fill("#clickCount", "1000");
+  await page.click("#startBtn");
+  await expect.poll(() => page.evaluate(() => window.benchApp.session?.samples.length || 0)).toBeGreaterThan(2);
+  await page.evaluate(() => window.benchApp.t.onGone(new Error("탭 닫힘 (시험)")));
+  await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
+  await page.click("#connectBtn");
+  await expect(page.locator('.alert[data-key="failsafe"]')).toContainText("이전 연결에서: 시리얼 포트가 닫혀 보드가 측정을 멈췄습니다");
+  await expect(page.locator('.alert[data-key="failsafe"]')).toHaveClass(/info/);
+  await expect(page.locator('.alert[data-key="reconnect"]')).toHaveCount(0); // the board had stopped by itself
+  await expect(page.locator("#startBtn")).toBeEnabled();
+  await expect(page.locator("#infoHb")).toContainText("안전 정지 1회 (마지막: port)");
+  const log = await page.evaluate(() => window.benchApp.log);
+  expect(log.indexOf("ERR;cmd=FAILSAFE;reason=port")).toBeLessThan(log.indexOf("STOPPED"));
+  expect(errors).toEqual([]);
+});
+
+for (const [why, act, text] of [
+  ["dut", (b) => b.detachDut(), "측정 중 DUT(J6)가 분리되어 보드가 측정을 멈췄습니다"],
+  ["guard", (b) => b.tripGuard("pulse"), "안전 가드가 작동해 보드가 측정을 멈췄습니다"],
+]) {
+  test(`fail-safe ${why} during a run: Korean reason and next step, session ends stopped`, async ({ page }) => {
+    await open(page, { flagRate: 0 });
+    await connectMock(page);
+    await page.fill("#deviceName", why);
+    await page.click("#tabSensor");
+    await page.fill("#solCount", "1000");
+    await page.click("#startBtn");
+    await expect.poll(() => page.evaluate(() => window.benchApp.session?.samples.length || 0)).toBeGreaterThan(2);
+    await page.evaluate(`(${act.toString()})(window.benchApp.t.board)`);
+    await expect(page.locator('.alert[data-key="failsafe"]')).toContainText(text);
+    await expect(page.locator('.alert[data-key="failsafe"]')).toContainText("→ ");
+    await expect(page.locator("#progressText")).toContainText(`보드 안전 정지 (${why})`);
+    expect(await page.evaluate(() => window.benchApp.session.failsafe)).toBe(why);
+    expect(await page.evaluate(() => window.benchApp.t.board.run)).toBeNull();
+  });
+}

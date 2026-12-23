@@ -139,6 +139,8 @@ function runMock(opts, cmds, ms) {
   const b = new MockBoard({ scheduler: clock, seed: 3, flagRate: 0, ...opts });
   const lines = [];
   b.onLine = (l) => lines.push(l);
+  // a 12 s run with no host bytes in between: keep the 0.11.5 heartbeat (10 s) out of the way
+  b.write("HEARTBEAT 60000\r\n");
   for (const c of cmds) {
     b.write(`${c}\r\n`);
     clock.advance(0);

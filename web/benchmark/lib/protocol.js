@@ -3,7 +3,7 @@
  * Source of truth: the comment block at the top of firmware/h743/src/main.c, the out() format
  * strings in src/ctl.c, src/main.c, src/usbh.c, src/pollrate.c and src/guard.c, and the expected lines in
  * test/test_ctl.c and test/test_pollrate.c. Nothing here invents a command: the page sends only
- *   STATUS, CLICKCH, CLICKRUN, SOLRUN, DUTPOLL, POLLRATE (0.11.1+), STIM (0.11.3+), STOP
+ *   STATUS, CLICKCH, CLICKRUN, SOLRUN, DUTPOLL, POLLRATE (0.11.1+), STIM (0.11.3+), CLOSERLIM SWITCH|HALL|<max_ms> <duty_pct> (0.11.5+), STOP
  * and every one of them passes checkCommand() (firmware limits) before it is written.
  *
  * Classic script (no modules) so the page also works opened from disk: in the browser it sets
@@ -23,18 +23,23 @@
   // STIM (randomized / A-B stimulus timing, src/stim.c, firmware/h743/STIMULUS.md) arrived in 0.11.3; older
   // firmware answers ERR;cmd=STIM;reason=unknown and always runs the fixed pattern
   const STIM_SINCE_PATCH = 3;
+  // Closer limits (CLOSERLIM, per-closure maximum and rolling duty on every closer path), fail-safe stops
+  // (ERR;cmd=FAILSAFE;reason=heartbeat|usb|port|dut|guard + STOPPED), the heartbeat and STATE reset= arrived in 0.11.5
+  const CLOSER_SINCE_PATCH = 5;
 
   // Firmware limits (src/ctl.h, src/ctl.c command()).
   //   CTL_MAX_ON_MS 500: hardware guard (guard.c) cuts every actuator output after 500 ms on.
   //   CTL_GUARD_MARGIN_MS 2: SOLRUN duration <= 500 - 2 = 498 ms, else ERR;cmd=SOLRUN;reason=args.
-  //   CLICKRUN: interval <= 60000 ms, hold < interval, count <= 100000. The closer itself is not a guarded
-  //   output, but MARKER mirrors it and MARKER is under the 500 ms max-on guard: a hold of 500 ms or more
-  //   trips ERR;cmd=GUARD;reason=max_on and latches the guard. The page therefore caps hold at 498 ms too.
+  //   CLICKRUN: interval <= 60000 ms, hold < interval, count <= 100000. Since 0.11.5 the closer itself is a guarded
+  //   output (guard.c) and every closure goes through the closer limiter (src/ctl.c click_limits, hardware/README.md
+  //   4.1 클로저 한계): hold <= max_ms and hold/interval <= duty_pct (RAND: the range mean (hold_min + hold_max) /
+  //   (iv_min + iv_max); AB/ABX: both), else ERR;cmd=CLICKRUN;reason=hold|duty. The page checks the same limits
+  //   first (closerCheck) and applies the SWITCH limits to older 0.11.x firmware too.
   const LIMITS = {
     maxOnMs: 500,
     guardMarginMs: 2,
     sensor: { maxDurationMs: 498, maxCount: 100000, minIntervalMs: 1, maxIntervalMs: 60000 },
-    click: { maxHoldMs: 498, maxCount: 100000, minIntervalMs: 1, maxIntervalMs: 60000 },
+    click: { maxHoldMs: 498, maxDutyPct: 50, maxCount: 100000, minIntervalMs: 1, maxIntervalMs: 60000 },
     lineMax: 63, // CMDQ_LINE_MAX 64 incl. the terminator
     pollrate: { min: 10, max: 4000 }, // PR_MIN, PR_MAX (src/pollrate.h)
     // STIM ranges (include/stim.h): hold 1..498 ms (STIM_HOLD_MAX_MS), interval <= 60000 ms (STIM_IV_MAX_MS) and
@@ -42,6 +47,60 @@
     stim: { maxHoldMs: 498, maxIntervalMs: 60000, maxBlock: 100000, phaseMaxUs: 999, maxSeed: 0xffffffff },
   };
   const STIM_MODES = ["fixed", "rand", "ab", "abx"];
+
+  // Closer profiles (include/ctl.h CTL_CLOSER_MAX_MS / CTL_CLOSER_DUTY_PCT, CTL_HALL_MAX_MS / CTL_HALL_DUTY_PCT).
+  // SWITCH is the boot default; HALL is for a push-pull hall output forced through R76 (hardware/README.md 4.4.7).
+  // A custom profile (CLOSERLIM <max_ms> <duty_pct>, terminal only) can only be tighter than SWITCH.
+  const CLOSER = {
+    switch: { profile: "switch", maxMs: 498, dutyPct: 50 },
+    hall: { profile: "hall", maxMs: 20, dutyPct: 10 },
+  };
+  // worst-case physical time a closure takes from the duty credit: hold + guard margin 2 ms + 20 µs cutoff slack
+  const CLOSER_WORST_EXTRA_MS = 2.02;
+  // STATE reset= (main.c reset_cause)
+  const RESET_CAUSES = {
+    por: "전원 투입 (POR)",
+    pin: "리셋 핀·버튼 (NRST)",
+    bor: "전원 전압 강하 (BOR)",
+    sw: "소프트웨어 리셋",
+    iwdg: "워치독 (IWDG): 펌웨어가 멈춰 재시작됨",
+    wwdg: "윈도 워치독 (WWDG)",
+    lpwr: "저전력 리셋",
+    other: "알 수 없음",
+  };
+  // ERR;cmd=FAILSAFE;reason= (src/ctl.c failsafe): what happened and what to do next
+  const FAILSAFE = {
+    heartbeat: {
+      what: "PC 응답 없음으로 보드가 측정을 멈췄습니다 (하트비트)",
+      next: "페이지가 하트비트 시간 넘게 아무것도 보내지 못했습니다. PC가 절전·최대 절약 모드였거나 브라우저가 이 탭을 멈췄을 수 있습니다. → PC 절전을 끄고 측정 중에는 브라우저를 최소화하지 말고 다시 측정하세요. 멈춘 데까지의 결과는 저장할 수 있습니다.",
+    },
+    usb: {
+      what: "보드의 PC 연결(USB)이 끊겨 보드가 측정을 멈췄습니다",
+      next: "USB 케이블이 빠졌거나 허브·PC 절전으로 연결이 끊겼습니다. → 케이블과 허브를 확인하고(가능하면 PC에 직결) 다시 연결한 뒤 측정하세요.",
+    },
+    port: {
+      what: "시리얼 포트가 닫혀 보드가 측정을 멈췄습니다",
+      next: "이 페이지나 다른 프로그램이 포트를 닫았습니다(탭 닫기, 새로 고침, 연결 해제). → 다시 연결한 뒤 측정하세요. 다른 탭·시리얼 모니터가 같은 보드를 쓰고 있지 않은지 확인하세요.",
+    },
+    dut: {
+      what: "측정 중 DUT(J6)가 분리되어 보드가 측정을 멈췄습니다",
+      next: "측정 기기의 USB 연결이 끊겼습니다. → J6의 케이블을 확인하고, DUT가 다시 ‘준비됨’이 되면 측정하세요.",
+    },
+    guard: {
+      what: "안전 가드가 작동해 보드가 측정을 멈췄습니다",
+      next: "출력이 가드 시간(500 ms)을 넘겼거나 펌웨어가 늦었습니다. → 누름 유지·솔레노이드 구동 시간과 솔레노이드 걸림을 확인하세요. 가드가 풀리면(가드: 정상) 다시 측정할 수 있습니다.",
+    },
+  };
+  // A fail-safe stop -> { kind, text } for the page's alert. ms: the board's hb_ms (heartbeat), if known.
+  // stale: the line is a leftover of an earlier connection (no run of this page was active), e.g. the port stop
+  // the board sends first after a reconnect.
+  function failsafeMessage(reason, { hbMs = null, stale = false } = {}) {
+    const f = FAILSAFE[reason];
+    let what = f ? f.what : `보드가 스스로 측정을 멈췄습니다 (FAILSAFE ${reason || "?"})`;
+    if (reason === "heartbeat" && hbMs) what = what.replace("(하트비트)", `(하트비트 ${hbMs / 1000} s)`);
+    if (stale) return { kind: "info", text: `이전 연결에서: ${what}. 보드는 안전하게 멈춰 있습니다. 측정을 다시 시작하면 됩니다.` };
+    return { kind: "error", text: `${what}. 모든 출력이 꺼졌습니다.\n${f ? f.next : "→ 보드 연결과 배선을 확인하고 다시 측정하세요."}` };
+  }
 
   // RES flags (src/match.h)
   const FLAGS = {
@@ -120,6 +179,12 @@
   function hasStim(raw) {
     const fw = parseFw(raw);
     return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= STIM_SINCE_PATCH;
+  }
+
+  // Does this (supported) firmware enforce the closer limits / fail-safe stops (0.11.5+, CLOSERLIM)?
+  function hasCloserLimits(raw) {
+    const fw = parseFw(raw);
+    return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= CLOSER_SINCE_PATCH;
   }
 
   // RES cycle suffix (0.11.3+): stim=<fixed|rand>;blk=;iv_us=;hold_us=;phase_us=;dt_us= (dt_us -1.000 on the first
@@ -210,6 +275,15 @@
             rptlogSkipped: num(f.rptlog_skipped),
             txRefused: num(f.tx_refused),
           },
+          // 0.11.5+: closer limits, heartbeat, fail-safe stops and reset cause (older firmware: "" / null)
+          closerLim: f.closer_lim || "",
+          closerMaxMs: num(f.closer_max_ms),
+          closerDutyPct: num(f.closer_duty_pct),
+          closerWaits: num(f.closer_waits),
+          hbMs: num(f.hb_ms),
+          failsafes: num(f.failsafes),
+          failsafe: f.failsafe || "",
+          reset: f.reset || "",
         };
       case "RES": {
         const sample = parseRes(text);
@@ -224,6 +298,11 @@
         const s = stimFields(f, "mode");
         return { type: "stim", mode: s.stim, block: s.block, ivMinMs: s.ivMinMs, ivMaxMs: s.ivMaxMs, holdMinMs: s.holdMinMs, holdMaxMs: s.holdMaxMs, phaseMaxUs: s.phaseMaxUs, seed: s.seed, clamped: s.clamped };
       }
+      case "CLOSERLIM":
+        // CLOSERLIM;profile=<switch|hall|custom>;max_ms=;duty_pct= (0.11.5+)
+        return { type: "closerlim", profile: f.profile || "", maxMs: num(f.max_ms), dutyPct: num(f.duty_pct) };
+      case "HEARTBEAT":
+        return { type: "heartbeat", ms: num(f.ms) };
       case "CLICKCH":
         return { type: "clickch", target: f.target || "", wiring: f.wiring || "", onset: f.onset || "" };
       case "ERR":
@@ -275,8 +354,12 @@
 
   // Run plan from the form. -> { error } or { lines, settings }. lines[] are sent in order; CLICKCH waits for
   // the board's CLICKCH; echo before CLICKRUN is sent (the page never queues more than the 4-line cmdq).
+  // p.closer: the closer limits the board enforces for this run (closerLimits(), default SWITCH: older 0.11.x
+  // firmware has no limiter, the page keeps the SWITCH limits for it). p.closerCmd: a CLOSERLIM line to send before
+  // CLICKCH, or "" (the page's start sequence sends it itself, after a fresh STATUS: closerPlan). p.stimSpread: the form's random spread (%), only for the suggested valid setting.
   function planClick(p) {
     const { target, wiring, onset, intervalMs, holdMs, count, dutPoll } = p;
+    const closer = closerOf(p.closer);
     const L = LIMITS.click;
     if (!checkTarget(target)) return { error: "대상은 버튼 1–32 또는 키 usage 4–255입니다." };
     if (!WIRINGS.includes(wiring)) return { error: "배선은 gnd, vcc, matrix 중 하나입니다." };
@@ -290,10 +373,23 @@
     if (dutPoll) lines.push(`DUTPOLL ${dutPoll === "frame" ? "FRAME" : "BINTERVAL"}`);
     const st = planStim(p.stim, intervalMs, holdMs);
     if (st.error) return { error: st.error };
+    const cc = closerCheck(intervalMs, holdMs, st.stim, closer);
+    if (cc.error) {
+      const sg = closerSuggest({ intervalMs, holdMs, stim: st.stim, spreadPct: p.stimSpread, closer, code: cc.code });
+      return { error: cc.error, suggest: sg, closerError: cc.code };
+    }
+    if (p.closerCmd) {
+      if (checkCommand(p.closerCmd)) return { error: `보내지 않음: ${p.closerCmd}` };
+      lines.push(p.closerCmd);
+    }
     lines.push(`CLICKCH ${target} ${wiring} ${onset}`);
     if (st.line) lines.push(st.line);
     lines.push(`CLICKRUN ${intervalMs} ${holdMs} ${count}`);
-    return { lines, settings: { mode: "click", target, wiring, onset, intervalMs, holdMs, count, dutPoll: dutPoll || "", stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs) } };
+    return {
+      lines,
+      notes: cc.notes,
+      settings: { mode: "click", target, wiring, onset, intervalMs, holdMs, count, dutPoll: dutPoll || "", stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs), closer },
+    };
   }
 
   // pollN: also arm a POLLRATE capture of pollN intervals before SOLRUN (the solenoid moves the sensor, the
@@ -398,9 +494,121 @@
     return true;
   }
 
+  // ------------------------------------------------------------ closer limits (firmware 0.11.5+, src/ctl.c)
+  const CLOSER_NAME = { switch: "일반 스위치", hall: "홀 센서", custom: "사용자 한계" };
+  const closerName = (c) => CLOSER_NAME[c && c.profile] || (c && c.profile) || "?";
+  // { profile, maxMs, dutyPct } with sane values (anything missing: SWITCH)
+  function closerOf(c) {
+    if (!c || !(c.maxMs >= 1) || !(c.dutyPct >= 1)) return { ...CLOSER.switch };
+    return { profile: c.profile || "custom", maxMs: Math.min(c.maxMs, CLOSER.switch.maxMs), dutyPct: Math.min(c.dutyPct, CLOSER.switch.dutyPct) };
+  }
+  // The limits a run will meet: the profile chosen on the page (switch | hall) and the board's active limits
+  // (STATE closer_lim / CLOSERLIM reply, null when unknown), whichever is tighter in each value. The board never
+  // gets looser limits from the page on its own: a board set to HALL or a custom profile keeps it.
+  function closerLimits(selected, board) {
+    const want = CLOSER[selected] || CLOSER.switch;
+    if (!board || !(board.maxMs >= 1) || !(board.dutyPct >= 1)) return { ...want };
+    const maxMs = Math.min(want.maxMs, board.maxMs);
+    const dutyPct = Math.min(want.dutyPct, board.dutyPct);
+    const profile = maxMs === want.maxMs && dutyPct === want.dutyPct ? want.profile : board.profile || "custom";
+    return { profile, maxMs, dutyPct };
+  }
+  // What the board must be set to before a click run (or when the closer mode control changes): the component-wise
+  // minimum of the chosen profile and the board's active limits. The board's own limits are kept when they are already
+  // at least as tight in both values (cmd ""); otherwise the named profile that is exactly that minimum, or the custom
+  // values (CLOSERLIM <max_ms> <duty_pct>, which the firmware accepts up to 498 / 50). board null (unknown): the named
+  // profile. -> { cmd, target: { profile, maxMs, dutyPct } }
+  function closerPlan(selected, board) {
+    const want = CLOSER[selected] || CLOSER.switch;
+    if (!board || !(board.maxMs >= 1) || !(board.dutyPct >= 1)) return { cmd: `CLOSERLIM ${want.profile.toUpperCase()}`, target: { ...want } };
+    const b = closerOf(board);
+    if (b.maxMs <= want.maxMs && b.dutyPct <= want.dutyPct) return { cmd: "", target: b };
+    const maxMs = Math.min(want.maxMs, b.maxMs);
+    const dutyPct = Math.min(want.dutyPct, b.dutyPct);
+    const named = Object.values(CLOSER).find((c) => c.maxMs === maxMs && c.dutyPct === dutyPct);
+    if (named) return { cmd: `CLOSERLIM ${named.profile.toUpperCase()}`, target: { ...named } };
+    return { cmd: `CLOSERLIM ${maxMs} ${dutyPct}`, target: { profile: "custom", maxMs, dutyPct } };
+  }
+  // the board's limits (STATE / CLOSERLIM reply) are at least as tight as target in both values
+  function closerSatisfies(board, target) {
+    return !!board && board.maxMs >= 1 && board.dutyPct >= 1 && board.maxMs <= target.maxMs && board.dutyPct <= target.dutyPct;
+  }
+  const pct1 = (x) => (Math.round(x * 10) / 10).toLocaleString("ko-KR");
+
+  // The firmware's CLICKRUN check (src/ctl.c click_limits) for a click run: interval / hold of the run and the STIM
+  // the page arms (planStim().stim: null or fixed = the fixed pattern; rand = the range; ab / abx = both).
+  //   per closure: fixed / A hold <= max_ms, random hold_max <= max_ms                  -> ERR reason=hold
+  //   duty:        fixed / A hold * 100 <= duty * interval, random (hold_min + hold_max) * 100 <= duty * (iv_min + iv_max)
+  //                                                                                     -> ERR reason=duty
+  // -> { ok, notes } | { error, code: "hold" | "duty", notes }. notes: what still passes but is worth knowing (a random
+  // cycle above the duty that the board delays: STATE closer_waits).
+  function closerCheck(intervalMs, holdMs, stim, lim) {
+    const c = closerOf(lim);
+    const name = closerName(c);
+    const mode = !stim ? "fixed" : stim.mode;
+    const fixedPart = mode === "fixed" || mode === "ab" || mode === "abx";
+    const randPart = mode === "rand" || mode === "ab" || mode === "abx";
+    const notes = [];
+    if (fixedPart && holdMs > c.maxMs)
+      return { error: `누름 유지 ${holdMs} ms가 클로저 한계(${name}: 1회 최대 ${c.maxMs} ms)를 넘습니다${mode === "fixed" ? "" : " (A/B의 고정 블록)"}.`, code: "hold", notes };
+    if (randPart && stim.holdMax > c.maxMs)
+      return { error: `무작위 유지 최대 ${stim.holdMax} ms가 클로저 한계(${name}: 1회 최대 ${c.maxMs} ms)를 넘습니다.`, code: "hold", notes };
+    if (fixedPart && holdMs * 100 > c.dutyPct * intervalMs)
+      return { error: `누름 유지/간격(듀티) ${pct1((100 * holdMs) / intervalMs)} %가 최대 ${c.dutyPct} %를 넘습니다 (펌웨어 클로저 한계, ${name}).`, code: "duty", notes };
+    if (randPart && (stim.holdMin + stim.holdMax) * 100 > c.dutyPct * (stim.ivMin + stim.ivMax))
+      return {
+        error: `무작위 범위의 평균 듀티 ${pct1((100 * (stim.holdMin + stim.holdMax)) / (stim.ivMin + stim.ivMax))} % (유지 ${stim.holdMin}–${stim.holdMax} ms / 간격 ${stim.ivMin}–${stim.ivMax} ms)가 최대 ${c.dutyPct} %를 넘습니다 (펌웨어 클로저 한계, ${name}).`,
+        code: "duty",
+        notes,
+      };
+    // worst random cycle: the board accepts the run (the mean fits) and delays only the cycles the credit cannot cover
+    if (randPart && stim.holdMax * 100 > c.dutyPct * stim.ivMin)
+      notes.push(`가장 긴 유지와 가장 짧은 간격이 겹친 회차(${stim.holdMax}/${stim.ivMin} ms = ${pct1((100 * stim.holdMax) / stim.ivMin)} %)는 듀티 한계 ${c.dutyPct} %를 넘어, 크레딧이 모자라면 보드가 그 회차를 조금 늦춥니다 (STATE closer_waits). 평균은 한계 안이라 측정은 됩니다.`);
+    return { ok: true, notes };
+  }
+
+  // A valid setting close to the requested one when closerCheck refuses it: the longest hold below it (same interval)
+  // and the shortest interval above it (same hold), each with the random ranges the page would derive (stimRanges with
+  // spreadPct). A longer interval only helps the duty (code "duty"); a hold over the maximum needs a shorter hold.
+  // -> { holdMs, intervalMs, text } (either value null if there is none)
+  function closerSuggest({ intervalMs, holdMs, stim, spreadPct, closer, code = "duty" }) {
+    const c = closerOf(closer);
+    const mode = !stim ? null : stim.mode;
+    const rangesOf = (iv, h) => {
+      if (!mode || mode === "fixed") return stim;
+      if (!(spreadPct >= 0)) return null;
+      return { ...stim, ...stimRanges(iv, h, spreadPct) };
+    };
+    const ok = (iv, h) => {
+      const st = rangesOf(iv, h);
+      if (mode && mode !== "fixed" && !st) return false;
+      return h >= 1 && h < iv && !closerCheck(iv, h, st, c).error && (!st || mode === "fixed" || !planStim(st, iv, h).error);
+    };
+    let hold = null;
+    for (let h = Math.min(holdMs - 1, c.maxMs); h >= 1; h--)
+      if (ok(intervalMs, h)) {
+        hold = h;
+        break;
+      }
+    let iv = null;
+    if (code === "duty" && holdMs <= c.maxMs)
+      for (let i = intervalMs + 1; i <= LIMITS.click.maxIntervalMs; i++)
+        if (ok(i, holdMs)) {
+          iv = i;
+          break;
+        }
+    const parts = [];
+    if (hold !== null) parts.push(`누름 유지를 ${hold} ms 이하로 줄이기`);
+    if (iv !== null) parts.push(`간격을 ${iv} ms 이상으로 늘리기`);
+    const text = parts.length ? `→ 가능한 설정: ${parts.join(" 또는 ")}${mode && mode !== "fixed" ? " (무작위 범위 ±% 그대로)" : ""}.` : "→ 누름 유지를 줄이거나 간격을 늘리세요.";
+    return { holdMs: hold, intervalMs: iv, text };
+  }
+
   // Last gate before a line goes to the board: only the commands this page uses, within firmware limits.
   // Returns "" when the line may be sent, else the reason. EMOUT, CLOSE, OPEN, PULSE, RPTLOG are never sent.
-  function checkCommand(line) {
+  // ctx (optional): { closer, stim } of the run being started: CLICKRUN is then also checked against those closer
+  // limits (closerCheck); without it, against the SWITCH per-closure maximum only.
+  function checkCommand(line, ctx = {}) {
     const s = String(line);
     if (s.length > LIMITS.lineMax) return "명령이 너무 깁니다";
     if (/[\r\n]/.test(s)) return "명령에 줄바꿈이 있습니다";
@@ -423,8 +631,23 @@
         if (ints.length !== 3 || !ints.every(isInt)) return "CLICKRUN 인자 오류";
         if (du < 1 || du >= iv || iv > LIMITS.click.maxIntervalMs || n < 1 || n > LIMITS.click.maxCount) return "CLICKRUN 범위 오류";
         if (du > LIMITS.click.maxHoldMs) return `누름 유지 ${du} ms > ${LIMITS.click.maxHoldMs} ms`;
+        if (ctx.closer) {
+          const c = closerOf(ctx.closer);
+          if (du > c.maxMs && (!ctx.stim || ctx.stim.mode !== "rand")) return `누름 유지 ${du} ms > 클로저 한계 ${c.maxMs} ms`;
+          if (ctx.stim !== undefined) {
+            const cc = closerCheck(iv, du, ctx.stim, c);
+            if (cc.error) return cc.error;
+          }
+        }
         return "";
       }
+      case "CLOSERLIM":
+        // the named profiles, or custom limits no looser than SWITCH (the page sends those only to keep a board's
+        // tighter value when the chosen profile is tighter in the other one: closerPlan)
+        if (args.length === 1 && (args[0] === "SWITCH" || args[0] === "HALL")) return "";
+        return args.length === 2 && ints.every(isInt) && ints[0] >= 1 && ints[0] <= CLOSER.switch.maxMs && ints[1] >= 1 && ints[1] <= CLOSER.switch.dutyPct
+          ? ""
+          : `CLOSERLIM 인자 오류 (SWITCH, HALL 또는 1–${CLOSER.switch.maxMs} ms · 1–${CLOSER.switch.dutyPct} %)`;
       case "STIM":
         return checkStim(args);
       case "SOLRUN": {
@@ -480,5 +703,5 @@
     motion: "MOTION 엣지 (J13)",
   };
 
-  return { FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, STIM_SINCE_PATCH, STIM_MODES, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
+  return { FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
 });

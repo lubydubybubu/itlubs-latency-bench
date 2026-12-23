@@ -17,6 +17,17 @@
  *     so a seed replays the firmware's schedule. RES lines get ;stim=;blk=;iv_us=;hold_us=;phase_us=;dt_us=, RUN and
  *     DONE the stim / seed fields. Older fw: ERR;cmd=STIM;reason=unknown and no suffixes.
  *   DUTPOLL FRAME|BINTERVAL, RPTLOG ON|OFF, EMOUT, CLOSE, OPEN, PULSE, STOP -> STOPPED, unknown -> ERR;cmd=X;reason=unknown
+ *   Closer limits and fail-safe stops (fw 0.11.5+, src/ctl.c, hardware/README.md 4.1):
+ *     CLOSERLIM [SWITCH|HALL|<max_ms> <duty_pct>] -> CLOSERLIM;profile=;max_ms=;duty_pct=  | ERR;cmd=CLOSERLIM;reason=args|busy
+ *     HEARTBEAT [<ms 2000..60000>] -> HEARTBEAT;ms=  | ERR;cmd=HEARTBEAT;reason=args
+ *     CLICKRUN checks click_limits (hold <= max_ms, hold/interval and the RAND range mean <= duty) -> reason=hold|duty;
+ *     PULSE 1..max_ms (reason=hold_ms;max_ms=), CLOSE = PULSE max_ms, busy during a run, reason=duty;wait_ms= from the
+ *     rolling duty credit (refills duty x elapsed, drains while closed, capped at one worst-case closure); a run cycle
+ *     without credit waits (STATE closer_waits).
+ *     Fail-safe: ERR;cmd=FAILSAFE;reason=<why> then STOPPED, after a STOP-like stop: heartbeat (no byte from the host
+ *     for hb_ms while a run or closure is active), port (detach() while active: DTR drop), usb (usbDrop()), dut
+ *     (detachDut() during a run that had the DUT), guard (tripGuard() while active). Lines the host cannot take yet
+ *     are held and sent first when it attaches again. STATE gets the 0.11.5 tail (closer_lim ... reset=).
  * Virtual DUTs (opts.preset, PRESETS below): 1 kHz full speed, 4 / 8 kHz high speed and high-bandwidth 16 / 24 kHz
  * (2 or 3 transactions per microframe: reports in pairs / triples ~18 µs apart, latency U(0, 125 µs)).
  * opts.detect = a "benchmark-detecting" DUT: after DETECT_RUN cycles with the same whole-ms interval and hold it
@@ -53,6 +64,16 @@
   const MAX_ON_MS = 500; // CTL_MAX_ON_MS
   const GUARD_MARGIN_MS = 2; // CTL_GUARD_MARGIN_MS
   const LINE_MAX = 63; // CMDQ_LINE_MAX - 1
+  // closer limits (include/ctl.h): SWITCH 498 ms / 50 %, HALL 20 ms / 10 %; worst physical closure = hold + 2 ms + 20 µs
+  const CLOSER_PROFILES = { switch: [498, 50], hall: [20, 10] };
+  const CLOSER_SLACK_MS = GUARD_MARGIN_MS + 0.02;
+  const HB_MS = 10000, HB_MIN_MS = 2000, HB_MAX_MS = 60000; // CTL_HB_MS, CTL_HB_MIN_MS, CTL_HB_MAX_MS
+  // ctl.c arg_u32: plain decimal digits only, at most 10 of them, <= max
+  function argU32(a, max) {
+    if (!a || !/^\d{1,10}$/.test(a)) return null;
+    const v = Number(a);
+    return v <= max ? v : null;
+  }
 
   // virtual DUTs: descriptor values the board would report (DUTIF / STATE)
   const PRESETS = {
@@ -190,7 +211,9 @@
     constructor(opts = {}) {
       const preset = PRESETS[opts.preset] || {};
       this.o = {
-        fw: "0.11.3",
+        fw: "0.11.5",
+        reset: "por", // STATE reset= (0.11.5+)
+        linkFailsafe: true, // 0.11.5+: detach() while a run or closure is active = DTR drop -> FAILSAFE port
         seed: 1,
         dut: "configured", // STATE dut=: off | idle | enum | configured | error
         dutVid: "1209",
@@ -231,6 +254,181 @@
       this.sent = []; // every line received (tests)
       this.stim = null; // armed STIM config (one-shot), null = fixed
       this.hbSlot = 0;
+      // 0.11.5 closer limiter and fail-safe state (src/ctl.c cl / fs)
+      this.cl = { prof: "switch", maxMs: 498, duty: 50, credit: 498 + CLOSER_SLACK_MS, t: this.sched.now(), on: false, cutAt: 0, waits: 0, rel: null };
+      this.fs = { hbMs: HB_MS, hbT: this.sched.now(), count: 0, last: null, dutSeen: false };
+      this.held = []; // fail-safe lines not yet taken by a host (sent first on attach)
+    }
+
+    // ---- 0.11.5 closer limits
+    hasCloser() {
+      return this.fwPatch() >= 5;
+    }
+    clCap() {
+      return this.cl.maxMs + CLOSER_SLACK_MS;
+    }
+    // ctl.c cl_update: signed credit (ms of on-time), refilled at duty x elapsed and charged the physical on-time
+    // since the last update: while closed, up to the release or the guard cutoff (cutAt), whichever comes first.
+    // Nothing saturates it at zero; it is capped at one worst-case maximum closure.
+    clUpdate(now = this.sched.now()) {
+      const c = this.cl;
+      if (now <= c.t) return;
+      const dt = now - c.t;
+      const on = c.on && c.cutAt > c.t ? Math.min(dt, Math.min(now, c.cutAt) - c.t) : 0;
+      c.t = now;
+      c.credit = Math.min(this.clCap(), c.credit + (dt * c.duty) / 100 - on);
+    }
+    // worst-case physical on-time of a closure commanded for hold ms (ctl.c cl_worst)
+    clWorst(hold) {
+      return Math.min(hold, this.cl.maxMs) + CLOSER_SLACK_MS;
+    }
+    // ms until a closure of hold ms is covered by the credit (0 = now)
+    clWait(hold, now = this.sched.now()) {
+      this.clUpdate(now);
+      const need = this.clWorst(hold);
+      return this.cl.credit >= need ? 0 : Math.ceil(((need - this.cl.credit) * 100) / this.cl.duty);
+    }
+    // ctl.c closer_set: the closer closes at t for hold ms (the cutoff only ever moves earlier) / opens at t; the
+    // credit is charged the time it really stayed closed (OPEN, STOP, release), not the time requested
+    clClose(t, hold) {
+      const c = this.cl;
+      this.clUpdate(t);
+      const cut = t + this.clWorst(hold);
+      if (!c.on || cut < c.cutAt) c.cutAt = cut;
+      c.on = true;
+    }
+    clOpen(t) {
+      this.clUpdate(t);
+      this.cl.on = false;
+    }
+    // ctl.c click_limits for the armed STIM: null ok, else "hold" | "duty"
+    clickLimits(iv, du) {
+      const c = this.stim || { mode: "fixed" };
+      const fixed = c.mode === "fixed", ab = c.mode === "ab" || c.mode === "abx";
+      const { maxMs, duty } = this.cl;
+      if ((fixed || ab) && du > maxMs) return "hold";
+      if (!fixed && c.holdMax > maxMs) return "hold";
+      if ((fixed || ab) && du * 100 > duty * iv) return "duty";
+      if (!fixed && (c.holdMin + c.holdMax) * 100 > duty * (c.ivMin + c.ivMax)) return "duty";
+      return null;
+    }
+    closerlimCmd(args) {
+      const c = this.cl;
+      const reply = () => this.emit(`CLOSERLIM;profile=${c.prof};max_ms=${c.maxMs};duty_pct=${c.duty}`);
+      if (!args.length) return reply();
+      const named = args.length === 1 && (args[0] === "SWITCH" || args[0] === "HALL");
+      const mx = args.length === 2 ? argU32(args[0], 498) : null, dt = args.length === 2 ? argU32(args[1], 50) : null;
+      const custom = !!mx && !!dt;
+      if (!named && !custom) return this.emit("ERR;cmd=CLOSERLIM;reason=args;max_ms=498;duty_pct=50");
+      if (this.run || c.on) return this.emit("ERR;cmd=CLOSERLIM;reason=busy");
+      this.clUpdate();
+      if (named) [c.maxMs, c.duty] = CLOSER_PROFILES[args[0].toLowerCase()];
+      else [c.maxMs, c.duty] = [mx, dt];
+      c.prof = named ? args[0].toLowerCase() : "custom";
+      c.credit = Math.min(c.credit, this.clCap());
+      reply();
+    }
+    heartbeatCmd(args) {
+      if (args.length) {
+        const v = args.length === 1 ? argU32(args[0], HB_MAX_MS) : null;
+        if (v === null || v < HB_MIN_MS) return this.emit("ERR;cmd=HEARTBEAT;reason=args");
+        this.fs.hbMs = v;
+      }
+      this.emit(`HEARTBEAT;ms=${this.fs.hbMs}`);
+    }
+    // CLOSE | OPEN | PULSE <ms> (0.11.5 closer_cmd)
+    closerCmd(cmd, args) {
+      const c = this.cl;
+      const pulse = cmd === "PULSE", open = cmd === "OPEN";
+      if (args.length > 1 || (!pulse && args.length) || (pulse && !args.length)) return this.emit(`ERR;cmd=${cmd};reason=args`);
+      let ms = c.maxMs;
+      if (pulse) {
+        ms = argU32(args[0], 0xffffffff);
+        if (!ms || ms > c.maxMs) return this.emit(`ERR;cmd=PULSE;reason=hold_ms;max_ms=${c.maxMs}`);
+      }
+      if (this.run) return this.emit(`ERR;cmd=${cmd};reason=busy`);
+      const now = this.sched.now();
+      if (open) return this.closerOpen(now);
+      if (this.guardLatched) return this.emit(`ERR;cmd=${cmd};reason=guard`);
+      if (c.on) this.closerOpen(now);
+      const wait = this.clWait(ms, now);
+      if (wait) return this.emit(`ERR;cmd=${cmd};reason=duty;wait_ms=${wait}`);
+      this.clClose(now, ms);
+      this.emit(`ACT;on=1;t_us=${f3(this.tUs(now))}`);
+      this.activate();
+      c.rel = this.at(now + ms, () => this.closerOpen(now + ms));
+    }
+    closerOpen(t) {
+      const c = this.cl;
+      if (c.rel) this.sched.clearTimeout(c.rel), this.timers.delete(c.rel);
+      c.rel = null;
+      if (!c.on) return;
+      this.clOpen(t);
+      this.emit(`ACT;on=0;t_us=${f3(this.tUs(t))}`);
+    }
+
+    // ---- 0.11.5 fail-safe stops (src/ctl.c safety_poll / link_lost)
+    active() {
+      return !!this.run || this.cl.on;
+    }
+    // something became active: the heartbeat counts from now; watch it while anything stays active
+    activate() {
+      if (!this.hasCloser()) return;
+      const now = this.sched.now();
+      if (!this.hbWatching) this.fs.hbT = now;
+      if (this.hbWatching) return;
+      this.hbWatching = true;
+      const tick = () => {
+        if (!this.active()) return void (this.hbWatching = false);
+        if (this.sched.now() - this.fs.hbT > this.fs.hbMs) {
+          this.hbWatching = false;
+          return this.failsafe("heartbeat");
+        }
+        this.hbTimer = this.at(this.sched.now() + 50, tick);
+      };
+      this.hbTimer = this.at(now + 50, tick);
+    }
+    failsafe(why) {
+      this.stopCore();
+      this.hbWatching = false;
+      this.fs.count++;
+      this.fs.last = why;
+      this.emitHeld(`ERR;cmd=FAILSAFE;reason=${why}`);
+      this.emitHeld("STOPPED");
+    }
+    // a line the firmware retries until sent: held while no host is attached
+    emitHeld(line) {
+      if (this.onLine) this.emit(line);
+      else this.held.push(line);
+    }
+    // a host opened the port: lines held from before go out first
+    attach(fn) {
+      this.onLine = fn;
+      const held = this.held;
+      this.held = [];
+      for (const l of held) this.emit(l);
+    }
+    // test hooks: the CONTROL USB link drops (unplug, suspend) / the board resets (power, NRST, IWDG...)
+    usbDrop() {
+      this.onLine = null;
+      if (this.hasCloser() && this.active()) this.failsafe("usb");
+      this.rx = "";
+    }
+    reboot(cause = "pin") {
+      for (const id of [...this.timers, ...this.late]) this.sched.clearTimeout(id);
+      this.timers.clear();
+      this.late.clear();
+      this.run = null;
+      this.stim = null;
+      this.pr = null;
+      this.held = [];
+      this.hbWatching = false;
+      this.guardLatched = 0;
+      this.o.reset = cause;
+      const now = this.sched.now();
+      this.cl = { prof: "switch", maxMs: 498, duty: 50, credit: 498 + CLOSER_SLACK_MS, t: now, on: false, cutAt: 0, waits: 0, rel: null };
+      this.fs = { hbMs: HB_MS, hbT: now, count: 0, last: null, dutSeen: false };
+      this.boot = now;
     }
 
     // switch the virtual DUT (page: the 가상 DUT select) while no run is active
@@ -245,6 +443,7 @@
     // ---- host side
     write(data) {
       const text = typeof data === "string" ? data : new TextDecoder().decode(data);
+      if (text.length) this.fs.hbT = this.sched.now(); // any byte from the host refreshes the heartbeat
       for (const c of text) {
         if (c !== "\r" && c !== "\n") {
           this.rx += c;
@@ -269,9 +468,14 @@
       this.run = null;
       this.onLine = null;
     }
-    // host port closed: the board keeps doing whatever it was doing (a run continues), lines go nowhere
+    // host port closed. Up to 0.11.4 the board keeps doing whatever it was doing (a run continues), lines go nowhere;
+    // 0.11.5+ sees the DTR drop: an active run or closure stops (FAILSAFE port, held for the next host), queued and
+    // half-received lines are dropped. Nothing active: no line (outputs off).
     detach() {
       this.onLine = null;
+      if (!this.hasCloser() || !this.o.linkFailsafe) return;
+      this.rx = "";
+      if (this.active()) this.failsafe("port");
     }
 
     // ---- test hooks
@@ -286,10 +490,12 @@
     detachDut() {
       this.o.dut = "idle";
       this.emit("DUT;state=detached");
+      if (this.hasCloser() && this.run && this.fs.dutSeen) this.failsafe("dut");
     }
     tripGuard(reason = "max_on") {
       this.trips[reason] = (this.trips[reason] || 0) + 1;
       this.emit(`ERR;cmd=GUARD;reason=${reason};trips=${this.trips[reason]}`);
+      if (this.hasCloser() && this.active()) this.failsafe("guard");
     }
 
     // ---- internals
@@ -362,6 +568,10 @@
         const hb = !ok ? "0" : this.o.dutHb === "unsupported" ? "unsupported" : String(this.hb());
         line += `;dut_hb=${hb};dut_report_period_us=${ok ? fmtUs(this.o.dutPeriodUs) : "0"};dut_pid_odd=0;dut_q_max=3;usbh_isr_max_cyc=900;usbh_isr_mean_cyc=310;rpt_max_cyc=1200;rptlog_skipped=0;tx_refused=0`;
       }
+      if (this.hasCloser()) {
+        const c = this.cl, f = this.fs;
+        line += `;closer_lim=${c.prof};closer_max_ms=${c.maxMs};closer_duty_pct=${c.duty};closer_waits=${c.waits};hb_ms=${f.hbMs};failsafes=${f.count};failsafe=${f.last || "none"};reset=${this.o.reset}`;
+      }
       return line;
     }
 
@@ -393,7 +603,10 @@
         const iv = atol(a1), du = atol(a2), n = atol(a3);
         if (iv <= 0 || iv > 60000 || du <= 0 || du >= iv || n <= 0 || n > 100000 || a4) return this.emit("ERR;cmd=CLICKRUN;reason=args");
         if (!this.cfg) return this.emit("ERR;cmd=CLICKRUN;reason=unconfigured");
-        if (!this.stimBaseOk(du)) return this.emit("ERR;cmd=CLICKRUN;reason=hold");
+        const lim = this.hasCloser() ? this.clickLimits(iv, du) : null;
+        if (!this.stimBaseOk(du) || lim === "hold") return this.emit("ERR;cmd=CLICKRUN;reason=hold");
+        if (lim) return this.emit(`ERR;cmd=CLICKRUN;reason=duty;duty_pct=${this.cl.duty};max_ms=${this.cl.maxMs}`);
+        if (this.hasCloser() && this.guardLatched) return this.emit("ERR;cmd=CLICKRUN;reason=guard");
         return this.startClick(iv, du, n);
       }
       if (cmd === "EMOUT") {
@@ -410,6 +623,9 @@
         this.rptLog = a1 === "ON";
         return this.emit(`RPTLOG;on=${this.rptLog ? 1 : 0}`);
       }
+      if (this.hasCloser() && (cmd === "CLOSE" || cmd === "OPEN" || cmd === "PULSE")) return this.closerCmd(cmd, line.split(" ").filter(Boolean).slice(1));
+      if (cmd === "CLOSERLIM" && this.hasCloser()) return this.closerlimCmd(line.split(" ").filter(Boolean).slice(1));
+      if (cmd === "HEARTBEAT" && this.hasCloser()) return this.heartbeatCmd(line.split(" ").filter(Boolean).slice(1));
       if (cmd === "CLOSE" || cmd === "OPEN") {
         if (a1) return this.emit(`ERR;cmd=${cmd};reason=args`);
         return this.emit(`ACT;on=${cmd === "CLOSE" ? 1 : 0};t_us=${f3(this.tUs(this.sched.now()))}`);
@@ -477,24 +693,32 @@
       return r.seen.length === DETECT_RUN && r.seen.every((k) => k === key && !k.startsWith("x"));
     }
     // plan of the next cycle of run r, with dt from the previous onset
-    cyclePlan(r, T) {
-      const p = r.st.plan.next(r.index);
+    cyclePlan(r, T, planned = null) {
+      const p = planned || r.st.plan.next(r.index);
       const cy = { ...p, dtUs: r.lastT === null ? null : (T - r.lastT) * 1000 };
       r.lastT = T;
       cy.fast = this.detected(r, cy);
       return cy;
     }
 
-    stop() {
+    // everything a STOP does except the STOPPED line (ctl_stop): also the fail-safe stops
+    stopCore() {
       this.stim = null; // STOP disarms STIM
       for (const id of this.timers) this.sched.clearTimeout(id);
       this.timers.clear();
       this.pr = null; // STOP discards a POLLRATE capture or dump
       const r = this.run;
       this.run = null;
-      const t = f3(this.tUs(this.sched.now()));
+      const now = this.sched.now();
+      if (this.cl.on) this.clOpen(now); // the credit keeps what it had (signed), only the time really closed is charged
+      this.cl.rel = null;
+      this.hbWatching = false;
+      const t = f3(this.tUs(now));
       if (r && r.solOn) this.emit(`SOL;n=${Math.min(r.index, 255)};on=0;t_us=${t}`);
       this.emit(`ACT;on=0;t_us=${t}`); // port_stop_board opens the closer
+    }
+    stop() {
+      this.stopCore();
       this.emit("STOPPED");
     }
 
@@ -636,15 +860,33 @@
       this.run = r;
       const mode = c.kind === "k" ? "key" : "click";
       this.emit(`RUN;mode=${mode};actuator=closer;interval_ms=${iv};duration_ms=${du};count=${n};target=${c.target};wiring=${c.wiring};onset=${c.onset};capture=board-host${this.stimRunFields(st, true)}`);
+      this.runStarted();
       this.rate(r);
       const first = this.sched.now() + 10 + st.plan.phase0 / 1000;
-      const cycle = (T) => {
+      const cycle = (T0) => {
         if (this.run !== r) return;
         if (r.index >= n) return;
+        if (this.hasCloser() && this.dutReady()) this.fs.dutSeen = true;
         r.index++;
         const i = r.index;
-        const cy = this.cyclePlan(r, T);
+        let T = T0;
+        const p = r.st.plan.next(r.index);
+        // 0.11.5: the hold is capped at max_ms, and a cycle whose closure the duty credit cannot cover waits for it
+        // (STATE closer_waits)
+        if (this.hasCloser()) {
+          p.holdUs = Math.min(p.holdUs, this.cl.maxMs * 1000);
+          const w = this.clWait(p.holdUs / 1000, T);
+          if (w) {
+            this.cl.waits++;
+            T += w;
+          }
+        }
+        const cy = this.cyclePlan(r, T, p);
         const hold = cy.holdUs / 1000, next = (cy.ivUs + cy.phaseUs) / 1000;
+        if (this.hasCloser()) {
+          this.at(T, () => this.run === r && this.clClose(T, hold));
+          this.at(T + hold, () => this.run === r && this.clOpen(T + hold));
+        }
         this.clickPhase(r, c, i, "press", T, hold, cy);
         this.clickPhase(r, c, i, "release", T + hold, next - hold, cy);
         if (hold >= MAX_ON_MS) this.at(T + MAX_ON_MS, () => this.run === r && (this.guardLatched = 1, this.tripGuard("max_on")));
@@ -692,16 +934,24 @@
       }
     }
 
+    // a run became active: heartbeat watch (0.11.5), DUT seen during the run
+    runStarted() {
+      this.fs.dutSeen = false;
+      this.activate();
+    }
+
     startSensor(iv, du, n) {
       if (this.run && this.run.kind === "click") this.emit(`ACT;on=0;t_us=${f3(this.tUs(this.sched.now()))}`);
       const st = this.takeStim(iv, du);
       const r = { kind: "sensor", count: n, index: 0, interval: iv, duration: du, solOn: false, st, lastT: null };
       this.run = r;
       this.emit(`RUN;mode=mouse-move-latch;actuator=solenoid;interval_ms=${iv};duration_ms=${du};count=${n};capture=board-host${this.stimRunFields(st, true)}`);
+      this.runStarted();
       this.rate(r);
       const first = this.sched.now() + 10 + st.plan.phase0 / 1000;
       const cycle = (T) => {
         if (this.run !== r || r.index >= n) return;
+        if (this.hasCloser() && this.dutReady()) this.fs.dutSeen = true;
         r.index++;
         const i = r.index;
         const cy = this.cyclePlan(r, T);

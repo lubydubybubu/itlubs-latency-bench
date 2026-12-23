@@ -10,11 +10,17 @@
   const PR = window.BenchPollrate;
   const UI = window.BenchUi;
   const AB = window.BenchAB;
+  const HB = window.BenchHeartbeat;
   const $ = (id) => document.getElementById(id);
   const PAGE = "itlubs-bench web 1.0.0 (web/benchmark)";
   const REPLY_MS = 1500;
   const STOP_MS = 2000;
   const STATUS_EVERY_MS = 2000;
+  // the board stops a run after hb_ms (default 10 s, 2 s at the least) without a byte from the host (firmware 0.11.5
+  // FAILSAFE heartbeat). STATUS goes out every hb_ms / 3 (2 s at most, hbPeriod); while configuring (each line waits
+  // for its reply) only after that long without a byte (CONFIG_QUIET_MS at most)
+  const CONFIG_QUIET_MS = 4000;
+  const HB_DEFAULT_MS = 10000;
   // POLLRATE (firmware 0.11.1+): intervals per capture, how long a person gets to move the mouse, how long the
   // interval dump may take once asked for
   const POLL_N = 4000;
@@ -24,6 +30,11 @@
   // DUT as the board reports it. periodUs = report period polled for (DUTIF period_us / STATE dut_report_period_us,
   // may have decimals: 62.5), svcUs = service interval (bInterval), hb = transactions per service interval
   // ("1", "2", "3", "unsupported"; "" on firmware before 0.11.2), diag = STATE host diagnostics (0.11.2+)
+  // board as it reports itself. closer = active closer limits { profile, maxMs, dutyPct, waits } (STATE closer_*, CLOSERLIM
+  // replies; firmware 0.11.5+, null before), hbMs / failsafes / failsafe / reset = the 0.11.5 STATE tail ("" / null before)
+  function newBoard() {
+    return { fw: "", fwCheck: null, tbHz: null, guardLatched: 0, drops: 0, closer: null, hbMs: null, failsafes: null, failsafe: "", reset: "" };
+  }
   function newDut() {
     return { state: "", vid: "", pid: "", speed: "", binterval: null, periodUs: null, svcUs: null, hb: "", mult: null, poll: "", lost: 0, resync: 0, rate: null, diag: null };
   }
@@ -53,12 +64,16 @@
     statusQ: [], // epochs of the STATUS queries sent and not yet answered (the board answers in order)
     op: 0, // start-sequence token: STOP, disconnect and guard trips bump it, so a pending start sends nothing more
     mode: "click",
-    board: { fw: "", fwCheck: null, tbHz: null, guardLatched: 0, drops: 0 },
+    board: newBoard(),
     dut: newDut(),
     guardTrips: [],
     session: null,
     waiters: [],
-    statusTimer: null,
+    statusTimer: null, // BenchHeartbeat clock (main-thread interval + worker) while connected
+    lastTx: 0, // performance.now() of the last line written to the board
+    lastStatus: 0, // ... of the last STATUS
+    runCtx: null, // { closer, stim } of the run being started: the CLICKRUN send gate checks it again
+    closerBusy: false, // a CLOSERLIM from the closer mode control is on its way
     stopTimer: null,
     log: [],
     series: null,
@@ -168,20 +183,26 @@
     }
     const board = mockBoard;
     const t = { kind: "mock", board, onLine: null, onGone: null };
-    board.onLine = (line) => t.onLine && t.onLine(line);
+    const fn = (line) => t.onLine && t.onLine(line);
+    // attach: lines the board held while no host was there (0.11.5 FAILSAFE port + STOPPED) come first, like a real board
+    if (board.attach) board.attach(fn);
+    else board.onLine = fn;
     t.send = makeSendQueue(async (line) => board.write(`${line}\r\n`));
     t.close = async () => board.detach();
     return t;
   }
 
   // every line to the board goes through here: firmware limits are checked again right before writing
-  async function send(line) {
-    const why = P.checkCommand(line);
+  // tok (STATUS only): the token the reply's STATE carries (m.tok), for a wait on the reply to this very STATUS
+  async function send(line, tok = null) {
+    const why = P.checkCommand(line, line.startsWith("CLICKRUN ") && app.runCtx ? app.runCtx : {});
     if (why) throw new Error(`보내지 않음: ${line} (${why})`);
     if (!app.t) throw new Error("보드가 연결되어 있지 않습니다.");
     logLine(`> ${line}`);
+    app.lastTx = performance.now();
+    if (line === "STATUS") app.lastStatus = app.lastTx;
     if (line !== "STATUS") return app.t.send(line);
-    const tok = { epoch: app.idleEpoch };
+    tok = tok || { epoch: app.idleEpoch };
     app.statusQ.push(tok);
     try {
       await app.t.send(line);
@@ -208,6 +229,19 @@
       app.waiters = app.waiters.filter((x) => x !== w);
     };
     return p;
+  }
+  // STATUS and the STATE that answers this very query (not a heartbeat's): the start sequence's fresh look at the board.
+  // Its token never confirms Start by itself (epoch -1).
+  async function freshStatus(op = null) {
+    const tok = { epoch: -1 };
+    const reply = expect((m) => m.type === "state" && m.tok === tok, REPLY_MS, "STATUS", op);
+    try {
+      await send("STATUS", tok);
+    } catch (e) {
+      reply.cancel();
+      throw e;
+    }
+    return reply;
   }
   async function request(line, match, what, op = null) {
     const reply = expect(match, REPLY_MS, what, op);
@@ -246,7 +280,8 @@
         alert("conn", "error", UI.linkLost(e));
         teardown();
       };
-      app.board = { fw: "", fwCheck: null, tbHz: null, guardLatched: 0, drops: 0 };
+      app.board = newBoard();
+      closerSetByPage = null;
       app.dut = newDut();
       app.guardTrips = [];
       app.boardRun = null;
@@ -261,9 +296,7 @@
       app.board.fwCheck = P.checkFirmware(st ? st.fw : null);
       alert("fw", app.board.fwCheck.ok ? "" : "error", UI.firmwareAdvice(app.board.fwCheck));
       if (app.link !== "connecting" || app.t !== t) return; // torn down meanwhile (cable pulled)
-      app.statusTimer = setInterval(() => {
-        if (app.link === "connected" && app.phase !== "configuring") send("STATUS").catch(() => {});
-      }, STATUS_EVERY_MS);
+      startHeartbeat();
       setLink("connected");
       setPhase("idle");
       // reconnect while a run is still active (cable pulled, page reloaded, reply lost): stop it first
@@ -276,6 +309,60 @@
       alert("conn", why.kind, why.text);
       await teardown();
     }
+  }
+
+  // ------------------------------------------------------------ heartbeat (STATUS every hb_ms / 3, 2 s at most, firmware 0.11.5 FAILSAFE heartbeat)
+  // Both clocks of BenchHeartbeat call beat(); it sends at most one STATUS per period. While configuring, the start
+  // sequence's own lines (each waits for its reply) keep the link busy and STATUS would interleave with them, so
+  // STATUS goes out then only after CONFIG_QUIET_MS without any line. In every other connected state it always goes out.
+  // The period follows the board's reported hb_ms: a third of it, 2 s at most, so one late tick or a STATUS delivered
+  // late still leaves margin at the 2 s minimum.
+  function hbPeriod() {
+    const hb = app.board.hbMs >= 1 ? app.board.hbMs : HB_DEFAULT_MS;
+    return Math.max(250, Math.min(STATUS_EVERY_MS, Math.floor(hb / 3)));
+  }
+  function beat() {
+    if (app.link !== "connected" || !app.t) return;
+    const now = performance.now();
+    const every = hbPeriod();
+    // two clocks call this: skip only a tick that comes well inside the period (the other clock just sent)
+    if (now - app.lastStatus < every * 0.75) return;
+    if (app.phase === "configuring" && now - app.lastTx < Math.min(CONFIG_QUIET_MS, every)) return;
+    send("STATUS").catch(() => {});
+  }
+  function startHeartbeat() {
+    stopHeartbeat();
+    app.statusTimer = HB.start(beat, hbPeriod());
+    app.statusTimer.every = hbPeriod();
+  }
+  function stopHeartbeat() {
+    if (app.statusTimer) app.statusTimer.stop();
+    app.statusTimer = null;
+  }
+  // the board reported another hb_ms: restart both clocks at the matching period
+  function retuneHeartbeat() {
+    if (app.statusTimer && app.statusTimer.every !== hbPeriod() && app.link === "connected") startHeartbeat();
+  }
+  // A hidden tab: with the worker clock STATUS keeps its pace. Without it the browser may slow the timer to once a
+  // minute after a few minutes; the board then stops the run safely (FAILSAFE heartbeat). Say so, and why there is no
+  // worker: a page opened from disk (file://), or a site that does not allow it (CSP worker-src / script-src).
+  const fromDisk = () => location.protocol === "file:";
+  function onVisibility() {
+    if (document.visibilityState === "visible") {
+      alert("hidden", "", "");
+      return beat();
+    }
+    const running = app.link === "connected" && (app.phase === "running" || app.phase === "configuring");
+    if (!running || (app.statusTimer && app.statusTimer.kind === "worker")) return;
+    const hbS = (app.board.hbMs >= 1 ? app.board.hbMs : HB_DEFAULT_MS) / 1000;
+    const stopText = `몇 분 뒤 브라우저가 STATUS 전송을 늦추면 보드가 ${hbS}초 안에 측정을 안전하게 멈춥니다(FAILSAFE heartbeat).`;
+    alert(
+      "hidden",
+      "warn",
+      fromDisk()
+        ? `측정 중에 이 탭이 백그라운드로 갔습니다. 이 페이지를 파일로 열어(file://) 백그라운드 하트비트(워커)를 쓸 수 없어, ${stopText}\n→ 측정이 끝날 때까지 이 탭을 앞에 두거나, 페이지를 http://localhost 등 웹 서버로 여세요.`
+        : `측정 중에 이 탭이 백그라운드로 갔습니다. 이 브라우저에서 백그라운드 하트비트(워커)를 쓸 수 없어(사이트 보안 설정 등으로 막힘), ${stopText}\n→ 측정이 끝날 때까지 이 탭을 화면에 보이게 앞에 두세요.`,
+    );
   }
 
   // a run may be active (or the page cannot tell): Start stays off until a fresh STATUS says run=0
@@ -295,8 +382,7 @@
     setLink("disconnecting");
     unconfirmIdle();
     invalidate();
-    clearInterval(app.statusTimer);
-    app.statusTimer = null;
+    stopHeartbeat();
     clearTimeout(app.stopTimer);
     app.stopTimer = null;
     const ack = expect((m) => m.type === "stopped", STOP_MS, "STOPPED");
@@ -323,9 +409,8 @@
 
   async function teardown() {
     invalidate();
-    clearInterval(app.statusTimer);
+    stopHeartbeat();
     clearTimeout(app.stopTimer);
-    app.statusTimer = null;
     app.stopTimer = null;
     for (const w of app.waiters) {
       clearTimeout(w.timer);
@@ -344,6 +429,9 @@
     alert("dutwarn", "", "");
     alert("boardrun", "", "");
     alert("reconnect", "", "");
+    alert("hidden", "", "");
+    app.closerBusy = false;
+    app.runCtx = null;
     app.phase = "idle";
     setLink("off");
     setPhase("idle");
@@ -370,6 +458,7 @@
     logLine(line.trim());
     const m = P.parseLine(line);
     if (!m) return;
+    if (m.type === "state") m.tok = app.statusQ.shift() || null; // the STATUS this line answers; none = unsolicited
     const w = app.waiters.find((x) => x.match(m, line));
     if (w) {
       clearTimeout(w.timer);
@@ -398,9 +487,10 @@
           else Object.assign(app.dut, { periodUs: m.dutPeriodUs, svcUs: m.dutPeriodUs });
         } else app.dut.rate = null;
         if (!m.guardLatched) alert("guard", "", "");
+        onSafetyState(m);
         app.boardRun = m.run;
         {
-          const tok = app.statusQ.shift(); // the STATUS this line answers; none = unsolicited
+          const tok = m.tok;
           if (m.run) unconfirmIdle();
           else if (tok && tok.epoch === app.idleEpoch) app.idleOk = true;
         }
@@ -430,6 +520,16 @@
         app.dut.poll = m.mode;
         renderBoard();
         break;
+      case "heartbeat":
+        if (m.ms) app.board.hbMs = m.ms;
+        retuneHeartbeat();
+        renderBoard();
+        break;
+      case "closerlim":
+        app.board.closer = { profile: m.profile, maxMs: m.maxMs, dutyPct: m.dutyPct, waits: app.board.closer ? app.board.closer.waits : null };
+        renderBoard();
+        renderEstimates();
+        break;
       case "err":
         if (m.cmd === "GUARD") {
           app.board.guardLatched = 1;
@@ -437,6 +537,8 @@
           alert("guard", "error", `안전 가드 작동 (${m.reason}): 보드가 출력을 강제로 껐습니다. 측정을 멈추고 솔레노이드·배선을 확인하세요. 가드가 풀릴 때까지 측정을 막습니다.\n→ 구동 시간·누름 유지가 498 ms 이하인지, 솔레노이드가 걸려 있지 않은지 확인하세요. 계속 래치되어 있으면 보드 전원을 껐다 켜세요.`);
           renderBoard();
           if (app.phase === "running" || app.phase === "configuring") stop();
+        } else if (m.cmd === "FAILSAFE") {
+          onFailsafe(m.reason);
         } else if (m.cmd === "RX") {
           alert("rx", "warn", `보드가 명령 줄을 버렸습니다 (dropped=${m.dropped}).`);
         } else if (app.phase !== "configuring") {
@@ -492,6 +594,123 @@
     }
   }
 
+  // ------------------------------------------------------------ board safety (firmware 0.11.5: closer limits, fail-safe stops)
+  // STATE tail: active closer limits, heartbeat, fail-safe count, reset cause. A board set to HALL elsewhere (terminal)
+  // pulls the closer mode control to HALL (the page never loosens the board's limits by itself).
+  function onSafetyState(m) {
+    const b = app.board;
+    if (m.closerLim && m.closerMaxMs && m.closerDutyPct) {
+      b.closer = { profile: m.closerLim, maxMs: m.closerMaxMs, dutyPct: m.closerDutyPct, waits: m.closerWaits };
+      if (m.closerLim === "hall" && $("closerMode").value !== "hall" && !app.closerBusy && app.phase === "idle") {
+        $("closerMode").value = "hall";
+        saveSettings();
+        alert("closer", "info", "보드가 홀 센서 한계(CLOSERLIM HALL: 1회 최대 20 ms, 듀티 10 %)로 설정되어 있어 ‘클로저 모드’를 홀 센서 출력으로 맞췄습니다.");
+      }
+    } else b.closer = null;
+    b.hbMs = m.hbMs;
+    retuneHeartbeat();
+    b.failsafes = m.failsafes;
+    b.failsafe = m.failsafe;
+    const prevReset = b.reset;
+    b.reset = m.reset;
+    if (m.reset && m.reset !== prevReset) {
+      const bad = m.reset === "iwdg" || m.reset === "wwdg" || m.reset === "bor";
+      alert("reset", bad ? "warn" : "", bad ? `보드가 마지막으로 ‘${P.RESET_CAUSES[m.reset]}’(reset=${m.reset})로 재시작했습니다. 그때 진행 중이던 측정은 끝까지 가지 못했습니다. 클로저 한계도 기본(일반 스위치)으로 돌아갔습니다.\n→ 계속되면 보드 전원과 USB 케이블을 확인하고, 반복되면 수신 로그를 첨부해 알려 주세요.` : "");
+    }
+    renderEstimates();
+  }
+
+  // ERR;cmd=FAILSAFE;reason=<why> (STOPPED follows and ends the session as stopped). A leftover of an earlier
+  // connection (no run of this page active, e.g. reason=port right after a reconnect) is only information.
+  function onFailsafe(reason) {
+    const s = app.session;
+    const active = !!(s && s.end === "running" && s.conn === app.conn);
+    const msg = P.failsafeMessage(reason, { hbMs: app.board.hbMs, stale: !active && app.phase === "idle" });
+    if (active) s.failsafe = reason;
+    app.board.failsafe = reason;
+    alert("failsafe", msg.kind, msg.text);
+    renderBoard();
+  }
+
+  // ------------------------------------------------------------ closer mode (일반 스위치 / 홀 센서 출력, CLOSERLIM)
+  const closerFw = () => !!app.board.fw && P.hasCloserLimits(app.board.fw);
+  // the limits a click run started now will meet (page choice and board, whichever is tighter)
+  function closerFor() {
+    return P.closerLimits($("closerMode").value, closerFw() ? app.board.closer : null);
+  }
+  // CLOSERLIM line the start sequence sends (after a fresh STATUS): the component-wise minimum of the chosen mode and
+  // the board's active limits (P.closerPlan). The board's own limits stay when they are at least as tight; the page
+  // never loosens them on its way to a run.
+  function closerCmdFor() {
+    if (!closerFw() || !app.board.closer) return "";
+    return P.closerPlan($("closerMode").value, app.board.closer).cmd;
+  }
+  // custom limits this page set itself (closerPlan), so choosing 일반 스위치 again may return them to SWITCH
+  let closerSetByPage = null;
+  const sameLimits = (a, b) => !!a && !!b && a.maxMs === b.maxMs && a.dutyPct === b.dutyPct;
+  // Send one CLOSERLIM line and wait for its reply (the board answers CLOSERLIM; or ERR;cmd=CLOSERLIM). The reply
+  // must show limits at least as tight as target.
+  async function sendCloserlim(cmd, target, op = null) {
+    const r = await request(cmd, (m, raw) => m.type === "closerlim" || raw.startsWith("ERR;cmd=CLOSERLIM"), "CLOSERLIM", op);
+    if (r.type === "err") throw new Error(r.reason === "busy" ? "보드가 측정 중이거나 클로저가 닫혀 있습니다 (busy)" : `${cmd} → ERR ${r.reason}`);
+    const got = { maxMs: r.maxMs, dutyPct: r.dutyPct };
+    if (!P.closerSatisfies(got, target)) throw new Error(`${cmd} → 보드 클로저 한계가 다릅니다 (${r.profile || "?"} ${r.maxMs ?? "?"} ms / ${r.dutyPct ?? "?"} %)`);
+    closerSetByPage = r.profile === "custom" ? got : null;
+    return r;
+  }
+  // The person changed the control: connected, idle and 0.11.5+ -> set the board now. 홀 센서 sets the component-wise
+  // minimum of HALL and the board (a tighter board is kept as it is); 일반 스위치 returns a board at HALL (or at custom
+  // limits this page set) to SWITCH and keeps custom limits set elsewhere (terminal). No change while one is pending
+  // or a run is being started (the control is disabled then too).
+  async function applyCloserMode() {
+    renderEstimates();
+    if (app.link !== "connected" || app.phase !== "idle" || !closerFw() || app.closerBusy) return;
+    const sel = $("closerMode").value;
+    const b = app.board.closer;
+    let cmd, target;
+    if (sel === "hall") ({ cmd, target } = P.closerPlan("hall", b));
+    else if (!b || b.profile === "hall" || (b.profile === "custom" && sameLimits(b, closerSetByPage))) [cmd, target] = ["CLOSERLIM SWITCH", { ...P.CLOSER.switch }];
+    else [cmd, target] = ["", b];
+    if (!cmd) {
+      const kept = b && b.profile !== sel;
+      alert("closer", kept ? "info" : "", kept ? `보드가 이미 더 엄격한 한계(${P.closerName(b)}: 1회 최대 ${b.maxMs} ms, 듀티 ${b.dutyPct} %)라 그대로 둡니다. 측정은 이 한계로 검사합니다.` : "");
+      return void renderEstimates();
+    }
+    app.closerBusy = true;
+    syncControls();
+    try {
+      const r = await sendCloserlim(cmd, target);
+      const hall = sel === "hall";
+      alert("closer", hall ? "info" : "", hall ? `보드 클로저 한계: ${P.closerName(r)} (1회 최대 ${r.maxMs} ms, 듀티 ${r.dutyPct} %). 보드가 리셋되면 측정 시작 때 다시 보냅니다.` : "");
+    } catch (e) {
+      alert("closer", "error", `클로저 한계를 바꾸지 못했습니다: ${e.message}\n→ 측정이 멈춘 뒤 다시 고르세요.`);
+    } finally {
+      app.closerBusy = false;
+      queryStatus();
+      syncControls();
+    }
+  }
+  // text under the control: what the board enforces and what the page will do
+  function renderCloser() {
+    const sel = $("closerMode").value;
+    const b = app.board.closer;
+    const connected = app.link === "connected" && !!app.board.fw;
+    const name = (c) => `${P.CLOSER_NAME[c.profile] || c.profile} · 1회 최대 ${c.maxMs} ms · 듀티 ${c.dutyPct} %`;
+    let text;
+    if (!connected) text = `${sel === "hall" ? "홀 센서 출력" : "일반 스위치"}: ${name(P.CLOSER[sel] || P.CLOSER.switch)}. 연결하면 보드의 현재 한계를 보여 줍니다.`;
+    else if (!closerFw()) text = sel === "hall" ? `펌웨어 ${P.parseFw(app.board.fw).version}에는 클로저 한계(CLOSERLIM)가 없어 홀 센서 출력 모드로 측정할 수 없습니다 (0.11.5 이상 필요).` : `펌웨어 ${P.parseFw(app.board.fw).version}: 보드에 클로저 한계가 없어 페이지가 1회 최대 498 ms · 듀티 50 %로 막습니다.`;
+    else if (!b) text = "보드 한계 확인 중 (STATUS)…";
+    else {
+      const eff = closerFor();
+      text = `보드: ${name(b)}${b.waits ? ` · 듀티로 늦춘 닫힘 ${b.waits}회` : ""}.`;
+      const cmd = closerCmdFor();
+      if (cmd) text += ` 측정 시작 때 ${cmd}을 보냅니다.`;
+      else if (eff.profile !== sel) text += ` 이 측정은 더 엄격한 보드 한계(${name(eff)})로 검사합니다.`;
+    }
+    $("closerInfo").textContent = text;
+    $("closerInfo").dataset.warn = String(connected && !closerFw() && sel === "hall");
+  }
+
   function onResult(sample) {
     const s = app.session;
     if (!s || s.end !== "running" || sample.mode !== s.settings.mode) return;
@@ -535,7 +754,21 @@
       return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value, pollN: sensorPollN(), stim });
     let target = $("clickTarget").value;
     if (target === "k") target = `k${$("clickKey").value.trim()}`;
-    return P.planClick({ target, wiring: $("clickWiring").value, onset: $("clickOnset").value, intervalMs: n("clickInterval"), holdMs: n("clickHold"), count: n("clickCount"), dutPoll: $("clickPoll").value, stim });
+    if ($("closerMode").value === "hall" && app.board.fw && !closerFw())
+      return { error: `펌웨어 ${P.parseFw(app.board.fw).version}에는 클로저 한계(CLOSERLIM)가 없어 홀 센서 출력을 구동할 수 없습니다. 0.11.5 이상으로 올리거나 ‘클로저 모드’를 일반 스위치로 두세요.` };
+    return P.planClick({
+      target,
+      wiring: $("clickWiring").value,
+      onset: $("clickOnset").value,
+      intervalMs: n("clickInterval"),
+      holdMs: n("clickHold"),
+      count: n("clickCount"),
+      dutPoll: $("clickPoll").value,
+      stim,
+      stimSpread: Number($("stimSpread").value),
+      closer: closerFor(),
+      closerCmd: "", // the start sequence sends it itself, after a fresh STATUS (start())
+    });
   }
 
   // A/B count recommendation for a block size: a pair only counts when each of its blocks keeps
@@ -565,6 +798,7 @@
     }
     $("stimRange").textContent = text;
     $("stimWhy").textContent = !avail ? noStimNote() : "";
+    renderCloserCheck();
     const block = Number($("stimBlock").value);
     const ab = avail && kind === "ab" && block >= 1;
     $("stimAbRow").hidden = !ab;
@@ -581,10 +815,22 @@
     }
   }
 
+  // click mode: the closer limits checked live under the settings (same check as at start), with a valid setting
+  function renderCloserCheck() {
+    const el = $("closerCheck");
+    renderCloser();
+    if (app.mode !== "click") return void ((el.textContent = ""), (el.dataset.warn = "false"));
+    const plan = formSettings();
+    const closerProblem = plan.error && (plan.closerError || /클로저 한계|CLOSERLIM/.test(plan.error));
+    el.dataset.warn = String(!!closerProblem);
+    el.textContent = closerProblem ? `${plan.error}${plan.suggest ? ` ${plan.suggest.text}` : ""}` : plan.notes && plan.notes.length ? plan.notes.join(" ") : "";
+  }
+
   function startBlockedReason() {
     if (app.link !== "connected") return app.link === "disconnecting" ? "연결 해제 중…" : app.link === "connecting" ? "연결 중…" : "보드를 연결하세요.";
     if (!app.board.fwCheck || !app.board.fwCheck.ok) return app.board.fwCheck ? app.board.fwCheck.message : "펌웨어 확인 전입니다.";
     if (app.board.guardLatched) return "안전 가드가 래치되어 있습니다. 보드가 해제할 때까지 기다리세요.";
+    if (app.closerBusy) return "클로저 한계를 바꾸는 중입니다 (CLOSERLIM)…";
     if (!app.idleOk) return app.boardRun ? "보드가 측정 중입니다. 중지 (STOP)를 누르세요." : "보드가 멈춰 있는지 확인하는 중입니다 (STATUS).";
     return "";
   }
@@ -605,9 +851,10 @@
       $("deviceName").focus();
       return alert("run", "error", "측정 기기 이름을 입력하세요 (결과 파일에 기록됩니다).\n→ 3단계 ‘측정 기기 이름’ 칸에 모델명을 적고 다시 ‘측정 시작’을 누르세요.");
     }
-    const plan = formSettings();
-    if (plan.error) return alert("run", "error", `${plan.error}\n→ 3단계 설정을 고친 뒤 다시 ‘측정 시작’을 누르세요.`);
+    let plan = formSettings();
+    if (plan.error) return alert("run", "error", `${plan.error}${plan.suggest ? `\n${plan.suggest.text}` : ""}\n→ 3단계 설정을 고친 뒤 다시 ‘측정 시작’을 누르세요.`);
     alert("run", "", "");
+    alert("failsafe", "", "");
     alert("err", "", "");
     alert("dutwarn", app.dut.state === "configured" ? "" : "warn", app.dut.state === "configured" ? "" : app.mode === "sensor" ? "DUT가 열거되지 않았습니다. MOTION 시각(구동 → MOTION)만 기록되고 지연은 플래그 3이 됩니다." : "DUT가 열거되지 않았습니다. 결과는 모두 플래그 3(DUT 없음)이 됩니다.");
     const op = ++app.op;
@@ -622,11 +869,48 @@
     alert("stim", "", "");
     let pollNote = plan.settings.mode !== "sensor" ? "" : !P.hasPollrate(app.board.fw) ? noPollrateNote() : !plan.settings.pollN ? "센서 측정 중 폴링레이트 기록을 껐습니다." : "";
     try {
+      // A fresh STATUS answering this start: the board is idle and (0.11.5+, click/key) reports its active closer limits.
+      // Those decide the CLOSERLIM to send (the component-wise minimum of the chosen mode and the board, P.closerPlan),
+      // and the run is planned again with the limits the board then enforces. Another fresh STATUS right before the run
+      // line checks that they still hold (a board reset in between falls back to SWITCH).
+      const closerRun = plan.settings.mode === "click";
+      const checkBoard = async (when) => {
+        const st = await freshStatus(op);
+        if (!alive()) return false;
+        if (st.run) throw new Error(`${when}: 보드가 측정 중입니다 (STATUS run=1)`);
+        if (closerRun && closerFw() && !(st.closerLim && st.closerMaxMs >= 1 && st.closerDutyPct >= 1)) throw new Error(`${when}: STATUS에 보드 클로저 한계가 없습니다`);
+        return true;
+      };
+      if (!(await checkBoard("시작 전 확인"))) return;
+      if (closerRun && closerFw()) {
+        const { cmd, target } = P.closerPlan($("closerMode").value, app.board.closer);
+        if (cmd) {
+          if (!alive()) return;
+          await sendCloserlim(cmd, target, op);
+          if (!alive()) return;
+        }
+        const again = formSettings();
+        if (again.error) throw new Error(`${again.error}${again.suggest ? ` ${again.suggest.text}` : ""}`);
+        plan = again;
+      }
       const lines = plan.lines;
-      for (const line of lines.slice(0, -1)) {
+      const runCmd = lines[lines.length - 1].split(" ")[0];
+      // the last look before the run: before STIM (armed right before the run line) or else the run line itself
+      const verifyAt = lines.length >= 2 && lines[lines.length - 2].startsWith("STIM ") ? lines.length - 2 : lines.length - 1;
+      const verify = async () => {
+        if (!(await checkBoard(`${runCmd} 전 확인`))) return false;
+        if (closerRun && closerFw() && !P.closerSatisfies(app.board.closer, plan.settings.closer)) {
+          const b = app.board.closer;
+          throw new Error(`보드 클로저 한계가 바뀌었습니다 (${P.closerName(b)} ${b.maxMs} ms / ${b.dutyPct} %, 필요 ${plan.settings.closer.maxMs} ms / ${plan.settings.closer.dutyPct} % 이하). 보드가 리셋되었을 수 있습니다`);
+        }
+        return true;
+      };
+      for (const [k, line] of lines.slice(0, -1).entries()) {
         const cmd = line.split(" ")[0];
         if (!alive()) return;
-        const isReply = { DUTPOLL: (m) => m.type === "dutpoll", POLLRATE: (m) => m.type === "pollrate" && m.state === "armed", CLICKCH: (m) => m.type === "clickch", STIM: (m) => m.type === "stim" }[cmd];
+        if (k === verifyAt && !(await verify())) return;
+        if (!alive()) return;
+        const isReply = { DUTPOLL: (m) => m.type === "dutpoll", POLLRATE: (m) => m.type === "pollrate" && m.state === "armed", CLOSERLIM: (m) => m.type === "closerlim", CLICKCH: (m) => m.type === "clickch", STIM: (m) => m.type === "stim" }[cmd];
         const reply = await request(line, (m, raw) => isReply(m) || raw.startsWith(`ERR;cmd=${cmd}`), cmd, op);
         if (!alive()) return;
         if (reply.type === "err" && cmd === "POLLRATE") {
@@ -648,8 +932,10 @@
         if (cmd === "POLLRATE") pollCap = newCapture("sensor");
       }
       const runLine = lines[lines.length - 1];
-      const runCmd = runLine.split(" ")[0];
       if (!alive()) return;
+      if (verifyAt === lines.length - 1 && !(await verify())) return;
+      app.runCtx = plan.settings.closer ? { closer: plan.settings.closer, stim: plan.settings.stim } : null;
+      alert("closer", plan.notes && plan.notes.length ? "info" : "", (plan.notes || []).join(" "));
       app.session = {
         page: PAGE,
         deviceName: name,
@@ -673,7 +959,12 @@
       if (!alive()) return;
       const reply = await request(runLine, (m, raw) => m.type === "run" || raw.startsWith(`ERR;cmd=${runCmd}`), runCmd, op);
       if (!alive()) return;
-      if (reply.type === "err") throw new Error(`${runLine} → ERR ${reply.reason}`);
+      if (reply.type === "err") {
+        // the page checks the same limits first, so this means the board's limits changed under it (terminal, reset)
+        if (runCmd === "CLICKRUN" && (reply.reason === "hold" || reply.reason === "duty"))
+          throw new Error(`${runLine} → 보드가 클로저 한계로 거부했습니다 (reason=${reply.reason}${reply.fields.duty_pct ? `, 듀티 ${reply.fields.duty_pct} %, 1회 최대 ${reply.fields.max_ms} ms` : ""}). 보드 한계가 바뀌었을 수 있습니다: 보드 정보의 ‘클로저 한계’를 보고 설정을 맞추세요`);
+        throw new Error(`${runLine} → ERR ${reply.reason}`);
+      }
       if (reply.stim) {
         const { stim, seed, seedSrc, block, ivMinMs, ivMaxMs, holdMinMs, holdMaxMs, phaseMaxUs, clamped } = reply;
         app.session.stim = { stim, seed, seedSrc, block, ivMinMs, ivMaxMs, holdMinMs, holdMaxMs, phaseMaxUs, clamped };
@@ -888,7 +1179,7 @@
     const stimKind = $("stimMode").value;
     const stimOff = !stimAvailable();
     const stimDisabled = { stimMode: stimOff, stimSpread: stimOff || stimKind === "fixed", stimSeed: stimOff || stimKind === "fixed", stimBlock: stimOff || stimKind !== "ab" };
-    for (const el of document.querySelectorAll("#setupCard input, #setupCard select")) el.disabled = lock || (el.id === "clickKey" && $("clickTarget").value !== "k") || !!stimDisabled[el.id];
+    for (const el of document.querySelectorAll("#setupCard input, #setupCard select")) el.disabled = lock || (el.id === "clickKey" && $("clickTarget").value !== "k") || !!stimDisabled[el.id] || (el.id === "closerMode" && app.closerBusy);
     $("mockDut").disabled = L !== "off";
     $("mockDetect").disabled = L !== "off";
     $("mockRow").hidden = !$("useMock").checked;
@@ -979,6 +1270,7 @@
     $("infoLink").textContent = on ? (app.t.kind === "mock" ? "가상 보드 (시험용, 실측 아님)" : "Web Serial · CONTROL CDC") : "—";
     $("infoFw").textContent = b.fwCheck ? `${b.fw || "없음"} · ${b.fwCheck.ok ? "지원" : "지원 안 함"}` : "—";
     $("infoTb").textContent = b.tbHz ? `${(b.tbHz / 1e6).toFixed(0)} MHz (TIM2, 64비트)` : "—";
+    renderSafetyInfo(on);
     $("infoGuard").textContent = !on ? "—" : b.guardLatched ? `래치됨 · 측정 막음${app.guardTrips.length ? ` (${app.guardTrips.join(", ")})` : ""}` : `정상 · 최대 ${P.LIMITS.maxOnMs} ms${app.guardTrips.length ? ` · 작동 이력 ${app.guardTrips.join(", ")}` : ""}`;
     const dutName = { off: "호스트 꺼짐", idle: "연결 없음", enum: "열거 중", configured: "준비됨", error: "열거 실패" };
     const hbN = Number(d.hb);
@@ -993,6 +1285,20 @@
     $("infoRate").textContent = d.rate && d.rate.meanUs ? `평균 ${fmt(d.rate.meanUs, 1)} µs (${fmt(d.rate.minUs, 0)}–${fmt(d.rate.maxUs, 0)})${Number(d.rate.hb) > 1 ? ` · 고대역 ${d.rate.hb}×` : ""}` : "—";
     $("infoLost").textContent = on ? `${d.lost} · ${d.resync}` : "—";
     syncControls();
+  }
+
+  // board card: closer limits, heartbeat / fail-safe stops, reset cause (firmware 0.11.5 STATE tail)
+  function renderSafetyInfo(on) {
+    const b = app.board;
+    const v5 = on && closerFw();
+    const old = on && b.fw && !v5 ? `없음 (펌웨어 ${P.parseFw(b.fw).version}, 0.11.5부터)` : "—";
+    const c = b.closer;
+    $("infoCloser").textContent = v5 && c ? `${P.CLOSER_NAME[c.profile] || c.profile} · 1회 최대 ${c.maxMs} ms · 듀티 ${c.dutyPct} %${c.waits ? ` · 듀티로 늦춘 닫힘 ${c.waits}회` : ""}` : on && b.fw && !v5 ? "펌웨어에 없음 (페이지가 498 ms · 50 %로 막음)" : "—";
+    const hbKind = app.statusTimer ? (app.statusTimer.kind === "worker" ? "백그라운드에서도 유지 (워커)" : `탭이 앞에 있을 때만 확실 (${fromDisk() ? "파일로 열림" : "백그라운드 클록(워커) 사용 불가"})`) : "";
+    const fs = b.failsafes ? ` · 안전 정지 ${b.failsafes}회 (마지막: ${b.failsafe && b.failsafe !== "none" ? b.failsafe : "?"})` : v5 ? " · 안전 정지 없음" : "";
+    $("infoHb").textContent = v5 && b.hbMs ? `${b.hbMs / 1000} s 안에 PC 신호 필요 · 페이지가 ${hbPeriod() / 1000} s마다 STATUS${hbKind ? `, ${hbKind}` : ""}${fs}` : old;
+    $("infoReset").textContent = v5 && b.reset ? `${P.RESET_CAUSES[b.reset] || b.reset} (${b.reset})` : old;
+    $("infoReset").dataset.warn = String(v5 && (b.reset === "iwdg" || b.reset === "wwdg" || b.reset === "bor"));
   }
 
   let renderPending = false;
@@ -1104,14 +1410,15 @@
     $("progressBar").style.width = count ? `${(100 * shown) / count}%` : "0";
     $("progress").setAttribute("aria-valuenow", String(count ? Math.round((100 * shown) / count) : 0));
     const endText = { done: "완료 (DONE)", stopped: "중지됨 (STOPPED)", incomplete: "중단됨", running: "" };
-    $("progressText").textContent = s ? `${shown} / ${count} 회 · 결과 ${s.samples.length}줄${endText[s.end] ? ` · ${endText[s.end]}` : ""}` : "0 / 0";
+    const fsText = s && s.failsafe ? ` · 보드 안전 정지 (${P.FAILSAFE[s.failsafe] ? s.failsafe : "?"})` : "";
+    $("progressText").textContent = s ? `${shown} / ${count} 회 · 결과 ${s.samples.length}줄${endText[s.end] ? ` · ${endText[s.end]}` : ""}${fsText}` : "0 / 0";
     $("runDock").dataset.end = s ? s.end : "";
     renderProgressTime();
     $("sampleCount").textContent = s ? `(${s.samples.length}줄)` : "";
     // meta
     if (s) {
       const set = s.settings;
-      const what = set.mode === "sensor" ? `센서 · 간격 ${set.intervalMs} ms · 구동 ${set.durationMs} ms · ${set.count}회` : `${set.target.startsWith("k") ? `키 usage ${set.target.slice(1)}` : `버튼 ${set.target.slice(1)}`} · ${set.wiring} · 온셋 ${set.onset} · 간격 ${set.intervalMs} ms · 유지 ${set.holdMs} ms · ${set.count}회`;
+      const what = set.mode === "sensor" ? `센서 · 간격 ${set.intervalMs} ms · 구동 ${set.durationMs} ms · ${set.count}회` : `${set.target.startsWith("k") ? `키 usage ${set.target.slice(1)}` : `버튼 ${set.target.slice(1)}`} · ${set.wiring} · 온셋 ${set.onset} · 간격 ${set.intervalMs} ms · 유지 ${set.holdMs} ms · ${set.count}회${set.closer && set.closer.profile !== "switch" ? ` · 클로저 ${P.CLOSER_NAME[set.closer.profile] || set.closer.profile} (${set.closer.maxMs} ms/${set.closer.dutyPct} %)` : ""}`;
       $("resultMeta").textContent = `${s.deviceName} · ${what} · ${stimText(s)} · FW ${s.board.fw}${s.mock ? " · 가상 보드 (실측 아님)" : ""}`;
     } else $("resultMeta").textContent = "아직 측정 결과가 없습니다.";
     const has = !!(s && s.samples.length);
@@ -1307,7 +1614,7 @@
     return det;
   }
 
-  // what the cards / table were last built from: STATUS lines re-render every 2 s, but the cards only change
+  // what the cards / table were last built from: STATUS lines re-render every heartbeat, but the cards only change
   // with the data, so they keep their DOM (keyboard focus on an expander, text selection) in between
   const built = { stats: null, table: null };
   const sameBuild = (k, v) => {
@@ -1673,6 +1980,8 @@
       });
     for (const id of ["clickInterval", "clickCount", "clickHold", "solInterval", "solCount", "solDuration", "stimSpread", "stimBlock", "stimSeed"]) $(id).addEventListener("input", renderEstimates);
     $("stimMode").addEventListener("change", syncControls);
+    $("closerMode").addEventListener("change", applyCloserMode);
+    document.addEventListener("visibilitychange", onVisibility);
     $("useMock").addEventListener("change", syncControls);
     $("stimUseRec").addEventListener("click", () => {
       const rec = abRecommendation(Number($("stimBlock").value));
