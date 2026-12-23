@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generator for the itlubs-bench v0.9 schematic (STM32H743VIT6).
+"""Generator for the itlubs-bench v1.0 schematic (STM32H743VIT6 + CH32V305 reference device).
 
 Writes itlubs-bench.kicad_sch (root) and its sub-sheets from the netlist
 described below, embedding symbols copied from the KiCad 9 standard
@@ -25,8 +25,8 @@ SCH_VERSION = "20250114"
 NS = uuid.UUID("5d0f3c2e-8a51-4f7e-9b0e-1f2a3b4c5d6e")
 STUB = 2.54
 POWER_NETS = {"GND": "power:GND", "+3V3": "power:+3V3", "+5V": "power:+5V", "+12V": "power:+12V"}
-DATE = "2026-12-17"
-REV = "0.9"
+DATE = "2026-12-23"
+REV = "1.0"
 
 
 def uid(*parts):
@@ -248,6 +248,7 @@ def ref(prefix):
 
 # ---------------------------------------------------------------- design
 FP_R = "Resistor_SMD:R_0603_1608Metric"
+FP_R0402 = "Resistor_SMD:R_0402_1005Metric"
 FP_C = "Capacitor_SMD:C_0603_1608Metric"
 FP_C0805 = "Capacitor_SMD:C_0805_2012Metric"
 FP_LED = "LED_SMD:LED_0603_1608Metric"
@@ -271,7 +272,7 @@ FP_HOLE = "MountingHole:MountingHole_3.2mm_M3"
 FP_USBC = "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12"
 FP_SJ = "Jumper:SolderJumper-2_P1.3mm_Open_RoundedPad1.0x1.5mm"
 
-# STM32H743VIT6 (LQFP-100) pin map. Keep in sync with firmware/h743/src/board.h.
+# STM32H743VIT6 (LQFP-100) pin map. Keep in sync with firmware/h743/include/board.h.
 MCU_NETS = {
     "VDD": "+3V3", "VBAT": "+3V3", "VDDA": "VDDA", "VREF+": "VDDA", "VSS": "GND", "VSSA": "GND",
     "48": "VCAP1", "73": "VCAP2", "BOOT0": "BOOT0", "NRST": "NRST", "PH0": "HSE_IN", "PH1": "HSE_OUT",
@@ -293,6 +294,8 @@ MCU_NETS = {
     # solenoid low-side driver: gate command (TIM1_CH3) and drain sense (TIM4_CH4, EXTI15 in the skeleton)
     "PE13": "SOL_IN", "PD15": "SOL_SENSE",
     "PE1": "LED_STAT", "PC13": "BTN",
+    # v1.0: trigger for the built-in reference device (J18 5-6), plain GPIO like CTRL1
+    "PB8": "REF_TRIG",
 }
 
 
@@ -612,6 +615,8 @@ def build():
     # earlier reference and symbol UUID unchanged)
     scope_port(ch, so)
     closer_limit(ch)
+    # ------------------------------------------------------------ v1.0 addition (last, same reason)
+    reference_device(sheets, ch)
     return sheets
 
 
@@ -628,6 +633,93 @@ def closer_limit(ch):
             "272 mA peak vs TMUX1101 Ipeak 300 mA). SENSE1 / scope / ESD stay on the CH1_A (DUT) side.", (115, 32))
     ch.part("Device:R", ref("R"), "18", (125, 40), 90, "Resistor_SMD:R_0402_1005Metric",
             {"1": "CL1_S", "2": "CH1_A"})
+
+
+def reference_device(sheets, ch):
+    """v1.0: a second, independent MCU on the board that is a USB HID device of known latency.
+
+    CH32V305RBT6 (QingKe V4F RISC-V, 144 MHz, USBHS controller with its own 480 Mbit/s PHY on
+    PB6/PB7).  It is not wired to the DUT port: its own USB-C receptacle J19 is plugged into the
+    DUT USB-A J6 with a short loop cable, exactly like a real mouse, so the J6 HS pair keeps no
+    stub or switch.  It runs from the board +3V3; the loop cable's VBUS only drives a detect
+    divider (no back-feed into +3V3).
+
+    Stimulus: header J18 (2 x 3, default no shunt) on the Closers sheet routes either the closer
+    node (CH1_A through 220R, with CH1_B grounded by the 3-4 shunt) or the H743 REF_TRIG GPIO
+    (PB8) to REF_STIM = PA8 / TIM1_CH1 input capture of the reference MCU.  With no shunt the
+    closer node only sees the 220R stub, as for the scope taps.  REF_STIM idles high (10k), so the
+    closer then works the reference input like a common-GND mouse switch.
+
+    Debug: J20 (3V3, GND, SWDIO, SWCLK, TX, RX: WCH-LinkE order), BOOT0 header JP7, LED D22, and
+    TP4 = REF_MARK (a GPIO the firmware toggles when the report is loaded, for the scope).
+    Pin map: firmware/refdev/README.md.  Added last so every earlier reference and UUID stays."""
+    ch.text("Reference device input select J18 (2 x 3, no shunt by default = normal DUT measurement):\n"
+            "  1-2 + 3-4: closer node A (220R) -> REF_STIM and closer B -> GND (the closer works the reference input)\n"
+            "  5-6: H743 REF_TRIG GPIO -> REF_STIM.  Never fit 1-2 or 3-4 while a DUT is wired to J7.", (40, 300))
+    R(ch, "220", (50, 330), "CH1_A", "REF_A", rot=90)
+    ch.part("Connector_Generic:Conn_02x03_Odd_Even", ref("J"), "REF IN SEL", (90, 335), 0,
+            "Connector_PinHeader_2.54mm:PinHeader_2x03_P2.54mm_Vertical",
+            {"1": "REF_A", "2": "REF_STIM", "3": "CH1_B", "4": "GND", "5": "REF_TRIG_R", "6": "REF_STIM"})
+    rd = Sheet("Reference device", "refdev.kicad_sch",
+               "Reference device: CH32V305 USB HS HID of known latency (loop cable to the DUT port)", paper="A3")
+    sheets.append(rd)
+    rd.text("Reference device (v1.0): independent CH32V305RBT6, USBHS device with internal 480 Mbit/s PHY.\n"
+            "J19 USB-C -> short loop cable -> DUT USB-A J6, like a real DUT (no stub / switch on the J6 HS pair).\n"
+            "Powered from +3V3; the loop-cable VBUS only feeds the 47k/68k detect divider (PB12).\n"
+            "Stimulus REF_STIM = PA8 / TIM1_CH1 capture, from header J18 on the Closers sheet (default open).",
+            (20, 15))
+    nets = {
+        "VBAT": "+3V3", "VDD": "+3V3", "VIO": "+3V3", "VDDA": "+3V3", "VSS": "GND", "VSSA": "GND",
+        "OSC_IN": "REF_XI", "OSC_OUT": "REF_XO", "~{RST}": "REF_NRST", "BOOT0": "REF_BOOT0",
+        "PB6": "REF_DM", "PB7": "REF_DP",                   # USBHS (internal HS PHY)
+        "SWDIO": "REF_SWDIO", "SWCLK": "REF_SWCLK",         # 2-wire debug (WCH-LinkE)
+        "PA8": "REF_STIM",                                  # TIM1_CH1 input capture
+        "PA9": "REF_TX", "PA10": "REF_RX",                  # USART1 debug
+        "PB12": "REF_VBUS_DET", "PB8": "REF_LED", "PB9": "REF_MARK",
+        "PB2": "REF_BOOT1",                                 # BOOT1: 10k pull-down below
+    }
+    rd.part("MCU_WCH_RiscV:CH32V30xRxTx", ref("U"), "CH32V305RBT6", (150, 110), 0, None, nets, default_nc=True)
+    rd.text("Decoupling: 100 nF at each VDD / VIO pin and VBAT, 1 uF + 100 nF at VDDA, 10 uF bulk.", (20, 45))
+    for i in range(5):
+        C(rd, "100nF", (25 + i * 10, 60))
+    C(rd, "1uF", (75, 60))
+    C(rd, "100nF", (85, 60))
+    C(rd, "10uF", (95, 60), fp=FP_C0805)
+    rd.text("HSE 24 MHz (same part as the USB3300 crystal): USBHS PLL reference 24/6 = 4 MHz, SYSCLK 144 MHz.", (20, 80))
+    rd.part("Device:Crystal_GND24", ref("Y"), "24MHz", (45, 100), 0, "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm",
+            {"1": "REF_XI", "3": "REF_XO", "2": "GND", "4": "GND"})
+    C(rd, "18pF", (30, 120), "REF_XI", "GND")
+    C(rd, "18pF", (60, 120), "REF_XO", "GND")
+    rd.text("USB: J19 USB-C (UFP, 5.1k CC pull-downs) -> USBLC6 -> PB6/PB7. 90 ohm pair over In1 GND.\n"
+            "VBUS (from the DUT port through the loop cable) only drives the detect divider and the ESD VBUS pin.",
+            (200, 150))
+    usb_c(rd, "USB-C REFERENCE", (220, 190), "REF_VBUS", "REF_DP", "REF_DM", "REF", "SHIELD_REF")
+    flag(rd, "REF_VBUS", (205, 165))
+    rd.part("Power_Protection:USBLC6-2SC6", ref("U"), "USBLC6-2SC6", (300, 200), 0, None,
+            {"1": "REF_DP", "6": "REF_DP", "3": "REF_DM", "4": "REF_DM", "5": "REF_VBUS", "2": "GND"})
+    R(rd, "47k", (300, 240), "REF_VBUS", "REF_VBUS_DET", rot=90)
+    R(rd, "68k", (315, 255), "REF_VBUS_DET", "GND")
+    rd.text("Reset / boot: NRST has an internal pull-up. JP7 fitted = BOOT0 high (system bootloader).", (20, 140))
+    C(rd, "100nF", (30, 155), "REF_NRST", "GND")
+    R(rd, "10k", (50, 155), "REF_BOOT0", "GND")
+    rd.part("Connector_Generic:Conn_01x02", "JP7", "REF BOOT0", (70, 155), 0,
+            "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", {"1": "REF_BOOT0", "2": "+3V3"})
+    rd.text("Debug J20 (WCH-LinkE order): 3V3, GND, SWDIO, SWCLK, TX, RX.", (20, 175))
+    rd.part("Connector_Generic:Conn_01x06", ref("J"), "REF DEBUG", (40, 195), 0,
+            "Connector_PinHeader_2.54mm:PinHeader_1x06_P2.54mm_Vertical",
+            {"1": "+3V3", "2": "GND", "3": "REF_SWDIO", "4": "REF_SWCLK", "5": "REF_TX", "6": "REF_RX"})
+    rd.text("Status LED and scope marker (report loaded).", (90, 175))
+    R(rd, "1k", (95, 190), "REF_LED", "REF_LED_R", rot=90)
+    rd.part("Device:LED", ref("D"), "green", (110, 200), 90, FP_LED, {"2": "REF_LED_R", "1": "GND"})
+    rd.part("Connector:TestPoint", ref("TP"), "REF MARK", (130, 190), 0, "TestPoint:TestPoint_Pad_D1.5mm",
+            {"1": "REF_MARK"})
+    rd.text("Stimulus input: REF_STIM idles high (10k) so the closer works it like a common-GND switch.", (200, 45))
+    R(rd, "10k", (215, 60), "+3V3", "REF_STIM")
+    rd.text("H743 PB8 (REF_TRIG) -> 100R -> J18 pin 5 (GPIO stimulus).", (250, 80))
+    R(rd, "100", (270, 95), "REF_TRIG", "REF_TRIG_R", rot=90)
+    rd.text("BOOT1 = PB2 pulled low (10k): with JP7 fitted, BOOT0 high + BOOT1 low selects the system\n"
+            "bootloader (UART recovery); a floating BOOT1 could sample high and select SRAM boot.", (20, 215))
+    rd.part("Device:R", ref("R"), "10k", (50, 230), 0, FP_R0402, {"1": "REF_BOOT1", "2": "GND"})
 
 
 def scope_port(ch, so):
@@ -812,7 +904,7 @@ def write_sheet(sheet, path, globals_, outdir, sheet_uuid, pcounter):
     body = (f'(kicad_sch\n\t(version {SCH_VERSION})\n\t(generator "eeschema")\n\t(generator_version "9.0")\n'
             f'\t(uuid {q(sheet_uuid)})\n\t(paper {q(sheet.paper)})\n'
             f'\t(title_block (title {q(sheet.title)}) (date {q(DATE)}) (rev {q(REV)}) (company "itlubs")'
-            f' (comment 1 "v0.9 - generated by tools/gen_schematic.py"))\n'
+            f' (comment 1 "v1.0 - generated by tools/gen_schematic.py"))\n'
             + lib_symbols_block(used) + "\n".join(items) + "\n\t(embedded_fonts no)\n)\n")
     with open(os.path.join(outdir, sheet.file), "w") as f:
         f.write(body)
@@ -831,15 +923,16 @@ def write_root(sheets, outdir, root_uuid, sheet_uuids):
             f'\t\t(property "Sheetname" {q(sh.name)} (at {x} {fmt(y - 0.7112)} 0) {eff("left bottom")})\n'
             f'\t\t(property "Sheetfile" {q(sh.file)} (at {x} {fmt(y + 30.5888)} 0) {eff("left top")})\n'
             f'\t\t(instances (project {q(PROJECT)} (path {q("/" + root_uuid)} (page {q(str(i + 2))}))))\n\t)')
-    note = ("itlubs-bench v0.9: STM32H743VIT6, FS CDC control, HS DUT host port, one direct-wiring closer,\n"
-            "MOTION input, buffered oscilloscope port, solenoid / EM drivers from one 12 V jack.\n"
+    note = ("itlubs-bench v1.0: STM32H743VIT6, FS CDC control, HS DUT host port, one direct-wiring closer,\n"
+            "MOTION input, buffered oscilloscope port, solenoid / EM drivers from one 12 V jack,\n"
+            "built-in reference HID device (CH32V305, USB HS, loop cable to the DUT port).\n"
             "Sheets are connected through global labels; power nets through power symbols.\n"
             "See hardware/README.md for requirements, block diagram and part choices.")
     items.append(f'\t(text {q(note)} (exclude_from_sim no) (at 30 25 0) (effects (font (size 2 2)) (justify left top))'
                  f' (uuid {q(uid("root-note"))}))')
     body = (f'(kicad_sch\n\t(version {SCH_VERSION})\n\t(generator "eeschema")\n\t(generator_version "9.0")\n'
             f'\t(uuid {q(root_uuid)})\n\t(paper "A4")\n'
-            f'\t(title_block (title "itlubs-bench v0.9") (date {q(DATE)}) (rev {q(REV)}) (company "itlubs"))\n'
+            f'\t(title_block (title "itlubs-bench v1.0") (date {q(DATE)}) (rev {q(REV)}) (company "itlubs"))\n'
             f'\t(lib_symbols)\n' + "\n".join(items) + "\n"
             f'\t(sheet_instances (path "/" (page "1")))\n\t(embedded_fonts no)\n)\n')
     with open(os.path.join(outdir, PROJECT + ".kicad_sch"), "w") as f:

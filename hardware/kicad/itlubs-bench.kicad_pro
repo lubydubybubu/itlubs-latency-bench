@@ -468,8 +468,16 @@
         "pattern": "/MCU/VCAP*"
       },
       {
+        "netclass": "Power",
+        "pattern": "/Reference device/REF_VBUS"
+      },
+      {
         "netclass": "USB_HS",
         "pattern": "/USB/DUT_D*"
+      },
+      {
+        "netclass": "USB_HS",
+        "pattern": "/Reference device/REF_D?"
       },
       {
         "netclass": "USB_FS",

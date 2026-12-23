@@ -180,3 +180,6 @@ jobs:
       - name: high-bandwidth burst model unit tests (burst slots, phase independence)
         working-directory: hardware/sim
         run: python3 -m unittest -v test_poll_error_budget
+      - name: +3V3 / +5V power budget and AMS1117 margin (v0.9 vs v1.0 with the reference device)
+        working-directory: hardware/sim
+        run: python3 power_budget.py --check

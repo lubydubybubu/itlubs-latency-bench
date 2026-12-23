@@ -13,7 +13,7 @@ import pcbnew
 HERE = os.path.dirname(os.path.abspath(__file__))
 KDIR = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from kicad_io import H, OX, OY, W, save_board  # noqa: E402
+from kicad_io import H, OX, OY, W, Y0, save_board  # noqa: E402
 
 PCB = os.path.join(KDIR, "itlubs-bench.kicad_pcb")
 mm = pcbnew.FromMM
@@ -38,8 +38,15 @@ LABELS = {
     "JP6": ("B=GND", 0.0, -2.6, 0), "TP3": ("GND", 0.0, -2.4, 0),
     "J2": ("SWD", -2.6, 1.3, 90),
     "JP1": ("3V3 VSW 5V", 2.54, 2.6, 0), "JP5": ("SLOW", 1.27, 2.6, 0, 0.8),
+    # v1.0 reference device: J18 input select (pairs 1-2 closer A, 3-4 closer B -> GND, 5-6 H743
+    # trigger; the even pins are the reference input and GND), J20 debug pins, JP7 BOOT0
+    "J18/1": ("A", 0.0, 2.1, 0, 0.8), "J18/3": ("B", 0.0, 2.1, 0, 0.8), "J18/5": ("TRG", 0.0, 2.1, 0, 0.8),
+    "J18/2": ("IN", 0.0, -2.1, 0, 0.8), "J18/4": ("GND", 0.0, -2.1, 0, 0.8), "J18/6": ("IN", 1.9, 0.0, 90, 0.8),
+    "J20/1": ("3V3", 0.0, 2.1, 0, 0.8), "J20/2": ("GND", 0.0, 2.1, 0, 0.8), "J20/3": ("DIO", 0.0, 2.1, 0, 0.8),
+    "J20/4": ("CLK", 0.0, 2.1, 0, 0.8), "J20/5": ("TX", 0.0, 2.1, 0, 0.8), "J20/6": ("RX", 0.0, 2.1, 0, 0.8),
+    "JP7/1": ("B0", 0.0, 2.1, 0, 0.8), "JP7/2": ("3V3", 0.0, 2.1, 0, 0.8),
 }
-TITLE = ("itlubs-bench v0.9", W / 2, H - 2.0)
+TITLE = ("itlubs-bench v1.0", W / 2, H - 2.0)
 
 # What each user-wired connector is for, in Korean (owner request), next to the English name /
 # pin-polarity label above.  TrueType face (KiCad 9 renders it to outlines in the Gerbers, so the
@@ -52,6 +59,9 @@ KLABELS = {
     "J7": "클릭·키 직결", "J8": "오실로스코프 (SIG GND)", "J17": "스코프 선택 (점퍼 1개)",
     "J13": ("센서 MOTION 직결", 0.95), "J3": ("마커", 1.0), "J4": "PC 연결 (웹, 전원)", "J6": "측정 장비(DUT)",
     "TP3": ("프로브 GND", 0.9),
+    # v1.0 reference device
+    "J19": ("기준 기기 USB (DUT 포트로 루프)", 1.0), "J18": ("기준 기기 입력 선택", 1.0),
+    "J20": ("기준 기기 디버그 (SWD·UART)", 1.0), "JP7": ("기준 기기 BOOT0", 1.0), "TP4": ("기준 기기 마커", 0.9),
 }
 # fixed spots tried first (dx, dy from the footprint origin, F.SilkS, optional rot, default 0)
 KPOS = {"J3": (0.0, 6.3), "TP3": (-0.75, 3.6),     # under the header / hook, below its GND pin label
@@ -87,7 +97,7 @@ def add_pours(board):
         z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_ALWAYS)
         ol = z.Outline()
         ol.NewOutline()
-        for (x, y) in [(0, 0), (W, 0), (W, H), (0, H)]:
+        for (x, y) in [(0, Y0), (W, Y0), (W, H), (0, H)]:
             ol.Append(mm(OX + x), mm(OY + y))
         board.Add(z)
 
@@ -135,7 +145,7 @@ def stitch(board, pitch=4.0):
                 grid.setdefault((i, j), []).append(o)
     n = 0
     vr = 0.3
-    y = 2.5
+    y = 2.5 - pitch * int((2.5 - (Y0 + 2.0)) // pitch)    # the v0.9 grid (y 2.5 + 4k), extended up into the v1.0 strip
     while y < H - 2.0:
         x = 2.5
         while x < W - 2.0:
@@ -223,7 +233,7 @@ def kor_labels(board, taken, pads, courts):
             return (x - 0.55 * ks, r[1], x + 0.55 * ks, r[3])
 
         def inside(r):
-            return r[0] >= 0.5 and r[1] >= 0.5 and r[2] <= W - 0.5 and r[3] <= H - 0.5
+            return r[0] >= 0.5 and r[1] >= Y0 + 0.5 and r[2] <= W - 0.5 and r[3] <= H - 0.5
 
         done = None
         if ref in KPOS:
@@ -328,7 +338,7 @@ def silk(board):
             r = board_rect(t.GetBoundingBox())
             g = 0.5 * size + 0.15
             r = (r[0], qy - g, r[2], qy + g) if rot % 180 == 0 else (qx - g, r[1], qx + g, r[3])
-            if not search or (r[0] >= 0.5 and r[1] >= 0.5 and r[2] <= W - 0.5 and r[3] <= H - 0.5
+            if not search or (r[0] >= 0.5 and r[1] >= Y0 + 0.5 and r[2] <= W - 0.5 and r[3] <= H - 0.5
                               and not any(overlap(r, q, 0.2) for q in pads)
                               and not any(overlap(r, q, 0.15) for q in taken)
                               and not any(overlap(r, q, 0.1) for q in courts.values())):
@@ -390,7 +400,7 @@ def silk(board):
             ref.SetTextAngle(pcbnew.EDA_ANGLE(rot, pcbnew.DEGREES_T))
             ref.SetPosition(pcbnew.VECTOR2I(mm(OX + x), mm(OY + y)))
             r = board_rect(ref.GetBoundingBox())
-            if r[0] < 0.4 or r[1] < 0.4 or r[2] > W - 0.4 or r[3] > H - 0.4:
+            if r[0] < 0.4 or r[1] < Y0 + 0.4 or r[2] > W - 0.4 or r[3] > H - 0.4:
                 continue
             if any(overlap(r, p, 0.15) for p in pads):
                 continue

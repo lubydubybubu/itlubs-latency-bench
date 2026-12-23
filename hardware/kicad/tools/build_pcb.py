@@ -25,7 +25,7 @@ from parts import lcsc_for  # noqa: E402
 PCB = os.path.join(KDIR, "itlubs-bench.kicad_pcb")
 SCH = os.path.join(KDIR, "itlubs-bench.kicad_sch")
 FPDIR = os.environ.get("KICAD9_FOOTPRINT_DIR", "/usr/share/kicad/footprints")
-from kicad_io import OX, OY, W, H  # noqa: E402  outline origin and size
+from kicad_io import OX, OY, W, H, Y0  # noqa: E402  outline origin and size (top edge at y = Y0)
 
 mm = pcbnew.FromMM
 
@@ -67,7 +67,7 @@ FIXED = {ref: (x + CORE_D[0], y + CORE_D[1], r) for ref, (x, y, r) in CLUSTER.it
 FIXED.update({ref: (x + SOL_D[0], y + SOL_D[1], r) for ref, (x, y, r) in SOL_BLOCK.items()})
 FIXED.update({
     # --- mounting holes, M3, 3.5 mm in from each corner
-    "H1": (3.5, 3.5, 0), "H2": (W - 3.5, 3.5, 0), "H3": (3.5, H - 3.5, 0), "H4": (W - 3.5, H - 3.5, 0),
+    "H1": (3.5, Y0 + 3.5, 0), "H2": (W - 3.5, Y0 + 3.5, 0), "H3": (3.5, H - 3.5, 0), "H4": (W - 3.5, H - 3.5, 0),
     # --- left edge: 12 V jack and its protection (top), EM OUT driver (bottom); SOL OUT in SOL_BLOCK
     "J1": (12.0, 14.0, 270),
     "F2": (19.5, 9.3, 0), "D2": (21.0, 13.4, 0), "D3": (21.0, 17.6, 0),
@@ -110,6 +110,24 @@ MOTION_GROUP = {
     "R4": (63.55, 57.0, 0), "R5": (66.75, 57.0, 0), "C6": (66.6, 55.3, 0),
 }
 FIXED.update(MOTION_GROUP)
+
+# v1.0: built-in reference device (CH32V305 USB HS HID) in the 22 mm strip above the v0.9 board
+# (y from Y0 = -22 to 0).  U27's PB6/PB7 side faces east; the ESD U28 and the reference USB-C J19
+# sit on the pair centre with the CONTROL port's offsets (rework_refdev.py places them from the
+# pads, the pair is scripted there).  J19 is on the right edge above J4, so a short loop cable
+# reaches the DUT USB-A J6.  J18 (input select, 2 x 3) sits left of the closer, in the v0.9 area.
+# tools/rework_refdev.py applied this to the routed v0.9 board.
+REFDEV = {
+    "U27": (57.0, -8.5, 270),       # CH32V305RBT6: pins 49-64 (USBHS PB6/PB7) east, 1-16 (OSC) north
+    "Y3": (58.5, -18.4, 0),         # 24 MHz, above OSC_IN / OSC_OUT (pins 5 / 6)
+    "J20": (14.0, -19.0, 90),       # debug 1 x 6 (3V3 GND SWDIO SWCLK TX RX), pin 1 west
+    "JP7": (36.0, -19.0, 90),       # BOOT0 jumper (pin 1 REF_BOOT0, pin 2 +3V3)
+    "TP4": (70.5, -16.8, 0),        # REF MARK pad (scope), next to PB9 (pin 62)
+    "D22": (66.8, -17.4, 0),        # status LED, next to PB8 (pin 61) and its resistor
+    "J18": (23.05, 50.2, 90),       # input select 2 x 3, left of the closer (CPC1017N site U10):
+                                    # odd pins (A, B, TRG) in the lower row, even pins (IN, GND, IN) above
+}
+FIXED.update(REFDEV)
 
 # explicit decoupling / critical passives: ref -> (anchor_ref, anchor_pad, rot)
 # placed right next to that pad, on the outside of the package.
@@ -211,8 +229,8 @@ NETCLASS_RULES = [
     # (class, patterns)
     ("HighCurrent", ["/Power/DC_IN", "/Power/DC_F", "+12V", "/Solenoid driver/SOL_*", "/EM driver/EM_OUT*"]),
     ("Power", ["+5V", "+3V3", "VSW", "VBUS_CTL", "/USB/VBUS_*", "/USB/PHY_VDD*", "/MCU/VDDA",
-               "/MCU/VCAP*"]),
-    ("USB_HS", ["/USB/DUT_D*"]),
+               "/MCU/VCAP*", "/Reference device/REF_VBUS"]),
+    ("USB_HS", ["/USB/DUT_D*", "/Reference device/REF_D?"]),
     ("USB_FS", ["CTL_D*"]),
     ("ULPI", ["ULPI_D*", "ULPI_CK", "ULPI_STP", "ULPI_DIR", "ULPI_NXT"]),
     ("Closer", ["/Closers/CH*_A", "/Closers/CH*_B", "/Closers/*_EXT"]),
@@ -281,7 +299,7 @@ def main():
     board = pcbnew.LoadBoard(os.path.join(HERE, "pcb_template.kicad_pcb"))   # outline only
     for d in board.GetDrawings():
         if d.GetLayer() == pcbnew.Edge_Cuts:
-            d.SetStart(P(0, 0))
+            d.SetStart(P(0, Y0))
             d.SetEnd(P(W, H))
 
     # nets
@@ -345,7 +363,7 @@ def main():
                 pcbnew.ToMM(bb.GetRight()) - OX + grow, pcbnew.ToMM(bb.GetBottom()) - OY + grow)
 
     def overlaps(b):
-        if b[0] < 0.3 or b[1] < 0.3 or b[2] > W - 0.3 or b[3] > H - 0.3:
+        if b[0] < 0.3 or b[1] < Y0 + 0.3 or b[2] > W - 0.3 or b[3] > H - 0.3:
             return True
         for o in occ:
             if b[0] < o[2] and b[2] > o[0] and b[1] < o[3] and b[3] > o[1]:
@@ -490,7 +508,7 @@ def main():
         z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_ALWAYS)
         ol = z.Outline()
         ol.NewOutline()
-        for (x, y) in [(inset, inset), (W - inset, inset), (W - inset, H - inset), (inset, H - inset)]:
+        for (x, y) in [(inset, Y0 + inset), (W - inset, Y0 + inset), (W - inset, H - inset), (inset, H - inset)]:
             ol.Append(mm(OX + x), mm(OY + y))
         board.Add(z)
         return z

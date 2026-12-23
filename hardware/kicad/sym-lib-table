@@ -12,6 +12,7 @@
   (lib (name "Interface_USB")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Interface_USB.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Jumper")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Jumper.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "MCU_ST_STM32H7")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/MCU_ST_STM32H7.kicad_sym")(options "")(descr "KiCad standard library"))
+  (lib (name "MCU_WCH_RiscV")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/MCU_WCH_RiscV.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Mechanical")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Mechanical.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Power_Management")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Power_Management.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Power_Protection")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Power_Protection.kicad_sym")(options "")(descr "KiCad standard library"))

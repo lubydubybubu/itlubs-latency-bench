@@ -1,4 +1,4 @@
-/* STM32H743VIT6 pin map for the itlubs-bench v0.9 board.
+/* STM32H743VIT6 pin map for the itlubs-bench v0.9 / v1.0 board (v1.0 only adds REF_TRIG).
  * Must match MCU_NETS in hardware/kicad/tools/gen_schematic.py. */
 #pragma once
 #include "stm32h7xx_hal.h"
@@ -25,6 +25,10 @@
 #define EM_IN2_PIN GPIO_PIN_11
 #define SOL_PORT GPIOE /* solenoid gate command SOL_IN = PE13 (TIM1_CH3), high = solenoid on */
 #define SOL_IN_PIN GPIO_PIN_13
+/* v1.0 board: trigger for the built-in reference device (J18 pins 5-6 -> its REF_STIM input),
+ * a plain GPIO like CTRL; not driven by this firmware yet (firmware/refdev/README.md) */
+#define REF_TRIG_PORT GPIOB
+#define REF_TRIG_PIN GPIO_PIN_8
 
 /* USB3300 (DUT host PHY, wired straight to the USB-A DUT port) */
 #define ULPI_RST_PORT GPIOE
