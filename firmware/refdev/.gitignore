@@ -1,0 +1,5 @@
+build/
+test/test_desc
+test/test_engine
+test/test_enum
+test/test_cmd

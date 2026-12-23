@@ -54,6 +54,29 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential
       - name: STOP ordering, on-time bounds, closer limits (per-closure max, rolling duty, HALL profile), fail-safe stops (heartbeat, USB/port, DUT detach, guard trip), timing-argument fuzz, guard on simulated H7 registers incl. the closer pin, HID descriptor parser, latency matcher, click/key matcher (one closer, wiring, chatter, boot/NKRO keys), main-loop drain, USB host capture on a simulated OTG_HS core incl. high-bandwidth and 8/16/24 kHz throughput, Windows-like and minimal enumeration sequences with STALL tolerance, POLLRATE capture and dump, STIM randomized/A-B stimulus timing, hardware RNG seed recovery (host, ASan+UBSan)
         run: make -C firmware/h743/test
+  refdev:
+    # Reference HID device on the v1.0 board (CH32V305RBT6): pinned xPack RISC-V GCC
+    # (SHA-256 checked by the script, cached), WCH EVT headers vendored in firmware/refdev/vendor/wch.
+    runs-on: [self-hosted, infra]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/xpack-riscv
+          key: xpack-riscv-${{ runner.os }}-${{ hashFiles('firmware/refdev/tools/get-toolchain.sh') }}
+      - name: xPack riscv-none-elf-gcc
+        run: firmware/refdev/tools/get-toolchain.sh >> "$GITHUB_PATH"
+      - name: build (CH32V305 reference device firmware)
+        run: |
+          riscv-none-elf-gcc --version | head -1
+          make -C firmware/refdev
+  refdev-host-test:
+    runs-on: [self-hosted, infra]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential
+      - name: descriptors and reports through the H743 HID parser (all 4 modes, legal high-bandwidth sizes), vendor field layout, stimulus->report engine on a simulated controller (every edge once per interface, edge->arm/ack, delay, stream/event, replacement, overflow, capture/overflow race), cheat detector A/B, ENUM WIN/MIN sequences through the EP0 handler and the enumeration check, console commands (host, ASan+UBSan)
+        run: make -C firmware/refdev/test
   web-test:
     runs-on: [self-hosted, infra]
     steps:

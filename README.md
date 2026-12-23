@@ -106,7 +106,7 @@ v0.9 보드 전용 페이지입니다(펌웨어 `firmware/h743` 0.11.x). 빌드 
 
 이전 페이지(XLAT / TAB Rabbit / RabbitBridge, 더 이상 쓰지 않음)는 동작을 바꾸지 않고 [`web/benchmark-legacy`](web/benchmark-legacy)로 옮겼습니다.
 
-더 읽을 곳: 보드 설계 [hardware/README.md](hardware/README.md) · 회로 시뮬레이션 [hardware/sim/README.md](hardware/sim/README.md) · 펌웨어 [firmware/h743](firmware/h743) · 웹 페이지 [web/benchmark](web/benchmark)
+더 읽을 곳: 보드 설계 [hardware/README.md](hardware/README.md) · 회로 시뮬레이션 [hardware/sim/README.md](hardware/sim/README.md) · 펌웨어 [firmware/h743](firmware/h743), 기준 기기 [firmware/refdev](firmware/refdev) · 웹 페이지 [web/benchmark](web/benchmark)
 
 ## Contents
 
@@ -120,6 +120,8 @@ bridge/                     RabbitBridge: .NET 9 WinForms tray app, local HTTP o
 firmware/patches/           patches against teamfinalmouse/xlat v1.4.0 (GPL-3.0)
 firmware/jlink/             J-Link Commander scripts (backup / flash / verify)
 firmware/h743/              itlubs-bench v0.9 board firmware skeleton (STM32H743, PlatformIO)
+firmware/refdev/            v1.0 board reference HID device (CH32V305, USB HS, known latency): Makefile, host tests,
+                            minimal WCH EVT headers under their own notice (vendor/wch)
 hardware/                   itlubs-bench v0.9 board: design notes (Korean) and KiCad 9 schematic
 ```
 
@@ -213,5 +215,5 @@ Built by LUBY for the itlubs.com gear reviews: measurement method and requiremen
 
 ## License
 
-- `firmware/` — GPL-3.0-only (derivative of XLAT, see `firmware/COPYING`). XLAT © Finalmouse / contributors.
+- `firmware/` — GPL-3.0-only (derivative of XLAT, see `firmware/COPYING`). XLAT © Finalmouse / contributors. Exception: `firmware/refdev/vendor/wch/` (WCH CH32V30x headers and start-up code, WCH's notice, see its README).
 - Everything else (`web/`, `bridge/`) — MIT, see `LICENSE`.
