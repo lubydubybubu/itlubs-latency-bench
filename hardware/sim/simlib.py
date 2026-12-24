@@ -83,8 +83,32 @@ def load_wrdata(path):
     return {name.lower(): data[:, i] for i, name in enumerate(header)}
 
 
+def si(v):
+    """'30m' -> 0.03 (ngspice suffixes f p n u m k meg g)"""
+    v = str(v).strip().lower()
+    for suf, k in (("meg", 1e6), ("f", 1e-15), ("p", 1e-12), ("n", 1e-9), ("u", 1e-6), ("m", 1e-3),
+                   ("k", 1e3), ("g", 1e9)):
+        if v.endswith(suf):
+            return float(v[:-len(suf)]) * k
+    return float(v)
+
+
 def run(deck, params=None, temp=None, tran=None, use_vendor=True, extra=None, keep=None, timeout=600):
-    """Run one deck; return (vectors dict, models used).  keep: copy the run dir there."""
+    """Run one deck; return (vectors dict, models used).  keep: copy the run dir there.
+    With `tran` given, a run that stops short of its stop time (ngspice "timestep too small" in
+    batch mode still writes the vectors so far) is retried with a smaller maximum step (/2, /4)
+    and is an error if it still stops short."""
+    if tran is not None and len(tran) > 3:
+        for k in (1, 2, 4):
+            tr = tuple(tran[:3]) + (f"{si(tran[3]) / k:g}",) + tuple(tran[4:])
+            vec, used = _run(deck, params, temp, tr, use_vendor, extra, keep, timeout)
+            if vec["time"][-1] >= si(tran[1]) * (1 - 1e-6):
+                return vec, used
+        raise RuntimeError(f"{deck} {params}: transient stopped at {vec['time'][-1]:.6g} s of {tran[1]}")
+    return _run(deck, params, temp, tran, use_vendor, extra, keep, timeout)
+
+
+def _run(deck, params, temp, tran, use_vendor, extra, keep, timeout):
     d = tempfile.mkdtemp(prefix="sim_")
     try:
         inc, used = models_inc(use_vendor)

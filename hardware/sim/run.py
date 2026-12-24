@@ -235,7 +235,8 @@ SOL_PULLIN_A = (0.6, 0.9)      # assumed pull-in current band (50 % .. 75 % of t
 
 
 def solenoid_case(args):
-    (lsol, jp5, corner, keep) = args
+    (lsol, jp5, corner, keep) = args[:4]
+    c51 = args[4] if len(args) > 4 else {}
     rsol = 10.0
     tau = lsol / rsol
     tdur = max(10 * tau, 5e-3)
@@ -248,7 +249,7 @@ def solenoid_case(args):
         "worst": dict(rdscale=1.5, vto=2.1, rout=70, tvs="SMAJ18A_max"),
     }[corner]
     tvs = corner_p.pop("tvs")
-    params = dict(lsol=f"{lsol:g}", rsol=rsol, jp5=jp5, ton=f"{ton:g}", tdur=f"{tdur:g}", **corner_p)
+    params = dict(lsol=f"{lsol:g}", rsol=rsol, jp5=jp5, ton=f"{ton:g}", tdur=f"{tdur:g}", **corner_p, **c51)
     vec, _ = simlib.run("solenoid.cir", params, temp=25 if corner == "typ" else 70,
                         tran=("10n", f"{tstop:.4g}", 0, "2u"),
                         extra={"D19 SOL_12V TV1 SMAJ18A": f"D19 SOL_12V TV1 {tvs}"},
@@ -259,7 +260,7 @@ def solenoid_case(args):
     t_on = cross(t, vin, 1.65, "rise")
     t_off = cross(t, vin, 1.65, "fall", ton + 1e-6)
     i_final = at(t, isol, t_off - 1e-6)
-    r = dict(lsol=lsol, jp5=jp5, corner=corner, tau=tau, i_final=i_final,
+    r = dict(lsol=lsol, jp5=jp5, corner=corner, tau=tau, i_final=i_final, c51=c51,
              vds_max=float(sw.max()), vsc_div_max=float(vec["v(sc_sol_div)"].max()),
              sol12_max=float(vec["v(sol_12v)"].max()))
     # turn-on: command -> drain at 10 % of its off-state value; SOL_SENSE falling edge
@@ -319,16 +320,110 @@ def rail_case(args):
     r["sol12_min"] = float(vec["v(sol_12v)"][m].min())
     r["sol12_max"] = float(vec["v(sol_12v)"].max())
     r["dcin_max"] = float(vec["v(dc_in)"].max())
+    # D3 SMAJ15A clamp (current into the cathode) and C51 ripple current while the loads run
+    i3 = vec["i(vid3)"]
+    r["d3_ipk"] = float(i3.max())
+    r["d3_ppk"] = float((vec["v(+12v)"] * np.clip(i3, 0, None)).max())
+    ic = vec["i(vic51)"]
+    r["c51_ipk"] = float(np.max(np.abs(ic)))
+    w = t > (5e-3 if not kw.get("hot") else t[-1] / 2)
+    r["c51_irms"] = float(np.sqrt(trapz(ic[w] ** 2, t[w]) / (t[w][-1] - t[w][0])))
+    r["c51_band_rms"] = band_rms(t[w], ic[w])
     for f, v in (("f2", "i(vif2)"), ("f3", "i(vif3)")):
         i = vec[v]
         r[f"{f}_ipk"] = float(np.max(np.abs(i)))
         r[f"{f}_i2t"] = float(trapz(i ** 2, t))
+        r[f"{f}_fwhm"] = fwhm(t, np.abs(i)) if kw.get("hot") else None
         tail = t > t[-1] - 5e-3
         r[f"{f}_iavg_end"] = float(np.mean(i[tail]))
     return r
 
 
+# C51 ripple-current frequency bands of the capacitor datasheets: 120 Hz-1 kHz, 1-10 kHz, 10-100 kHz,
+# >= 100 kHz (the rated frequency).  Below 1 kHz is lumped into the first band.
+RIPPLE_BANDS = (0.0, 1e3, 10e3, 100e3, math.inf)
+FFT_DT = 0.25e-6
+
+
+def band_rms(t, i):
+    """AC RMS of i(t) per RIPPLE_BANDS band (one-sided spectrum, DC removed; sum of squares = AC RMS^2)."""
+    tu = np.arange(t[0], t[-1], FFT_DT)
+    iu = np.interp(tu, t, i)
+    iu = iu - iu.mean()
+    p = np.abs(np.fft.rfft(iu)) ** 2 / len(iu) ** 2
+    p[1:] *= 2
+    if len(iu) % 2 == 0:
+        p[-1] /= 2
+    f = np.fft.rfftfreq(len(iu), FFT_DT)
+    return [float(np.sqrt(p[(f >= lo) & (f < hi) & (f > 0)].sum())) for lo, hi in zip(RIPPLE_BANDS, RIPPLE_BANDS[1:])]
+
+
+def ripple_equiv(bands, kf):
+    """Ripple current referred to the rated frequency: sqrt(sum (I_band / multiplier_band)^2), the usual
+    way to combine a non-sinusoidal ripple current with a datasheet's frequency multipliers (equal
+    ESR heating)."""
+    return math.sqrt(sum((i / k) ** 2 for i, k in zip(bands, kf)))
+
+
+def fwhm(t, i):
+    """full width at half maximum of the largest pulse in i(t), seconds"""
+    k = int(np.argmax(i))
+    half = i[k] / 2
+    a = k
+    while a > 0 and i[a] > half:
+        a -= 1
+    b = k
+    while b < len(i) - 1 and i[b] > half:
+        b += 1
+    return float(t[b] - t[a])
+
+
 def study_rail(pool):
+    return list(pool.map(rail_case, rail_cases()))
+
+
+# C51 (DRV8871 VM bulk).  Each part: capacitance +-20 % corners, ESR corners from its datasheet, ripple
+# rating at its rated frequency (irated) and its datasheet frequency multipliers per RIPPLE_BANDS (kf).
+#
+# Review round 2: CapXon PM101M025E077PTR (C2858382), conductive-polymer solid, 100 uF 25 V +-20 %,
+# 6.3x7.7 mm on the same land pattern.  ESR <= 30 mohm at 100 kHz / 20 C, endurance <= 150 %,
+# Z(-55 C) / Z(20 C) <= 2 -> 90 mohm high corner; low corner 10 mohm (a third of the maximum: most
+# inrush and most of the chopping ripple).  Ripple 2.67 A rms at 100 kHz / 105 C; multipliers 0.05 /
+# 0.3 / 0.7 / 1.0 (120 Hz-1 kHz / 1-10 kHz / 10-100 kHz / 100-300 kHz).
+# Review round 1 (replaced): Lelon HBO151M1ETR-0608 (C23692907) hybrid, ESR <= 30 mohm, 10 / 150 mohm
+# corners, ripple 1.8 A at 100 kHz / 125 C, multipliers 0.1 / 0.3 / 0.6 / 1.0: below 1.2x its
+# rating at the worst ITRIP / on-time, so not enough.
+# v1.1 (rejected): JIERR RVT25V150M6X8 (C49233127): tan d <= 0.16 at 120 Hz -> ESR <= 1.41 ohm at 20 C,
+# x2 at -25 C; ripple 100 mA at 120 Hz / 105 C, x1.35 at >= 10 kHz (rated 135 mA there, 1-10 kHz
+# taken as the 120 Hz value); low ESR bound 0.1 ohm assumed (no HF ESR in its datasheet).
+C51_PARTS = {
+    "PM101M025E077PTR": dict(name="CapXon PM101M025E077PTR (C2858382, solid polymer, review r2)",
+                             c=("80u", "120u"), esr=(0.010, 0.090), irated=2.67, frated="100 kHz / 105 °C",
+                             kf=(0.05, 0.3, 0.7, 1.0)),
+    "HBO151M1ETR-0608": dict(name="Lelon HBO151M1ETR-0608 (C23692907, hybrid, review r1, replaced)",
+                             c=("120u", "180u"), esr=(0.010, 0.150), irated=1.8, frated="100 kHz / 125 °C",
+                             kf=(0.1, 0.3, 0.6, 1.0)),
+    "RVT25V150M6X8": dict(name="JIERR RVT25V150M6X8 (C49233127, v1.1 before review, rejected)",
+                          c=("120u", "180u"), esr=(0.10, 2.83), irated=0.135, frated="≥ 10 kHz / 105 °C",
+                          kf=(1 / 1.35, 1 / 1.35, 1.0, 1.0)),
+}
+C51_PART = "PM101M025E077PTR"
+C51_MARGIN_MIN = 1.20          # rated / worst-case equivalent ripple current
+D2_IFSM = 80.0                 # SS34 IFSM, one 8.3 ms half sine
+D2_I2T = D2_IFSM ** 2 * 8.3e-3 / 2
+
+# DRV8871 current regulation (SLVSCY9, 6.5): ITRIP = A_ITRIP / R_ILIM, A_ITRIP 59 / 64 / 69 kV
+# (min / typ / max, specified at 1 A; used here as the spread at 2 A too), R60 30 k +-1 %.
+# tOFF 25 us (typ).  The on-time depends on the unknown EM coil (L/R): swept from 5 us to 400 us,
+# with 25 us (50 % duty, the largest AC RMS) and tOFF 20 / 30 us at 50 % duty as well.
+R60 = 30e3
+ITRIP_CASES = (("ITRIP min (59 kV / 30.3k)", 59e3 / (R60 * 1.01)),
+               ("ITRIP typ (64 kV / 30k)", 64e3 / R60),
+               ("ITRIP max (69 kV / 29.7k)", 69e3 / (R60 * 0.99)))
+CHOP_TIMES = [(f"{on}u", "25u") for on in (5, 14, 25, 40, 75, 150, 400)] + [("20u", "20u"), ("30u", "30u")]
+
+
+def rail_cases():
     cases = []
     for lsol in ("5m", "50m"):
         for em, emname in ((0, "solenoid only"), (1, "+ EM chopping at ITRIP 2.13 A"), (2, "+ EM 2.0 A DC")):
@@ -339,7 +434,49 @@ def study_rail(pool):
                   dict(hot=1, em=0, tsol="1", tem="1", radp=0.1, rf2=0.001, rf3=0.040, tstop="3m")))
     cases.append(("hot-plug, caps discharged, adapter 0.05 ohm, 2.5 uH cable",
                   dict(hot=1, em=0, tsol="1", tem="1", radp=0.05, lcab="2.5u", rf2=0.001, rf3=0.040, tstop="3m")))
-    return list(pool.map(rail_case, cases))
+    return cases
+
+
+def study_rail_c51(pool):
+    """every rail case at C51 120 / 180 uF x low / high ESR (chosen part); the rejected part on the
+    EM chopping and hot-plug cases for comparison; solenoid clamp (fast decay, worst) at the same corners"""
+    jobs, sol = [], []
+    for part, P in C51_PARTS.items():
+        for c, esr in itertools.product(P["c"], P["esr"]):
+            for name, kw in rail_cases():
+                if part != C51_PART and not ("chopping" in name and "weak" in name or kw.get("hot")):
+                    continue
+                jobs.append((f"{name} | C51 {c} {esr:g} ohm", dict(kw, c51=c, r51=f"{esr:g}"), part, c, esr))
+            if part == C51_PART:
+                for lsol in (5e-3, 50e-3):
+                    sol.append((lsol, 0, "worst", None, dict(c51=c, r51=f"{esr:g}")))
+    # ripple sweep: ITRIP x chopping on/off time x C51 corner x adapter, EM chopping with the solenoid on;
+    # the replaced HBO at its low-ESR corners and ITRIP max for comparison
+    rip = []
+    for part, P in C51_PARTS.items():
+        if part == "RVT25V150M6X8":
+            continue
+        for c, esr in itertools.product(P["c"], P["esr"]):
+            if part != C51_PART and esr != P["esr"][0]:
+                continue
+            for (iname, itrip), (on, off) in itertools.product(ITRIP_CASES, CHOP_TIMES):
+                if part != C51_PART and iname != ITRIP_CASES[-1][0]:
+                    continue
+                for radp in ((0.1, 0.3) if part == C51_PART else (0.1,)):
+                    kw = dict(lsol="5m", em=1, radp=radp, rf2=0.030, rf3=0.160, c51=c, r51=f"{esr:g}",
+                              itrip=f"{itrip:.4f}", emon=on, emoff=off)
+                    rip.append((f"{part} {c} {esr:g} ohm, {iname}, on {on} off {off}, adapter {radp} ohm", kw,
+                                part, c, esr, iname, itrip))
+    jobs += rip
+    res = list(pool.map(rail_case, [(n, kw) for n, kw, *_ in jobs]))
+    for r, (_, _, part, c, esr, *it) in zip(res, jobs):
+        r.update(part=part, c51=c, r51=esr)
+        if it:
+            r.update(sweep=True, itrip_case=it[0], itrip=it[1])
+    for r in res:
+        r["c51_ieq"] = ripple_equiv(r["c51_band_rms"], C51_PARTS[r["part"]]["kf"])
+    return dict(rail=[r for r in res if not r.get("sweep")], ripple=[r for r in res if r.get("sweep")],
+                solenoid=list(pool.map(solenoid_case, sol)))
 
 
 def fuse_rms():
@@ -513,8 +650,9 @@ def write_summary(R, board, models_note):
         w(f"| {r['case']} | {vmin} | {smin} | {r['v12_max']:.2f} | {r['f2_ipk']:.2f} | "
           f"{r['f3_ipk']:.2f} | {r['f2_i2t']:.3f} | {r['f3_i2t']:.3f} |")
     w("")
-    w("Hot-plug rows: board capacitors start discharged, so the minimum is not meaningful; the peak "
-      "current is the capacitor charge through the cable (SS34 IFSM 80 A, polyfuse Imax 40–50 A).\n")
+    w("Hot-plug rows (C51 at its nominal value and 30 mΩ): board capacitors start discharged, so the minimum is "
+      "not meaningful; the peak current is the capacitor charge through the cable. Corners per case in "
+      "\"Hot-plug\" below.\n")
     w("Polyfuse steady-state check (RMS, the PTCs respond in seconds):\n")
     w("| case | F2 RMS A | F2 Ihold 20 °C / 40 °C | F3 RMS A | F3 Ihold 25 °C / 40 °C |")
     w("|---|---|---|---|---|")
@@ -522,6 +660,88 @@ def write_summary(R, board, models_note):
         w(f"| {r['case']} | {r['f2_rms']:.2f} | {F2['ihold'][20]:.2f} / {F2['ihold'][40]:.2f} | {r['f3_rms']:.2f} | "
           f"{F3['ihold'][25]:.2f} / {F3['ihold'][40]:.2f} |")
     w("\n")
+
+    # ---- C51 corners
+    rc = R["rail_c51"]
+    w("#### C51 (DRV8871 VM bulk) corners\n")
+    for part, P in C51_PARTS.items():
+        w(f"- {P['name']}: {P['c'][0]}F / {P['c'][1]}F (± 20 %), ESR {P['esr'][0]:g} / {P['esr'][1]:g} Ω, "
+          f"ripple rating {P['irated']:.2f} A rms at {P['frated']}, frequency multipliers "
+          f"{' / '.join(f'{k:.2g}' for k in P['kf'])} (< 1 kHz / 1–10 kHz / 10–100 kHz / ≥ 100 kHz)")
+    w("")
+    w("Every rail case above at each corner of the chosen part (worst over the 14 cases), the other parts "
+      "on the EM-chopping (weak adapter) and hot-plug cases. Ripple here is at ITRIP typ and 14 µs on; "
+      "the ITRIP / on-time sweep is below.\n")
+    w("| part | C51 | ESR Ω | +12V min V | +12V max V | hot-plug peak A | hot-plug I²t A²s | C51 peak A | "
+      "C51 ripple A rms | ripple at 100 kHz eq. A | rating / eq. | D3 clamp peak W |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for part, P in C51_PARTS.items():
+        for c, esr in itertools.product(P["c"], P["esr"]):
+            rows = [r for r in rc["rail"] if r["part"] == part and r["c51"] == c and r["r51"] == esr]
+            norm = [r for r in rows if not r["params"].get("hot")]
+            hot = [r for r in rows if r["params"].get("hot")]
+            chop = [r for r in norm if r["params"].get("em") == 1]
+            irms = max(r["c51_irms"] for r in chop)
+            ieq = max(r["c51_ieq"] for r in chop)
+            w(f"| {part} | {c}F | {esr:g} | {min(r['v12_min'] for r in norm):.2f} | "
+              f"{max(r['v12_max'] for r in rows):.2f} | {max(r['f2_ipk'] for r in hot):.1f} | "
+              f"{max(r['f2_i2t'] for r in hot):.3f} | "
+              f"{max(r['c51_ipk'] for r in rows):.1f} | {irms:.2f} | {ieq:.2f} | {P['irated'] / ieq:.2f} | "
+              f"{max(r['d3_ppk'] for r in rows):.1f} |")
+    w("")
+    w("##### C51 ripple: ITRIP × chopping on/off time\n")
+    w("DRV8871 ITRIP = A_ITRIP / R60 with A_ITRIP 59 / 64 / 69 kV (min / typ / max, SLVSCY9 6.5, specified at "
+      "1 A and used as the spread at 2 A too) and R60 30 kΩ ± 1 %; tOFF 25 µs (typ) slow decay; the on-time "
+      "depends on the EM coil (unknown) and is swept, 50 % duty (largest AC RMS) also at tOFF 20 / 30 µs. "
+      "Solenoid on, adapter 0.1 and 0.3 Ω, every C51 corner. The capacitor current's spectrum is split "
+      "into the datasheet's frequency bands and referred to the rated frequency "
+      "(√Σ (I_band / multiplier)², equal ESR heating). Worst row per ITRIP case and on/off time:\n")
+    w("| part | ITRIP | on / off µs | ITRIP A | worst corner | C51 A rms | 10–100 kHz A | ≥ 100 kHz A | "
+      "at 100 kHz eq. A | rating / eq. |")
+    w("|---|---|---|---|---|---|---|---|---|---|")
+    groups = {}
+    for r in rc["ripple"]:
+        k = (r["part"], r["itrip_case"], r["params"]["emon"], r["params"]["emoff"])
+        if k not in groups or r["c51_ieq"] > groups[k]["c51_ieq"]:
+            groups[k] = r
+    for (part, iname, on, off), r in groups.items():
+        P = C51_PARTS[part]
+        b = r["c51_band_rms"]
+        w(f"| {part} | {iname} | {on[:-1]} / {off[:-1]} | {r['itrip']:.3f} | {r['c51']}F {r['r51']:g} Ω, "
+          f"{r['params']['radp']} Ω adapter | {r['c51_irms']:.2f} | {b[2]:.2f} | {b[3]:.2f} | {r['c51_ieq']:.2f} | "
+          f"{P['irated'] / r['c51_ieq']:.2f} |")
+    w("")
+    w("Solenoid clamp (fast decay, worst corner) at the chosen part's C51 corners:\n")
+    w("| L | C51 | ESR Ω | Vds peak V | TVS P pk W | TVS E mJ |")
+    w("|---|---|---|---|---|---|")
+    for r in rc["solenoid"]:
+        w(f"| {r['lsol']*1e3:.0f} mH | {r['c51']['c51']}F | {r['c51']['r51']} | {r['vds_max']:.1f} | "
+          f"{r['p_tvs_pk']:.0f} | {r['e_tvs']*1e3:.1f} |")
+    w("")
+    w("##### Hot-plug (board plugged into a live adapter, all capacitors discharged)\n")
+    w("Peak current and I²t per case and C51 corner. The plug contact closes in 10 ns at t = 10 µs; the pulse "
+      "width is the full width at half maximum of the F2 / D2 current.\n")
+    w("| part | C51 | ESR Ω | adapter / cable | peak A | FWHM µs | I²t A²s |")
+    w("|---|---|---|---|---|---|---|")
+    for r in rc["rail"]:
+        if r["params"].get("hot"):
+            w(f"| {r['part']} | {r['c51']}F | {r['r51']:g} | {r['params']['radp']} Ω / "
+              f"{r['params'].get('lcab', '1.2u')[:-1]} µH | {r['f2_ipk']:.2f} | {r['f2_fwhm']*1e6:.1f} | "
+              f"{r['f2_i2t']:.4f} |")
+    w("")
+    hot = [r for r in rc["rail"] if r["params"].get("hot") and r["part"] == C51_PART]
+    hp = max(hot, key=lambda r: r["f2_ipk"])
+    hi = max(hot, key=lambda r: r["f2_i2t"])
+    w(f"Chosen part: largest peak {hp['f2_ipk']:.1f} A ({hp['c51']}F, {hp['r51']*1e3:.0f} mΩ, adapter "
+      f"{hp['params']['radp']} Ω, cable {hp['params'].get('lcab', '1.2u')[:-1]} µH; {hp['f2_fwhm']*1e6:.0f} µs FWHM, "
+      f"{hp['f2_i2t']:.3f} A²s); largest I²t {hi['f2_i2t']:.3f} A²s ({hi['c51']}F, {hi['r51']*1e3:.0f} mΩ, adapter "
+      f"{hi['params']['radp']} Ω, cable {hi['params'].get('lcab', '1.2u')[:-1]} µH; {hi['f2_ipk']:.1f} A peak, "
+      f"{hi['f2_fwhm']*1e6:.0f} µs FWHM). D2 SS34: IFSM 80 A for one 8.3 ms half sine "
+      f"(I²t {D2_I2T:.1f} A²s). F2's 50 A Imax is its interrupt rating at 24 V; here F2 only conducts a short "
+      f"charging pulse at ≤ 1.5 V and its I²t is far below the polyfuse trip energy (polyfuse I²t check), "
+      f"so the 50 A rating neither qualifies nor disqualifies it. Bring-up order: plug the 12 V jack in "
+      f"first, then switch the adapter on (its soft start charges the capacitors, no pulse); hot-plugging "
+      f"into a live adapter stays within the numbers above for occasional use.\n\n")
 
     # ---- scope
     w("### 5. Scope buffer (OPA365, +5 V, R75 100 Ω)\n")
@@ -682,6 +902,41 @@ def derive(R, board):
     i2t = max(max(r["f2_i2t"], r["f3_i2t"]) for r in R["rail"])
     add("polyfuse event I²t (hot-plug / start) vs F3 trip point 8 A × 0.5 s", f"{i2t:.3f} A²s", "32 A²s",
         f"{32/i2t:.0f}×", i2t < 32)
+    rc = R["rail_c51"]
+    mine = [r for r in rc["rail"] if r["part"] == C51_PART]
+    P = C51_PARTS[C51_PART]
+    corner = f"C51 {P['c'][0]}F/{P['c'][1]}F × ESR {P['esr'][0]:g}/{P['esr'][1]:g} Ω"
+    v = min(r["v12_min"] for r in mine if not r["params"].get("hot"))
+    add(f"12 V rail minimum, {corner}", f"{v:.2f} V", f"> {LIMITS['rail_min_v']} V (DRV8871 UVLO)",
+        f"{v-LIMITS['rail_min_v']:.1f} V", v > LIMITS["rail_min_v"])
+    v = max(r["v12_max"] for r in mine)
+    add(f"12 V rail maximum incl. hot-plug, {corner}", f"{v:.2f} V", "< 16.7 V (SMAJ15A VBR min), 25 V caps",
+        f"{16.7-v:.1f} V", v < 16.7)
+    hot = [r for r in mine if r["params"].get("hot")]
+    r = max(hot, key=lambda r: r["f2_ipk"])
+    add(f"hot-plug peak current (SS34 D2), {corner}; {r['c51']}F {r['r51']*1e3:.0f} mΩ, "
+        f"{r['params']['radp']} Ω / {r['params'].get('lcab', '1.2u')[:-1]} µH, {r['f2_fwhm']*1e6:.0f} µs FWHM",
+        f"{r['f2_ipk']:.1f} A", f"{D2_IFSM:.0f} A (SS34 IFSM)", f"{D2_IFSM/r['f2_ipk']:.1f}×", r["f2_ipk"] < D2_IFSM)
+    r = max(hot, key=lambda r: r["f2_i2t"])
+    add(f"hot-plug I²t (SS34 D2), {corner}; {r['c51']}F {r['r51']*1e3:.0f} mΩ, "
+        f"{r['params']['radp']} Ω / {r['params'].get('lcab', '1.2u')[:-1]} µH",
+        f"{r['f2_i2t']:.3f} A²s", f"{D2_I2T:.1f} A²s (80 A, 8.3 ms half sine)", f"{D2_I2T/r['f2_i2t']:.0f}×",
+        r["f2_i2t"] < D2_I2T)
+    rip = [r for r in rc["ripple"] if r["part"] == C51_PART]
+    r = max(rip, key=lambda r: r["c51_ieq"])
+    m = P["irated"] / r["c51_ieq"]
+    add(f"C51 ripple, worst of ITRIP 59–69 kV / R60 ± 1 % × on-time 5–400 µs × {corner}; "
+        f"{r['itrip_case']}, on {r['params']['emon'][:-1]} / off {r['params']['emoff'][:-1]} µs, {r['c51']}F "
+        f"{r['r51']*1e3:.0f} mΩ ({r['c51_irms']:.2f} A rms)",
+        f"{r['c51_ieq']:.2f} A at 100 kHz eq.", f"{P['irated']:.2f} A ({P['frated']}) / {C51_MARGIN_MIN:.2f}",
+        f"{m:.2f}×", m >= C51_MARGIN_MIN)
+    v = max(r["d3_ppk"] for r in mine)
+    add(f"D3 SMAJ15A clamp peak power, {corner}", f"{v:.1f} W", "400 W (10/1000 µs)", "—" if v < 1 else f"{400/v:.0f}×",
+        v < 400)
+    v = max(r["vds_max"] for r in rc["solenoid"])
+    pk = max(r["p_tvs_pk"] for r in rc["solenoid"])
+    add(f"solenoid clamp at {corner}: drain peak / TVS peak power", f"{v:.1f} V / {pk:.0f} W",
+        "48 V / 400 W", f"{48-v:.1f} V", v < LIMITS["sol_vds_max_frac"] * 60 and pk < 400)
     pm = min(r["pm"] for r in R["scope"] if r["ccab"] <= 300e-12)
     add("scope buffer: phase margin, ≤ 300 pF + probe", f"{pm:.1f}°", f"≥ {LIMITS['scope_pm_min_deg']:.0f}°",
         f"{pm-LIMITS['scope_pm_min_deg']:+.1f}°", pm >= LIMITS["scope_pm_min_deg"])
@@ -837,6 +1092,7 @@ def main():
         R["motion"] = dict(raw=raw, xcheck_raw=xc)
         R["solenoid"] = study_solenoid(pool)
         R["rail"] = study_rail(pool)
+        R["rail_c51"] = study_rail_c51(pool)
         R["fuse_rms"] = fuse_rms()
         R["scope"] = study_scope(pool, use_vendor)
     derive(R, a.board)

@@ -18,7 +18,6 @@
   (lib (name "Power_Protection")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Power_Protection.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Regulator_Linear")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Regulator_Linear.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Relay_SolidState")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Relay_SolidState.kicad_sym")(options "")(descr "KiCad standard library"))
-  (lib (name "Switch")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Switch.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "Transistor_FET")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/Transistor_FET.kicad_sym")(options "")(descr "KiCad standard library"))
   (lib (name "power")(type "KiCad")(uri "${KICAD9_SYMBOL_DIR}/power.kicad_sym")(options "")(descr "KiCad standard library"))
 )

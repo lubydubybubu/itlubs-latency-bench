@@ -1,9 +1,9 @@
-itlubs-bench v1.0 - fabrication notes (JLCPCB)
+itlubs-bench v1.1 - fabrication notes (JLCPCB)
 
-Board      84 x 94 mm (v0.9 was 84 x 72: +22 mm on the top edge for the reference device),
-           1.6 mm, 4 layers, stackup JLC04161H-7628 (impedance-controlled order:
-           USB HS differential 0.28 / 0.17 mm on L1 over L2 GND, target 90 ohm: the DUT pair
-           and the reference-device pair)
+Board      84 x 85 mm (v1.0 was 84 x 94: the reference-device strip on the top edge is 13 mm
+           instead of 22 mm), 1.6 mm, 4 layers, stackup JLC04161H-7628 (impedance-controlled order:
+           USB HS differential 0.29 / 0.16 mm on L1 over L2 GND, target 90 ohm: the DUT pair
+           and the reference-device pair; sim/usb_impedance.py gives 90.5 ohm with LPI mask)
 Finish     lead-free HASL
 Vias       EPOXY FILLED & CAPPED (via-in-pad) - REQUIRED.
            U8 (USB3300, QFN-32) has GND vias (0.6 / 0.3 mm) inside its exposed pad (pad 33).
@@ -11,19 +11,39 @@ Vias       EPOXY FILLED & CAPPED (via-in-pad) - REQUIRED.
            outside the SMD pads (tools/check_via_in_pad.py).  JLCPCB applies the option to all vias.
 Via drill  0.3 mm only: 0.45 / 0.3 mm (USB-C jumpers, pair layer changes, return vias) and
            0.6 / 0.3 mm; 0.8 / 0.4 mm on 12 V.  No 0.2 mm drill: JLC standard "0.3mm/(0.4/0.45mm)" class.
-Assembly   top side only; bom-jlcpcb.csv + cpl-jlcpcb.csv (check rotations in the placement preview,
-           especially pin 1 of U2 (LQFP-100), U27 (LQFP-64) and U8 (QFN-32)).
-           U27 CH32V305RBT6 (LCSC C5187529) is an Extended part with modest stock: check stock
-           before ordering and reserve the quantity if it is low.
+Assembly   top side only, Economic PCBA is enough; bom-jlcpcb.csv + cpl-jlcpcb.csv.
+           bom-full.csv lists Manufacturer / MPN exactly as LCSC / JLC name the orderable part.
+           CPL rotations: tools/make_fab.py adds the usual JLC offsets (SOT-23/SOT-223/CP_Elec +180,
+           LQFP/QFN/MSOP/HTSOP/SOP-4 +270).  Check them in the placement preview before confirming,
+           especially pin 1 of U2 (LQFP-100), U27 (LQFP-64), U8 (QFN-32), U24 (HTSOP-8), the polarity
+           of the D_SMA diodes, LFPAK33 Q1, and the position of USB-C J4 / J19 (the preview may
+           show an offset for this footprint origin).
+           Stock to check right before ordering (low at the time of writing, JLC 2026-12-24):
+           U2 STM32H743VIT6TR C5271084 (8), Q1 BUK9M15-60EX C550010 (11), U27 CH32V305RBT6
+           C5187529, C51 PM101M025E077PTR C2858382 (8,544).
+U9 SOURCING - REQUIRED BEFORE ASSEMBLY (owner action):
+           U9 is TI TMUX1101DBVR (SOT-23-5 DBV), LCSC C1852057.  JLC stock was 2 on 2026-12-24;
+           two boards need 4 (with attrition).  Keep the exact TI part: do NOT substitute
+           (e.g. TPTMUX1101DBVR) - R76 18 ohm and the closer simulations assume TI's DBV-5 part,
+           Ron and 300 mA pulsed Ipeak.  Before placing the PCBA order, request U9 through JLC
+           Global Sourcing, or consign TMUX1101DBVR bought from an authorized distributor (TI,
+           Digi-Key, Mouser, ...).  If neither is possible, order U9 as DNP and hand-fit it.
+C51        12 V bulk at the DRV8871 VM pin is a conductive-polymer solid capacitor, CapXon
+           PM101M025E077PTR (C2858382, 100 uF 25 V, 6.3 x 7.7 mm, 2.67 A rms ripple at 100 kHz);
+           C26 (DUT VBUS) stays JIERR RVT25V150M6X8 (C49233127).  Same CP_Elec_6.3x7.7 land
+           pattern and polarity mark.  Do not substitute a lower ripple-rated part (hardware/sim
+           C51 ripple sweep: 1.58x margin at the worst ITRIP / chopping case).
            R87 (10k 0402, LCSC C25744, Basic) pulls U27 PB2/BOOT1 low, next to U27 pin 28: place it
            (with JP7 fitted, a floating BOOT1 could select SRAM boot instead of the UART bootloader).
            Through-hole parts (terminals J7/J8/J13/J14/J16, USB-A J6, jack J1, headers J2/J3/J17/JP1/JP5/J18/J20/JP7,
            220 uF C52, GND hook TP3) are in bom-full.csv only: hand-solder or order JLC THT separately.
 Silkscreen both sides (top + bottom).  Korean function labels are TrueType text (Noto Sans CJK KR)
            already converted to outlines in the Gerbers; nothing to install at the fab.
+           No silkscreen on pads or within 0.35 mm of the board edge (DRC: 0 warnings).
 Jumpers    JP6 (B=GND) is a bare solder-jumper pad (no part, ship OPEN); not in the BOM / CPL.
            J17 (scope source select, 2x4 2.54 mm) takes one 2.54 mm shunt, fitted by hand.
            J18 (reference-device input select, 2x3) and JP7 (reference BOOT0, 1x2): ship with NO
            shunt fitted (default open).
 Power      one 12 V adapter rated 3 A or more on J1 feeds the solenoid and EM OUT (not needed for
-           direct-wiring click/key runs).
+           direct-wiring click/key runs).  Plug the 12 V jack in before switching the adapter on
+           (silk at J1: "꽂고 켜기").

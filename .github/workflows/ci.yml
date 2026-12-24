@@ -165,7 +165,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends software-properties-common gpg-agent
           sudo add-apt-repository -y ppa:kicad/kicad-9.0-releases
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends kicad kicad-footprints
+          sudo apt-get install -y --no-install-recommends kicad kicad-footprints fonts-noto-cjk
           kicad-cli version
       - name: DRC (fails on errors or unconnected items)
         working-directory: hardware/kicad
@@ -179,6 +179,9 @@ jobs:
       - name: No vias in SMD pads (allow-list - U8 exposed pad, filled and capped)
         working-directory: hardware/kicad
         run: python3 tools/check_via_in_pad.py
+      - name: USB pairs (length, skew incl. via barrels <= 25 ps, HS width 0.29 mm = 90 ohm, In2 GND under B.Cu runs, GND return vias)
+        working-directory: hardware/kicad
+        run: python3 tools/check_usb_pairs.py
       - uses: actions/upload-artifact@v4
         if: always()
         # artifact storage is an account-wide quota: a full quota must not fail the job

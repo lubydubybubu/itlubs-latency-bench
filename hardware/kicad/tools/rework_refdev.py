@@ -28,7 +28,7 @@ import pcbnew
 HERE = os.path.dirname(os.path.abspath(__file__))
 KDIR = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from build_pcb import FPDIR, REFDEV, export_netlist  # noqa: E402
+from build_pcb import REFDEV, export_netlist, fp_libdir  # noqa: E402
 from kicad_io import H, OX, OY, W, Y0, save_board  # noqa: E402
 from parts import lcsc_for  # noqa: E402
 import route_pcb  # noqa: E402
@@ -37,8 +37,8 @@ PCB = os.path.join(KDIR, "itlubs-bench.kicad_pcb")
 mm = pcbnew.FromMM
 T = pcbnew.ToMM
 _KEEP = []
-REV = "1.0"
-DATE = "2026-12-23"
+REV = "1.1"
+DATE = "2026-12-24"
 
 
 def P(x, y):
@@ -85,7 +85,7 @@ def add_footprints(board):
         if ref in have:
             continue
         lib, name = c["fp"].split(":")
-        fp = pcbnew.FootprintLoad(os.path.join(FPDIR, lib + ".pretty"), name)
+        fp = pcbnew.FootprintLoad(fp_libdir(lib), name)
         fp.SetReference(ref)
         fp.SetValue(c["value"])
         fp.SetFPIDAsString(c["fp"])
@@ -147,7 +147,7 @@ def outline(board):
     tb.SetTitle(f"itlubs-bench v{REV} (STM32H743VIT6 + CH32V305 reference device)")
     tb.SetRevision(REV)
     tb.SetDate(DATE)
-    tb.SetComment(0, "v1.0: v0.9 board + 22 mm strip with the built-in reference HID device (rework_refdev.py)")
+    tb.SetComment(0, f"v{REV}: v0.9 board + {-Y0:.0f} mm strip with the built-in reference HID device (rework_refdev.py)")
 
 
 def place(board, new, padnet):
@@ -223,13 +223,24 @@ def place(board, new, padnet):
         spiral(ref, yx[0] + (-3.1 if xi else 3.1), yx[1], (90, 270), maxr=3.0)
     caps = by_nets("+3V3", "GND", value="100nF")
     for ref, pin in zip(caps, ("19", "48", "32", "64", "1")):
-        anchored(ref, "U27", pin)
+        if pin == "64":
+            # v1.1: horizontal and 2.4 mm out, so the GND pin 63 below it keeps a straight escape
+            anchored(ref, "U27", pin, d=2.4, rots=(0,))
+        else:
+            anchored(ref, "U27", pin)
     anchored(by_nets("+3V3", "GND", value="1uF")[0], "U27", "13")
     anchored(by_nets("+3V3", "GND", value="100nF")[0], "U27", "12")
     anchored(by_nets("+3V3", "GND", value="10uF")[0], "U27", "48", d=4.0)
     anchored(by_nets("/Reference device/REF_NRST")[0], "U27", "7")
     # BOOT0 pull-down by its pin, VBUS divider and CC / shield parts by the USB-C
-    anchored(by_nets("/Reference device/REF_BOOT0", "GND")[0], "U27", "60", d=2.5)
+    # v1.1: BOOT0 pull-down by the jumper JP7 (top edge), so the east pins 60-63 above the USB pair
+    # keep their escape room (v1.0: 2.5 mm off pin 60)
+    jp = local(fps["JP7"].GetPosition())
+    spiral(by_nets("/Reference device/REF_BOOT0", "GND")[0], jp[0] - 3.4, jp[1], (90, 0))
+    # v1.1: BOOT1 (PB2, pin 28) 10k pull-down placed here (v1.0 added it afterwards,
+    # rework_refdev_boot1.py)
+    for ref in by_nets("/Reference device/REF_BOOT1", "GND"):
+        anchored(ref, "U27", "28", d=1.4, rots=(0, 180))
     vb = local(fps["J19"].GetPosition())
     spiral(by_nets("/Reference device/REF_VBUS", "/Reference device/REF_VBUS_DET")[0], vb[0] - 7.5, vb[1] + 5.0, (0,))
     spiral(by_nets("/Reference device/REF_VBUS_DET", "GND")[0], vb[0] - 7.5, vb[1] + 6.6, (0,))
@@ -241,7 +252,9 @@ def place(board, new, padnet):
     for ref in by_nets("/Reference device/SHIELD_REF"):
         spiral(ref, vb[0] - 3.0, vb[1] - 6.2, (0,))
     # LED and its resistor, REF_STIM pull-up by PA8, REF_TRIG series resistor at the H743 pin
-    anchored(by_nets("/Reference device/REF_LED")[0], "U27", "61", d=2.4)
+    # LED resistor in line with D22, above the USB pair (v1.0: 2.4 mm off pin 61)
+    dl = local(fps["D22"].GetPosition())
+    spiral(by_nets("/Reference device/REF_LED")[0], dl[0] - 2.9, dl[1], (0,), maxr=3.0)
     anchored(by_nets("REF_STIM", "+3V3")[0], "U27", "41", d=4.6)   # beyond the PA8-PA10 escapes
     anchored(by_nets("REF_TRIG", "REF_TRIG_R")[0], "U2", "95", d=2.0)
     # J18 by the closer, R77 (CH1_A tap) next to it
@@ -344,10 +357,13 @@ def fanout(board):
         return True
 
     n = 0
+    # (v1.1: and the east pins above the USB pair: BOOT0 (60) and LED (61) drop to B.Cu, staggered,
+    # so PB9 / REF MARK (62) runs straight east between the vias to TP4, and GND (63) gets its via)
     # south row: RX (43) vias nearest the pads, TX (42) one row out, PB12 / PA8 (33, 41) two rows
     # out, so the TX / RX B.Cu runs below have their rows to themselves
     for pin, steps in (("41", (2.5, 3.0)), ("42", (1.7, 2.5)), ("43", (0.9, 1.7)), ("46", (0.9, 1.7)),
-                       ("33", (2.5, 3.0)), ("49", (0.9, 1.7))):
+                       ("33", (2.5, 3.0)), ("49", (0.9, 1.7)), ("61", (0.9, 1.7)), ("47", (1.7, 2.5, 0.9)),
+                       ("60", (1.7, 2.5)), ("63", (0.9, 1.7, 2.5))):
         p = [q for q in u.Pads() if q.GetNumber() == pin][0]
         a = local(p.GetPosition())
         net = p.GetNetname()
@@ -372,6 +388,15 @@ def fanout(board):
     # the strip, so the router does not have to start from the boxed-in pads: TX along its via
     # row then 45 deg up to pin 5; RX along its own via row (nearer the chip), 45 deg straight
     # into pin 6, parallel to TX and about 4 mm outside it, so the two never cross
+    # v1.1: PB9 (62) straight east into the REF MARK pad TP4 on its row, between the staggered vias
+    tp = r.pad("TP4", "1")
+    p62 = local([q for q in u.Pads() if q.GetNumber() == "62"][0].GetPosition())
+    if abs(tp[1] - p62[1]) < 0.05 and tp[0] > p62[0]:
+        r.track(p62, tp, "/Reference device/REF_MARK", w=0.2)
+    j5 = r.pad("J20", "5")
+    if j5[0] > c[0]:
+        # v1.1: J20 sits north-east of U27 (top edge); the router takes TX / RX on from the vias
+        return n
     if "42" in esc:
         q, j = esc["42"], r.pad("J20", "5")
         r.poly([q, (j[0] + 15.0, q[1]), (j[0], q[1] - 15.0), j], "/Reference device/REF_TX",

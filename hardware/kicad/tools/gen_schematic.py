@@ -20,6 +20,8 @@ import uuid
 
 KICAD_SYM_DIR = os.environ.get("KICAD9_SYMBOL_DIR", "/usr/share/kicad/symbols")
 KICAD_FP_DIR = os.environ.get("KICAD9_FOOTPRINT_DIR", "/usr/share/kicad/footprints")
+PROJECT_FP_LIB = "itlubs"
+PROJECT_FP_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), PROJECT_FP_LIB + ".pretty")
 PROJECT = "itlubs-bench"
 SCH_VERSION = "20250114"
 NS = uuid.UUID("5d0f3c2e-8a51-4f7e-9b0e-1f2a3b4c5d6e")
@@ -266,10 +268,12 @@ def flag(sh, net, at):
     return sh.part("power:PWR_FLAG", ref("#FLG"), "PWR_FLAG", at, 0, "", {"1": net})
 
 
-FP_TB2 = "TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal"
+# v1.1: edge-mounted connectors use the edge-trimmed copies in the project library itlubs.pretty
+# (tools/edge_footprints.py: KiCad footprint, silk stopped short of the board edge)
+FP_TB2 = "itlubs:TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal_EdgeTrim"
 FP_HDR3 = "Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical"
 FP_HOLE = "MountingHole:MountingHole_3.2mm_M3"
-FP_USBC = "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12"
+FP_USBC = "itlubs:USB_C_Receptacle_HRO_TYPE-C-31-M-12_EdgeTrim"
 FP_SJ = "Jumper:SolderJumper-2_P1.3mm_Open_RoundedPad1.0x1.5mm"
 
 # STM32H743VIT6 (LQFP-100) pin map. Keep in sync with firmware/h743/include/board.h.
@@ -293,7 +297,7 @@ MCU_NETS = {
     "PE9": "EM_IN1", "PE11": "EM_IN2",
     # solenoid low-side driver: gate command (TIM1_CH3) and drain sense (TIM4_CH4, EXTI15 in the skeleton)
     "PE13": "SOL_IN", "PD15": "SOL_SENSE",
-    "PE1": "LED_STAT", "PC13": "BTN",
+    "PE1": "LED_STAT",                                     # PC13 (v1.0 BTN): unused, no connect
     # v1.0: trigger for the built-in reference device (J18 5-6), plain GPIO like CTRL1
     "PB8": "REF_TRIG",
 }
@@ -381,7 +385,7 @@ def build():
     C(pw, "100nF", (150, 65), "+3V3", "GND")
     flag(pw, "GND", (165, 50))
     R(pw, "1k", (185, 60), "+3V3", "LED_PWR")
-    pw.part("Device:LED", ref("D"), "green", (200, 75), 90, FP_LED, {"2": "LED_PWR", "1": "GND"})
+    pw.part("Device:LED", ref("D"), "red", (200, 75), 90, FP_LED, {"2": "LED_PWR", "1": "GND"})
     pw.part("Connector_Generic:Conn_01x03", ref("JP"), "VSW (3V3 / VSW / 5V)", (240, 60), 0, FP_HDR3,
             {"1": "+3V3", "2": "VSW", "3": "+5V"})
     C(pw, "1uF", (265, 65), "VSW", "GND")
@@ -399,7 +403,7 @@ def build():
             "polyfuse / Schottky / TVS / bulk on the solenoid sheet) and the EM H-bridge (optional, use unknown).\n"
             "Polyfuse 3 A hold, reverse-polarity Schottky, TVS (bulk: C52 / C51 at the loads). Not needed for direct-wiring measurements.", (20, 160))
     pw.part("Connector:Barrel_Jack", ref("J"), "12V DC", (40, 200), 0,
-            "Connector_BarrelJack:BarrelJack_CUI_PJ-063AH_Horizontal", {"1": "DC_IN", "2": "GND"})
+            "itlubs:BarrelJack_CUI_PJ-063AH_Horizontal_EdgeTrim", {"1": "DC_IN", "2": "GND"})
     pw.part("Device:Polyfuse", ref("F"), "3A hold", (70, 197.15), 90, "Fuse:Fuse_1812_4532Metric",
             {"1": "DC_IN", "2": "DC_F"})
     pw.part("Diode:SS34", ref("D"), "SS34", (100, 197.15), 180, None, {"2": "DC_F", "1": "+12V"})
@@ -429,11 +433,13 @@ def build():
     C(mc, "1uF", (55, 100), "VDDA", "GND")
     C(mc, "100nF", (65, 100), "VDDA", "GND")
     flag(mc, "VDDA", (80, 95))
-    mc.text("Reset / boot / user button", (30, 125))
+    mc.text("Reset / boot (v1.1: user button SW1 and its pull-up removed, PC13 unused by the firmware)", (30, 125))
     C(mc, "100nF", (35, 140), "NRST", "GND")
     R(mc, "10k", (50, 140), "BOOT0", "GND")
-    mc.part("Switch:SW_Push", ref("SW"), "BTN", (75, 140), 0, "Button_Switch_SMD:SW_SPST_TL3342", {"1": "BTN", "2": "GND"})
-    R(mc, "10k", (95, 135), "+3V3", "BTN")
+    with removed():     # v1.1: PC13 user button had no firmware function (an extended part, $3 loading fee)
+        mc.part("Switch:SW_Push", ref("SW"), "BTN", (75, 140), 0, "Button_Switch_SMD:SW_SPST_TL3342",
+                {"1": "BTN", "2": "GND"})
+        R(mc, "10k", (95, 135), "+3V3", "BTN")
     mc.text("HSE 25 MHz", (30, 165))
     mc.part("Device:Crystal_GND24", ref("Y"), "25MHz", (55, 185), 0, "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm",
             {"1": "HSE_IN", "3": "HSE_OUT", "2": "GND", "4": "GND"})
@@ -446,7 +452,7 @@ def build():
              "3": "GND", "5": "GND", "9": "GND"})
     mc.text("Status LED, MARKER output (mirrors every closer / solenoid command: scope or logic-analyzer trigger)", (30, 305))
     R(mc, "1k", (45, 320), "LED_STAT", "LED_STAT_R", rot=90)
-    mc.part("Device:LED", ref("D"), "blue", (65, 330), 90, FP_LED, {"2": "LED_STAT_R", "1": "GND"})
+    mc.part("Device:LED", ref("D"), "white", (65, 330), 90, FP_LED, {"2": "LED_STAT_R", "1": "GND"})
     mc.part("Connector_Generic:Conn_01x02", ref("J"), "MARKER (OUT, GND)", (100, 330), 0,
             "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", {"1": "MARKER_EXT", "2": "GND"})
     R(mc, "100", (125, 320), "MARKER", "MARKER_EXT", rot=90)
@@ -472,7 +478,7 @@ def build():
         flag(us, "VBUS_HID", (25, 160))
         us.part("Power_Protection:USBLC6-2SC6", ref("U"), "USBLC6-2SC6", (130, 200), 0, None,
                 {"1": "HID_DP", "6": "HID_DP", "3": "HID_DM", "4": "HID_DM", "5": "+5V", "2": "GND"})
-    us.part("Connector:USB_A", ref("J"), "USB-A DUT", (40, 310), 0, "Connector_USB:USB_A_Molex_67643_Horizontal",
+    us.part("Connector:USB_A", ref("J"), "USB-A DUT", (40, 310), 0, "itlubs:USB_A_Molex_67643_Horizontal_EdgeTrim",
             {"VBUS": "VBUS_DUT", "D+": "DUT_DP", "D-": "DUT_DM", "GND": "GND", "Shield": "SHIELD_A"})
     R(us, "1M", (25, 345), "SHIELD_A", "GND")
     C(us, "4.7nF", (35, 345), "SHIELD_A", "GND")
@@ -481,7 +487,7 @@ def build():
     us.part("Power_Management:TPS2051CDBV", ref("U"), "TPS2051C", (100, 380), 0, None,
             {"IN": "+5V", "EN": "ULPI_CPEN", "GND": "GND", "OUT": "VBUS_DUT", "~{FLT}": "DUT_OC"})
     R(us, "10k", (125, 365), "+3V3", "DUT_OC")
-    us.part("Device:C_Polarized", ref("C"), "150uF 10V", (140, 395), 0, "Capacitor_SMD:CP_Elec_6.3x7.7",
+    us.part("Device:C_Polarized", ref("C"), "150uF 25V", (140, 395), 0, "Capacitor_SMD:CP_Elec_6.3x7.7",
             {"1": "VBUS_DUT", "2": "GND"})
     C(us, "1uF", (75, 400), "+5V", "GND")
 
@@ -546,7 +552,8 @@ def build():
     R(em, "100k", (40, 70), "EM_IN1", "GND")
     R(em, "100k", (40, 90), "EM_IN2", "GND")
     C(em, "100nF", (110, 110), "+12V", "GND")
-    em.part("Device:C_Polarized", ref("C"), "47uF 25V", (125, 110), 0, "Capacitor_SMD:CP_Elec_6.3x7.7",
+    # C51: solid polymer bulk (ripple of EM chopping at ITRIP, hardware/sim C51 ripple sweep)
+    em.part("Device:C_Polarized", ref("C"), "100uF 25V polymer", (125, 110), 0, "Capacitor_SMD:CP_Elec_6.3x7.7",
             {"1": "+12V", "2": "GND"})
     em.part("Connector_Generic:Conn_01x02", ref("J"), "EM OUT (OUT1, OUT2) NO GND CLIP", (160, 80), 0, FP_TB2,
             {"1": "EM_OUT1", "2": "EM_OUT2"})
@@ -710,7 +717,7 @@ def reference_device(sheets, ch):
             {"1": "+3V3", "2": "GND", "3": "REF_SWDIO", "4": "REF_SWCLK", "5": "REF_TX", "6": "REF_RX"})
     rd.text("Status LED and scope marker (report loaded).", (90, 175))
     R(rd, "1k", (95, 190), "REF_LED", "REF_LED_R", rot=90)
-    rd.part("Device:LED", ref("D"), "green", (110, 200), 90, FP_LED, {"2": "REF_LED_R", "1": "GND"})
+    rd.part("Device:LED", ref("D"), "white", (110, 200), 90, FP_LED, {"2": "REF_LED_R", "1": "GND"})
     rd.part("Connector:TestPoint", ref("TP"), "REF MARK", (130, 190), 0, "TestPoint:TestPoint_Pad_D1.5mm",
             {"1": "REF_MARK"})
     rd.text("Stimulus input: REF_STIM idles high (10k) so the closer works it like a common-GND switch.", (200, 45))
@@ -778,6 +785,9 @@ def lib_tables(sheets, outdir):
     with open(os.path.join(outdir, "fp-lib-table"), "w") as f:
         f.write("(fp_lib_table\n  (version 7)\n")
         for l in fps:
+            if l == PROJECT_FP_LIB:
+                f.write(f'  (lib (name "{l}")(type "KiCad")(uri "${{KIPRJMOD}}/{l}.pretty")(options "")(descr "project library: edge-trimmed connector footprints"))\n')
+                continue
             f.write(f'  (lib (name "{l}")(type "KiCad")(uri "${{KICAD9_FOOTPRINT_DIR}}/{l}.pretty")(options "")(descr "KiCad standard library"))\n')
         f.write(")\n")
 
@@ -948,7 +958,8 @@ def check(sheets):
                     nets.setdefault(net, []).append((sh.file, p.ref))
             if p.fp:
                 lib, fp = p.fp.split(":")
-                if not os.path.exists(os.path.join(KICAD_FP_DIR, lib + ".pretty", fp + ".kicad_mod")):
+                d = PROJECT_FP_DIR if lib == PROJECT_FP_LIB else os.path.join(KICAD_FP_DIR, lib + ".pretty")
+                if not os.path.exists(os.path.join(d, fp + ".kicad_mod")):
                     print(f"warning: footprint {p.fp} ({p.ref}) not found", file=sys.stderr)
     for net, conns in sorted(nets.items()):
         if len(conns) < 2:

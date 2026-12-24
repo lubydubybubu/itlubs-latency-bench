@@ -2,11 +2,11 @@
 """Write the JLCPCB fabrication / assembly package to hardware/kicad/fab/.
 
   fab/gerbers/            Gerber X2 (Protel extensions) + Excellon drill (PTH / NPTH)
-  fab/itlubs-bench-v1.0-gerbers.zip   the above, zipped for upload
+  fab/itlubs-bench-v1.1-gerbers.zip   the above, zipped for upload
   fab/bom-jlcpcb.csv      JLCPCB BOM (Comment, Designator, Footprint, LCSC Part #) - SMT parts
   fab/cpl-jlcpcb.csv      JLCPCB CPL (Designator, Mid X, Mid Y, Layer, Rotation) - SMT parts
   fab/bom-full.csv        every part incl. through-hole (hand-soldered) and DNP
-  fab/itlubs-bench-v1.0.pdf   copper / silk / fab layers, one page per layer
+  fab/itlubs-bench-v1.1.pdf   copper / silk / fab layers, one page per layer
   fab/render-top.png, fab/render-bottom.png   kicad-cli 3D renders
   fab/drc.rpt             DRC report
 
@@ -29,7 +29,7 @@ from parts import lcsc_for  # noqa: E402
 
 PCB = os.path.join(KDIR, "itlubs-bench.kicad_pcb")
 FAB = os.path.join(KDIR, "fab")
-NAME = "itlubs-bench-v1.0"
+NAME = "itlubs-bench-v1.1"
 
 LAYERS = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu", "F.Paste", "B.Paste", "F.Silkscreen", "B.Silkscreen",
           "F.Mask", "B.Mask", "Edge.Cuts"]
@@ -79,12 +79,15 @@ def main():
         dnp = fp.IsDNP()
         if part.get("nopart"):
             continue
-        full.append(dict(ref=ref, value=val, footprint=fpname, mpn=part["mpn"], lcsc=part["lcsc"],
+        full.append(dict(ref=ref, value=val, footprint=fpname, mpn=part["mpn"], mfr=part.get("mfr", ""),
+                         note=part.get("note", ""), lcsc=part["lcsc"],
                          assembly="DNP" if dnp else ("JLCPCB SMT" if part["smt"] else "hand-solder (THT)")))
         if dnp or not part["smt"]:
             continue
-        key = (val, fpname, part["lcsc"])
-        groups.setdefault(key, []).append(ref)
+        # one BOM line per LCSC part (JLC loads one feeder per line): J4 "USB-C CONTROL" and
+        # J19 "USB-C REFERENCE" are the same connector
+        key = (fpname, part["lcsc"])
+        groups.setdefault(key, []).append((ref, val))
         pos = fp.GetPosition()
         rot = fp.GetOrientationDegrees()
         for pat, off in JLC_ROT:
@@ -101,8 +104,11 @@ def main():
     with open(os.path.join(FAB, "bom-jlcpcb.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["Comment", "Designator", "Footprint", "LCSC Part #"])
-        for (val, fpname, lcsc), refs in sorted(groups.items(), key=lambda kv: natkey(sorted(kv[1], key=natkey)[0])):
-            w.writerow([val, ",".join(sorted(refs, key=natkey)), fpname, lcsc])
+        for (fpname, lcsc), items in sorted(groups.items(), key=lambda kv: min(natkey(r) for r, _ in kv[1])):
+            refs = sorted((r for r, _ in items), key=natkey)
+            vals = sorted({v for _, v in items})
+            w.writerow([vals[0] if len(vals) == 1 else os.path.commonprefix(vals).strip() or "/".join(vals),
+                        ",".join(refs), fpname, lcsc])
     with open(os.path.join(FAB, "cpl-jlcpcb.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])
@@ -110,9 +116,11 @@ def main():
             w.writerow([row[0], f"{row[1]}mm", f"{row[2]}mm", row[3], row[4]])
     with open(os.path.join(FAB, "bom-full.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["Designator", "Value", "Footprint", "MPN", "LCSC Part #", "Assembly"])
+        # MPN / Manufacturer: the supplier's orderable model and brand for the LCSC part, exactly as
+        # LCSC / JLC list it (tools/parts.py); remarks go to Note
+        w.writerow(["Designator", "Value", "Footprint", "Manufacturer", "MPN", "LCSC Part #", "Assembly", "Note"])
         for r in sorted(full, key=lambda r: natkey(r["ref"])):
-            w.writerow([r["ref"], r["value"], r["footprint"], r["mpn"], r["lcsc"], r["assembly"]])
+            w.writerow([r["ref"], r["value"], r["footprint"], r["mfr"], r["mpn"], r["lcsc"], r["assembly"], r["note"]])
 
     # ------------------------------------------------------------ PDF, renders, DRC
     pdf = os.path.join(FAB, NAME + ".pdf")

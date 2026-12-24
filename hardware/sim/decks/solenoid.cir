@@ -4,14 +4,14 @@
 * -> SOL_12V; JP5 (SLOW DECAY) shorts D19.  SOL_SENSE: R66 33k / R67 10k + D20 BAT54S.
 * Scope divider R68 10k / R69 1k.  The +12V rail is a stiff source here (rail12.cir covers droop).
 .param lsol=15m rsol=10 jp5=1 rf3=0.1 rdscale=1 vto=1.7 rout=40
-.param ton=1m tdur=20m lloop=10n
+.param ton=1m tdur=20m lloop=10n c51=100u r51=0.03
 .temp 25
 .include models.inc
 
 V12 V12S 0 12
 RSRC V12S +12V 0.05
-C51 +12V C51E 47u
-R51E C51E 0 0.5
+C51 +12V C51E {c51}             ; PM101M025E077PTR 100u +-20 %, ESR <= 30 mohm (corners in run.py)
+R51E C51E 0 {r51}
 V3V3 +3V3 0 3.3
 V5V +5V 0 5
 

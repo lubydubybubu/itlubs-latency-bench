@@ -7,7 +7,9 @@ static and not checked.  (KiCad 9.0.9 drops `length` / `skew` DRC rules when the
 holds clearance rules, so the check lives here.)
 
 Also checks the USB HS reference: no USB_HS track on B.Cu may run over the In2 +3V3 plane
-(the DUT_DP crossover under DUT_DM sits over an In2 GND island, see tools/review_fixes.py).
+(the DUT_DP crossover under DUT_DM and the J19 jumpers sit over In2 GND islands, see
+tools/review_fixes.py).  Absence of +3V3 alone would also pass a void: tools/check_usb_pairs.py
+checks that In2 GND copper is actually there (and the GND return vias).
 
 usage: python3 tools/check_ulpi.py [board]      exit 1 on violation
 """

@@ -1,13 +1,17 @@
 * 12 V rail, board v0.9 power.kicad_sch + sol.kicad_sch + em.kicad_sch.
 * Adapter (12 V, 3 A class) -> ~1.5 m DC cable -> J1 -> F2 1812L300/24SL -> D2 SS34 -> +12V
-* (C8 100n, D3 SMAJ15A, C50 100n, C51 47u at DRV8871 VM)  +  F3 -> D16 -> SOL_12V (C52 220u) -> solenoid.
-* The DRV8871 + EM load is a current sink on +12V: em=1 chopping at ITRIP (64 kV / 30k = 2.13 A, 25 us
-* slow-decay off time, VM current is zero during the off time); em=2 a 2.0 A DC load (just under
-* ITRIP); em=0 off.  The solenoid FET switches on at tsol, the EM at tem.
+* (C8 100n, D3 SMAJ15A, C50 100n, C51 at DRV8871 VM (v1.0 47u; v1.1 r1 Lelon HBO151M1ETR-0608 150u
+* hybrid; v1.1 r2 CapXon PM101M025E077PTR 100u solid polymer; c51 / r51 corners in run.py)
+* +  F3 -> D16 -> SOL_12V (C52 220u) -> solenoid.
+* The DRV8871 + EM load is a current sink on +12V: em=1 chopping at ITRIP (itrip = A_ITRIP / R60,
+* nominal 64 kV / 30k = 2.13 A; run.py sweeps 59-69 kV and R60 +-1 %), on for emon (set by the coil
+* L/R: the time to ramp back to ITRIP), off for emoff (DRV8871 tOFF 25 us slow decay, VM current zero
+* during the off time); em=2 a 2.0 A DC load (just under ITRIP); em=0 off.  The solenoid FET switches
+* on at tsol, the EM at tem.
 * hot=1: the board is plugged into a live adapter at t=10 us with all capacitors discharged.
-.param lsol=15m rsol=10 em=1 tsol=1m tem=1m hot=0
+.param lsol=15m rsol=10 em=1 tsol=1m tem=1m hot=0 c51=100u r51=0.03
 .param radp=0.1 lcab=1.2u rcab=0.06 rf2=0.03 rf3=0.1
-.param emon=14u emoff=25u
+.param emon=14u emoff=25u itrip=2.133
 .temp 25
 .include models.inc
 
@@ -27,13 +31,15 @@ VIF2 DC_IN F2A 0
 RF2 F2A DC_F {rf2}
 D2 DC_F +12V SS34
 C8 +12V 0 100n
-D3 0 +12V SMAJ15A
+VID3 +12V D3K 0
+D3 0 D3K SMAJ15A
 C50 +12V 0 100n
-C51 +12V C51E 47u
-R51E C51E 0 0.5
+VIC51 +12V C51P 0
+C51 C51P C51E {c51}
+R51E C51E 0 {r51}
 * ---- DRV8871 VM draw
 BEM +12V 0 I = (V(+12V) > 6.3 ? 1 : 0) * V(EMCTL)
-VEMC EMCTL 0 PULSE(0 {em > 1.5 ? 2.0 : (em > 0.5 ? 2.13 : 0)} {tem} 100n 100n {em > 1.5 ? 1 : emon} {em > 1.5 ? 2 : emon+emoff})
+VEMC EMCTL 0 PULSE(0 {em > 1.5 ? 2.0 : (em > 0.5 ? itrip : 0)} {tem} 100n 100n {em > 1.5 ? 1 : emon} {em > 1.5 ? 2 : emon+emoff})
 * ---- solenoid branch
 VIF3 +12V F3A 0
 RF3 F3A SOL_F {rf3}
@@ -56,6 +62,6 @@ set wr_singlescale
 set wr_vecnames
 option numdgt=9
 tran 10n 30m 0 0.5u
-wrdata out.dat v(dc_in) v(+12v) v(sol_12v) i(vif2) i(vif3) v(adp1)
+wrdata out.dat v(dc_in) v(+12v) v(sol_12v) i(vif2) i(vif3) v(adp1) i(vid3) i(vic51)
 .endc
 .end

@@ -313,7 +313,7 @@ overflow, stream, motion, level, cheat decision). OUT vendor requests have no da
 | 58 / 59 | PB6 / PB7 | REF_DM / REF_DP | USBHS D− / D+ (internal 480 Mbit/s PHY), ESD U28, J19 |
 | 41 | PA8 | REF_STIM | **TIM1_CH1 input capture** (stimulus edge), idles high |
 | 33 | PB12 | REF_VBUS_DET | loop-cable VBUS present (47k/68k divider: 5.0 V → 2.95 V) |
-| 61 | PB8 | REF_LED | green LED D22 (high = on, 1k) |
+| 61 | PB8 | REF_LED | white LED D22 (high = on, 1k) |
 | 62 | PB9 | REF_MARK | test pad **TP4** (`기준 기기 마커`): toggles right after a mouse edge report's ACK response is written |
 | 46 / 49 | PA13 / PA14 | REF_SWDIO / REF_SWCLK | 2-wire debug (WCH-LinkE) on **J20** |
 | 42 / 43 | PA9 / PA10 | REF_TX / REF_RX | USART1 on **J20** (console, bootloader ISP) |

@@ -25,6 +25,14 @@ from parts import lcsc_for  # noqa: E402
 PCB = os.path.join(KDIR, "itlubs-bench.kicad_pcb")
 SCH = os.path.join(KDIR, "itlubs-bench.kicad_sch")
 FPDIR = os.environ.get("KICAD9_FOOTPRINT_DIR", "/usr/share/kicad/footprints")
+PROJECT_FP_LIB = "itlubs"       # v1.1: edge-trimmed connector footprints (tools/edge_footprints.py)
+
+
+def fp_libdir(lib):
+    """directory of a footprint library: the KiCad library, or the project library itlubs.pretty"""
+    if lib == PROJECT_FP_LIB:
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), lib + ".pretty")
+    return os.path.join(FPDIR, lib + ".pretty")
 from kicad_io import OX, OY, W, H, Y0  # noqa: E402  outline origin and size (top edge at y = Y0)
 
 mm = pcbnew.FromMM
@@ -111,19 +119,24 @@ MOTION_GROUP = {
 }
 FIXED.update(MOTION_GROUP)
 
-# v1.0: built-in reference device (CH32V305 USB HS HID) in the 22 mm strip above the v0.9 board
-# (y from Y0 = -22 to 0).  U27's PB6/PB7 side faces east; the ESD U28 and the reference USB-C J19
+# v1.0: built-in reference device (CH32V305 USB HS HID) in a strip above the v0.9 board
+# (y from Y0 to 0; v1.0: 22 mm, v1.1: 13 mm plus the free top-left corner of the v0.9 area).
+# U27's PB6/PB7 side faces east; the ESD U28 and the reference USB-C J19
 # sit on the pair centre with the CONTROL port's offsets (rework_refdev.py places them from the
 # pads, the pair is scripted there).  J19 is on the right edge above J4, so a short loop cable
 # reaches the DUT USB-A J6.  J18 (input select, 2 x 3) sits left of the closer, in the v0.9 area.
 # tools/rework_refdev.py applied this to the routed v0.9 board.
 REFDEV = {
-    "U27": (57.0, -8.5, 270),       # CH32V305RBT6: pins 49-64 (USBHS PB6/PB7) east, 1-16 (OSC) north
-    "Y3": (58.5, -18.4, 0),         # 24 MHz, above OSC_IN / OSC_OUT (pins 5 / 6)
-    "J20": (14.0, -19.0, 90),       # debug 1 x 6 (3V3 GND SWDIO SWCLK TX RX), pin 1 west
-    "JP7": (36.0, -19.0, 90),       # BOOT0 jumper (pin 1 REF_BOOT0, pin 2 +3V3)
-    "TP4": (70.5, -16.8, 0),        # REF MARK pad (scope), next to PB9 (pin 62)
-    "D22": (66.8, -17.4, 0),        # status LED, next to PB8 (pin 61) and its resistor
+    # v1.1 (13 mm strip): U27 in the free top-left corner of the v0.9 area (where the PC13 button
+    # was), crystal above its OSC pins, USB pair east along the strip to U28 / J19 on the right edge
+    # (above the CONTROL USB-C J4, short loop cable to J6 as in v1.0), debug header and BOOT0
+    # jumper along the top edge.
+    "U27": (28.0, 0.0, 270),        # CH32V305RBT6: pins 49-64 (USBHS PB6/PB7) east, 1-16 (OSC) north
+    "Y3": (29.5, -9.9, 0),          # 24 MHz, above OSC_IN / OSC_OUT (pins 5 / 6)
+    "J20": (40.0, -10.6, 90),       # debug 1 x 6 (3V3 GND SWDIO SWCLK TX RX), pin 1 west
+    "JP7": (60.0, -10.6, 90),       # BOOT0 jumper (pin 1 REF_BOOT0, pin 2 +3V3)
+    "TP4": (38.4, -2.75, 0),        # REF MARK pad (scope), straight east of PB9 (pin 62)
+    "D22": (42.4, -4.6, 0),         # status LED, its resistor west of it (towards PB8, pin 61)
     "J18": (23.05, 50.2, 90),       # input select 2 x 3, left of the closer (CPC1017N site U10):
                                     # odd pins (A, B, TRG) in the lower row, even pins (IN, GND, IN) above
 }
@@ -253,7 +266,7 @@ def setup_project(d):
         nc("HighCurrent", 1.0, 0.25, via=(0.8, 0.4), prio=0),
         nc("Power", 0.4, 0.15, prio=1),
         # 90 ohm differential on L1 over the L2 GND plane (JLC04161H-7628): w 0.28, gap 0.17
-        nc("USB_HS", 0.28, 0.15, dp=(0.28, 0.17), prio=2),
+        nc("USB_HS", 0.29, 0.15, dp=(0.29, 0.16), prio=2),   # v1.1: 0.29 / 0.16 = 90 ohm (sim/usb_impedance.py)
         nc("USB_FS", 0.28, 0.15, dp=(0.28, 0.17), prio=3),
         nc("ULPI", 0.2, 0.15, prio=4),
         nc("Closer", 0.3, 0.3, prio=5),
@@ -314,7 +327,7 @@ def main():
     for ref in sorted(comps, key=lambda r: (r.rstrip("0123456789"), int("".join(c for c in r if c.isdigit()) or 0))):
         c = comps[ref]
         lib, name = c["fp"].split(":")
-        fp = pcbnew.FootprintLoad(os.path.join(FPDIR, lib + ".pretty"), name)
+        fp = pcbnew.FootprintLoad(fp_libdir(lib), name)
         if fp is None:
             raise SystemExit(f"missing footprint {c['fp']} for {ref}")
         fp.SetReference(ref)

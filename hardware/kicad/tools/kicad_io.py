@@ -6,12 +6,13 @@ byte for byte after every save done by the scripts in this directory."""
 import os
 import re
 
-# Board outline: board-local mm = KiCad mm - (OX, OY).  v0.9 was W x H from (0, 0); v1.0 grows the
-# board upward by a 22 mm strip for the built-in reference device, so the outline runs from y = Y0
-# (the new top edge) to H.  Every v0.9 coordinate stays the same.
+# Board outline: board-local mm = KiCad mm - (OX, OY).  v0.9 was W x H from (0, 0); v1.0 grew the
+# board upward by a 22 mm strip for the built-in reference device, v1.1 by 13 mm (U27 moved into the
+# free top-left corner of the v0.9 area), so the outline runs from y = Y0 (the new top edge) to H.
+# Every v0.9 coordinate stays the same.
 OX, OY = 100.0, 70.0
 W, H = 84.0, 72.0
-Y0 = -22.0
+Y0 = -13.0
 
 
 def save_board(board, path):

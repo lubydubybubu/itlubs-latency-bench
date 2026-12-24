@@ -1,8 +1,8 @@
-# itlubs-bench 측정 보드 v1.0
+# itlubs-bench 측정 보드 v1.1
 
-오너가 지금 쓰고 있는 **STM32H743 측정 보드**(이하 '현행 보드')를 v0.7 기준선으로 삼아, 같은 구조와 측정 방식을 유지하면서 재작업(bodge) 흔적이 가리키는 문제를 고친 설계 문서입니다. 현재 판은 **v1.0**입니다(v0.9에 측정 체인 검증용 **기준 기기**를 더한 판, 2.9절. v0.9는 v0.8에서 HS HID 포트, CONTACT/PC IN 입력, 별도 솔레노이드 입력, 클로저 3채널을 빼고 오실로스코프 포트를 더한 판. 오너 결정 사항 참고). KiCad 9 회로도, STM32H743 펌웨어 골격, `web/benchmark`의 H743 프로토콜 어댑터를 함께 둡니다.
+오너가 지금 쓰고 있는 **STM32H743 측정 보드**(이하 '현행 보드')를 v0.7 기준선으로 삼아, 같은 구조와 측정 방식을 유지하면서 재작업(bodge) 흔적이 가리키는 문제를 고친 설계 문서입니다. 현재 판은 **v1.1**입니다(v1.0과 기능, 핀, 안전 회로가 같고 조립 비용, 크기, 실크를 정리한 판, 6.9절. v1.0은 v0.9에 측정 체인 검증용 **기준 기기**를 더한 판, 2.9절. v0.9는 v0.8에서 HS HID 포트, CONTACT/PC IN 입력, 별도 솔레노이드 입력, 클로저 3채널을 빼고 오실로스코프 포트를 더한 판. 오너 결정 사항 참고). KiCad 9 회로도, STM32H743 펌웨어 골격, `web/benchmark`의 H743 프로토콜 어댑터를 함께 둡니다.
 
-> **실보드 검증 미완료.** 이 문서의 회로도, 펌웨어, 웹 어댑터는 ERC, 넷리스트 대조, 펌웨어 빌드, 호스트 테스트, 페이지 스크립트 검사까지만 거쳤습니다. 실제 보드(현행 H743 보드 또는 v0.9/v1.0 PCB)에서 USB 열거(CONTROL 장치와 DUT 호스트), 타이머 캡처, 클로저, 솔레노이드 구동, STOP 확인 응답, 측정값을 확인하는 물리 검증은 아직 하지 않았습니다(DUT 호스트 캡처의 확인 항목은 4.3.6, 기준 기기는 2.9.5).
+> **실보드 검증 미완료.** 이 문서의 회로도, 펌웨어, 웹 어댑터는 ERC, 넷리스트 대조, 펌웨어 빌드, 호스트 테스트, 페이지 스크립트 검사까지만 거쳤습니다. 실제 보드(현행 H743 보드 또는 v0.9/v1.x PCB)에서 USB 열거(CONTROL 장치와 DUT 호스트), 타이머 캡처, 클로저, 솔레노이드 구동, STOP 확인 응답, 측정값을 확인하는 물리 검증은 아직 하지 않았습니다(DUT 호스트 캡처의 확인 항목은 4.3.6, 기준 기기는 2.9.5).
 
 ```
 hardware/
@@ -19,7 +19,8 @@ hardware/
     refdev.kicad_sch         기준 기기 (v1.0): CH32V305RBT6 HS HID 장치, USB-C J19, 디버그 J20, BOOT0 JP7
     itlubs-bench.kicad_pcb   4층 PCB (배치, 배선 완료. 6장)
     itlubs-bench.kicad_dru   추가 DRC 규칙 (USB 쌍-채움, Closer-12 V 간격)
-    sym-lib-table, fp-lib-table   KiCad 표준 라이브러리만 참조
+    sym-lib-table, fp-lib-table   KiCad 표준 라이브러리 + 프로젝트 풋프린트 라이브러리 itlubs
+    itlubs.pretty/           판 가장자리 커넥터 4종(USB-C, USB-A, 배럴 잭, 5.08 단자)의 실크를 판 안쪽에서 끊은 사본 (v1.1)
     tools/gen_schematic.py   회로도 초기 생성 스크립트
     tools/build_pcb.py       PCB 배치, 넷 클래스, 스택업 (parts.py: LCSC 품번, pcb_template.kicad_pcb: 외곽선)
     tools/route_pcb.py       중요 넷 스크립트 배선 + Freerouting 2단계
@@ -29,15 +30,22 @@ hardware/
     tools/ulpi_v08.json      v0.8에서 검증된 ULPI 배선 기하 (U2 기준 상대 좌표, route_pcb.py가 복사)
     tools/check_via_in_pad.py   CI: SMD 패드에 걸친 비아 검사
     tools/check_ulpi.py      CI: ULPI 길이, USB HS B.Cu 구간 기준면 검사
+    tools/check_usb_pairs.py CI: USB 쌍 길이, 비아 배럴 지연을 넣은 쌍 내 스큐(≤ 25 ps), HS 쌍 선폭 0.29 mm,
+                             HS B.Cu 구간 밑 In2 GND와 신호 비아 옆 GND 복귀 비아(≤ 1.0 mm) (v1.1)
     tools/rework_refdev.py   v0.9 배선 보드에 기준 기기를 국소로 더함 (판 위로 22 mm, 6.6)
-    tools/rework_refdev_boot1.py  리뷰 반영: U27 BOOT1(PB2) 10k 풀다운 R87 배치/배선 (6.6)
+    tools/rework_refdev_boot1.py  리뷰 반영: U27 BOOT1(PB2) 10k 풀다운 R87 배치/배선 (6.6, v1.1에서는 rework_refdev.py가 처리)
+    tools/rework_v11.py      v1.1: 뺀 부품(SW1, R7) 제거, 풋프린트 교체, Value/LCSC/MPN 동기화 (--fields-only, 6.9)
+    tools/finish_v11.py      v1.1: USB HS 선폭 0.28 → 0.29 mm(같은 중심선, 간격 0.16 mm), 채움 다시 계산
+    tools/review_v11r1.py    v1.1 리뷰 1차: DUT_DM 스큐 보정 범프, J19 점퍼 GND 복귀 경로(REF_VBUS 점퍼 다시 그림, 복귀 비아)
+    tools/edge_footprints.py v1.1: itlubs.pretty 생성 (KiCad 풋프린트의 실크를 판 외곽 0.35 mm 안에서 자름)
     tools/make_fab.py        fab/ 생성 (Gerber, 드릴, JLC BOM/CPL, PDF, 렌더, DRC)
     fab/                     JLCPCB 제조 파일 (6.6)
   sim/                       ngspice 회로 시뮬레이션 (클로저, MOTION, 솔레노이드, 12 V, 스코프 버퍼, 5.1절, sim/README.md)
                              + power_budget.py (+3V3/+5V 전력 예산, AMS1117 여유)
+                             + usb_impedance.py (USB 쌍 2D 유한차분 임피던스, numpy + scipy, 6.9)
 firmware/h743/               STM32CubeH7 HAL + ST USB 디바이스 라이브러리, PlatformIO (pio run)
 firmware/refdev/             기준 기기 펌웨어 0.1.0 (CH32V305, Makefile + xPack RISC-V GCC, 호스트 테스트, WCH EVT 헤더 최소 동봉)
-web/benchmark/               v0.9/v1.0 보드 전용 측정 페이지 (4.2)
+web/benchmark/               v0.9/v1.x 보드 전용 측정 페이지 (4.2)
 web/benchmark-legacy/        기존 측정 페이지 + H743 프로토콜 어댑터 (레거시, 동작 그대로 옮김)
 ```
 
@@ -60,7 +68,14 @@ web/benchmark-legacy/        기존 측정 페이지 + H743 프로토콜 어댑�
   1. 독립된 두 번째 MCU **CH32V305RBT6**(U27, 내장 480 Mbit/s HS PHY)이 마우스 + 키보드 HID 장치로 동작합니다. 검증 범위는 **FS 1 kHz와 HS bInterval 1(8 kHz)**입니다. high-bandwidth 인터럽트(마이크로프레임당 2/3 트랜잭션)는 실험 모드이며, 버스 트레이스로 두 컨트롤러(H743 호스트, CH32 장치)에서 서비스가 확인되기 전에는 검증 주장에 넣지 않습니다(2.9.1).
   2. J6 HS 쌍에는 스텁도 스위치도 없습니다. 기준 기기는 **자기 USB-C(J19)**를 쓰고, **루프 케이블**(USB-A ↔ USB-C)로 J6에 꽂습니다. 전원은 보드 +3V3, VBUS는 감지에만 씁니다.
   3. 자극: 클로저 출력(J7 A/B 노드) 또는 H743 GPIO(PB8)를 헤더 **J18**(기본 열림)로 기준 기기의 타이머 캡처 입력(PA8, TIM1_CH1)에 넣습니다. 기준 기기는 자기 타이머로 잰 엣지 → 전송 시간을 각 리포트의 벤더 필드에 넣습니다.
-  4. 판은 위로 **22 mm 커져 84 × 94 mm**입니다(v0.9 부품 좌표는 그대로, 6.1). 판 이름과 실크 판 번호는 v1.0입니다.
+  4. 판은 위로 **22 mm 커져 84 × 94 mm**였습니다(v0.9 부품 좌표는 그대로). v1.1에서 이 띠를 13 mm로 줄였습니다.
+- **v1.1 (2026-12)**: 기능, 펌웨어가 쓰는 핀, 안전 회로, 위 오너 결정은 그대로 두고 판을 정리했습니다(6.9).
+  1. **조립 비용**: JLC 로딩비가 붙는 확장 부품 종류 26 → 19. 쓰지 않던 사용자 버튼 SW1(PC13, 펌웨어 기능 없음)과 풀업을 뺐고, LED 3개를 기본 부품 색(빨강/흰색)으로, 47 µF(C51)를 C26과 같은 150 µF 25 V로 합쳤고, BAT54S/SMAJ15A/SMAJ18A를 로딩비 없는 preferred 확장 부품으로 바꿨습니다. 2장 기준 추정 약 $203 → $180.
+  2. **크기**: 기준 기기 띠 22 → 13 mm, **84 × 85 mm**(v1.0 84 × 94). 4층 유지(6.2).
+  3. **배선**: USB HS 쌍을 0.29/0.16 mm로 바꿔 계산값 93 → 90 Ω, 쌍 길이·스큐 검사를 CI에 추가(`check_usb_pairs.py`).
+  4. **DRC**: 실크 경고 20 → 0(가장자리 커넥터 실크를 판 안에서 끊은 `itlubs.pretty`, 실크 자르기), 오류 0, ERC 오류 0.
+  5. **리뷰 1차 반영**: J8 라벨을 J8 바로 위 `스코프`로(J7 위에 있던 것), DUT 쌍 스큐를 비아 배럴까지 넣어 다시 재고(+25.8 ps → DUT_DM 범프로 0.0 ps), J19 점퍼의 GND 복귀 경로(In2 GND, 복귀 비아 ≤ 0.99 mm)를 CI에서 검사, C51을 리플 정격이 맞는 하이브리드 150 µF(Lelon HBO151M1ETR-0608)로, BOM에 공급사 주문 품명과 제조사, U9 TMUX1101은 JLC Global Sourcing으로 주문(6.8의 4).
+  6. **리뷰 2차 반영**: ITRIP 편차(A_ITRIP 59–69 kV, R60 ± 1 %)와 초핑 온/오프 시간(5–400 µs, 50 % 듀티 포함)을 쓸어 보니 하이브리드 C51은 최악에서 정격의 0.93배라, C51을 **CapXon PM101M025E077PTR**(C2858382, 도전성 고분자 고체 100 µF 25 V, 리플 2.67 A @100 kHz, 같은 랜드 패턴)로 바꿨습니다. 최악 1.58배 여유이고, 여유가 1.2배 아래면 시뮬레이션 검사가 실패합니다. 핫플러그는 경우별 피크와 I²t를 따로 적고(최대 47.2 A, 0.077 A²s), J1 실크에 `꽂고 켜기`(잭을 꽂은 뒤 어댑터를 켬)를 넣었습니다(6.8의 5).
 
 ---
 
@@ -195,7 +210,8 @@ HS 배선(ULPI 12가닥 60 MHz, D+/D− 90 Ω)과 연속된 GND면 때문에 PCB
 ### 2.5 전원
 
 - CONTROL VBUS → 폴리퓨즈 → +5V → AMS1117-3.3 → +3V3. 예상 부하는 MCU 약 200 mA, PHY 약 50 mA, 비교기와 스위치 수 mA, DUT VBUS 최대 500 mA입니다.
-- 12 V 잭 J1(센터 +, 실크 `12V 전원 (솔레노이드·EM, 3A 이상)`) → 폴리퓨즈 F2 3 A → SS34 역접 보호 → SMAJ15A → +12V. +12V는 솔레노이드(2.6, 자기 폴리퓨즈 F3 1.5 A와 220 µF)와 DRV8871 VM(47 µF)에 **고정 연결**됩니다. **12 V 3 A 이상 어댑터 하나**로 둘 다 공급합니다(솔레노이드 1.2 A + EM, 기동 서지 여유). 잭 쪽 330 µF는 뺐습니다(벌크는 부하 옆의 C52, C51).
+- 12 V 잭 J1(센터 +, 실크 `12V 전원 (솔레노이드·EM, 3A 이상)`) → 폴리퓨즈 F2 3 A → SS34 역접 보호 → SMAJ15A → +12V. +12V는 솔레노이드(2.6, 자기 폴리퓨즈 F3 1.5 A와 220 µF)와 DRV8871 VM(C51 100 µF 도전성 고분자 고체, v1.0은 47 µF, 6.8의 5)에 **고정 연결**됩니다. **12 V 3 A 이상 어댑터 하나**로 둘 다 공급합니다(솔레노이드 1.2 A + EM, 기동 서지 여유). 잭 쪽 330 µF는 뺐습니다(벌크는 부하 옆의 C52, C51).
+- **12 V 연결 순서**(J1 실크 `꽂고 켜기`): 어댑터가 꺼진(콘센트에서 뺀) 상태로 J1에 꽂은 다음 어댑터를 켭니다. 켜진 어댑터에 꽂으면(핫플러그) 방전된 C51/C52가 케이블을 통해 한 번에 충전되어 최대 약 47 A, 수십 µs 펄스가 흐릅니다. D2(SS34)와 F2의 한계 안이지만(6.8의 5) 반복할 이유는 없습니다.
 - 직결 클릭/키 측정만 할 때는 12 V가 필요 없습니다.
 - VTH(0.42 V)와 VTHM(0.89 V)은 +3V3 분압 + 100 nF로 만듭니다.
 - **v1.0 전력 예산**(`sim/power_budget.py`, CI `sim` 잡): 기준 기기(CH32V305 144 MHz + HS PHY 송신 + LED)가 +3V3에 일반 49 mA / 최대 77 mA를 더해 +3V3 최대 0.35 A, +5V(DUT 500 mA 포함) 최대 0.86 A(F1 한계 1.12 A), AMS1117 Tj 최대 90 °C(5.25 V 입력)입니다. 5.00 V 입력에서 레귤레이터 여유는 1.53 V(최대 드롭아웃 1.3 V)입니다. USB 최저 4.40 V 입력에 500 mA DUT와 모든 최대 부하가 겹치면 여유가 0.93 V로 드롭아웃 아래라 +3V3이 2.93–3.13 V로 내려갈 수 있는데, v0.9(0.94 V)에서도 같았고 기준 기기의 몫은 약 15 mV입니다. 기준 기기를 루프 케이블로 꽂은 동안에는 J6에 다른 DUT가 없어 4.40 V에서도 여유가 1.03 V입니다. CONTROL은 VBUS를 5 V 가까이 유지하는 포트(1.5 A 이상 USB-C 포트, 허브)에 꽂으세요.
@@ -222,7 +238,7 @@ HS 배선(ULPI 12가닥 60 MHz, D+/D− 90 Ω)과 연속된 GND면 때문에 PCB
 
 ### 2.8 오실로스코프 포트 (J8, `closers.kicad_sch`)
 
-스코프로 타이밍을 직접 확인하는 디버그 출력입니다. 단자 J8(KF128-5.08-2P C474952, v0.8 `SENS` 단자와 같은 부품), 실크 `오실로스코프 (SIG GND)`, 왼쪽 나사 = SIG, 오른쪽 = GND.
+스코프로 타이밍을 직접 확인하는 디버그 출력입니다. 단자 J8(KF128-5.08-2P C474952, v0.8 `SENS` 단자와 같은 부품), 실크 `스코프`(J8 바로 위, 그 아래 나사마다 `SIG` `GND`), 왼쪽 나사 = SIG, 오른쪽 = GND. v1.1까지는 라벨 `오실로스코프 (SIG GND)`가 J7(클로저) 위에 있어, 리뷰 1차에서 J8 위로 옮기고 줄였습니다.
 
 | J17 점퍼 | 소스 | 경로 |
 |---|---|---|
@@ -275,7 +291,7 @@ HS 배선(ULPI 12가닥 60 MHz, D+/D− 90 Ω)과 연속된 GND면 때문에 PCB
 
   - 클로저 모드에서 **J7에 다른 장치를 물리지 마세요**(A 노드가 그 장치와 기준 기기에 함께 걸림). 3-4 점퍼는 B를 GND에 묶으므로 JP6(B=GND)과 같은 연결이고, JP6은 열어 두어도 됩니다.
   - 5-6과 1-2를 함께 끼우면 H743 PB8과 클로저 노드가 220 Ω + 100 Ω으로 맞물립니다. 한 모드만 씁니다.
-- **디버그**: **J20**(1×6 2.54 mm, `기준 기기 디버그 (SWD·UART)`): 1 `3V3`, 2 `GND`, 3 `DIO`(SWDIO PA13), 4 `CLK`(SWCLK PA14), 5 `TX`(PA9), 6 `RX`(PA10). WCH-LinkE 핀 순서입니다. 1번은 **보드 +3V3 전체**(H743 포함)이므로 프로브의 3.3 V 출력은 잇지 말고 보드는 CONTROL로 켭니다. **JP7**(1×2, `기준 기기 BOOT0`, 기본 열림): 점퍼를 끼우고 보드 전원을 다시 넣으면 시스템 부트로더(USART1 ISP)로 들어갑니다. BOOT1(PB2)은 10k(R87)로 GND에 묶여 있어, BOOT0 높음 + BOOT1 낮음 = 시스템 부트로더가 항상 선택됩니다(떠 있으면 SRAM 부팅이 될 수 있음). 상태 LED **D22**(초록, PB8), 스코프용 테스트 패드 **TP4**(`기준 기기 마커`, PB9, 리포트를 넣는 순간 토글).
+- **디버그**: **J20**(1×6 2.54 mm, `기준 기기 디버그 (SWD·UART)`): 1 `3V3`, 2 `GND`, 3 `DIO`(SWDIO PA13), 4 `CLK`(SWCLK PA14), 5 `TX`(PA9), 6 `RX`(PA10). WCH-LinkE 핀 순서입니다. 1번은 **보드 +3V3 전체**(H743 포함)이므로 프로브의 3.3 V 출력은 잇지 말고 보드는 CONTROL로 켭니다. **JP7**(1×2, `기준 기기 BOOT0`, 기본 열림): 점퍼를 끼우고 보드 전원을 다시 넣으면 시스템 부트로더(USART1 ISP)로 들어갑니다. BOOT1(PB2)은 10k(R87)로 GND에 묶여 있어, BOOT0 높음 + BOOT1 낮음 = 시스템 부트로더가 항상 선택됩니다(떠 있으면 SRAM 부팅이 될 수 있음). 상태 LED **D22**(흰색, v1.0은 초록, PB8), 스코프용 테스트 패드 **TP4**(`기준 기기 마커`, PB9, 리포트를 넣는 순간 토글).
 
 #### 2.9.3 핀 요약 (U27)
 
@@ -785,7 +801,7 @@ I_lim = min(I_sens, I_TMUX, I_R76), I_TMUX = 60 mA(TMUX1101 IDC, Tj 125 °C), I_
 ## 5. 회로도와 ERC
 
 - 계층 구조: 루트 + 하위 시트 7개(Power, MCU, USB, Closers, EM driver, Solenoid driver, Reference device). 시트 사이는 글로벌 레이블, 전원은 파워 심볼과 PWR_FLAG로 연결했습니다. MCU의 미사용 핀은 모두 No-Connect입니다.
-- **KiCad 9 표준 라이브러리만** 씁니다.
+- 심볼은 **KiCad 9 표준 라이브러리만** 씁니다. 풋프린트도 표준 라이브러리이고, v1.1에서 판 가장자리 커넥터 4종만 실크를 판 안쪽에서 끊은 사본(`kicad/itlubs.pretty`, `tools/edge_footprints.py`가 표준 풋프린트에서 생성)을 씁니다.
 - 검증(KiCad 9.0.9, `kicad-cli sch erc --severity-all`): **오류 0, 경고 0, 제외 2**.
   - 제외 1: USB3300 `REG_EN`(양방향)이 +3V3(AMS1117 출력)에 연결됨. 내부 1.8 V 레귤레이터를 켜기 위한 의도된 연결이라 v0.9에서 사유와 함께 `erc_exclusions`에 넣었습니다.
   - 제외 2: USB3300 15번과 26번 핀(VDD1.8)은 데이터시트(DS00001783C)에 따라 하나의 디지털 1.8 V 레일(`PHY_VDD18`, 4.7 µF 2개)로 묶었습니다. 29번 핀(VDDA1.8)은 데이터시트대로 별도 넷 `PHY_VDDA18`(4.7 µF)로 둡니다. KiCad 심볼은 15번과 26번 핀을 둘 다 Power output으로 정의해 이 연결에 "Power output 대 Power output" 오류를 내므로, 이 핀 쌍 하나만 `itlubs-bench.kicad_pro`의 `erc_exclusions`에 사유와 함께 제외했습니다(생성기의 UUID가 결정적이라 다시 생성해도 유지됩니다). 다른 Power output 충돌은 그대로 오류로 잡힙니다.
@@ -804,7 +820,7 @@ ngspice 42로 다섯 경로를 코너 스윕합니다(`python3 hardware/sim/run.
 | 클로저 → SENSE1 | 0.22–5.48 µs(DUT 1.8/3.3/5 V, 풀업 10–100k, 0–100 nF, 0–70 °C, 부품 코너, R76 18 Ω ±5 %). 고정 오프셋 0.67 µs, 남는 가변 오차 −0.45/+4.81 µs(한계 ±5 µs). TMUX1101 피크 272 mA(100 nF, 5.25 V DUT; 정격 300 mA). J17(스코프)을 A에 끼워도 누름 27 ns 이내 |
 | MOTION → TIM2_CH3 | 핀 50 % → 출력 4–85 ns, 엣지 시작부터 10–244 ns(센서 하강 시간이 대부분) |
 | 솔레노이드 | 빠른 감쇠 Vds 35 V 이하, 느린 감쇠 12.2 V. 명령 → 0.6 A: 0.35–3.6 ms(L 5–50 mH), 놓기(10 %까지) 느린 감쇠 1–11 ms, 빠른 감쇠 0.2–1.9 ms. SOL_SENSE는 명령 뒤 0.13–0.17 µs |
-| 12 V | 솔레노이드 + EM 2.13 A 동시 기동에서 +12V 최저 10.3 V. 핫플러그 오버슈트 없음(11.8 V, 전해 ESR로 감쇠) |
+| 12 V | 솔레노이드 + EM 2.13 A 동시 기동에서 +12V 최저 10.3 V(C51 80–120 µF, ESR 10–90 mΩ 코너 모두). 핫플러그 오버슈트 없음(최고 12.0 V, D2가 역류를 막음), 피크 전류 최대 47.2 A(SS34 IFSM 80 A), I²t 최대 0.077 A²s. C51 리플은 ITRIP 59–69 kV × 온 시간 5–400 µs 최악에서 1.21 A rms, 100 kHz 환산 1.69 A(정격 2.67 A, 1.58배, 6.8의 5) |
 | 스코프 버퍼 (OPA365) | 위상 여유 57–69°(generic), 67–84°(TI 모델), 1 m 동축 + 프로브에서 1.5 V 엣지 상승 55 ns(슬루 25 V/µs) |
 | 전력 예산 (v1.0, `power_budget.py`) | 기준 기기 +3V3 +49/+77 mA(일반/최대). +3V3 최대 0.35 A, +5V 최대 0.86 A(F1 한계 1.12 A), AMS1117 Tj 최대 90 °C, 5.00 V 입력 여유 1.53 V. 4.40 V 입력 + 500 mA DUT 최악 조건 여유 0.93 V(v0.9 0.94 V, 2.5절) |
 
@@ -814,28 +830,28 @@ ngspice 42로 다섯 경로를 코너 스윕합니다(`python3 hardware/sim/run.
 - TMUX1101: VSW 5 V에서 SEL 입력 임계값(3.3 V 구동), Ron, 누설. **확인함**(SCDS410D): VIH 1.49 V(5 V), 1.35 V(3.3 V) → 3.3 V 구동 OK. Ron 1.8/4.5 Ω(5 V typ/max), 3.7/9.5 Ω(3.3 V). 누설 ≤ 0.3 nA(85 °C). 100 nF DUT 커패시터 방전 피크(직렬 저항 없이 약 2.6 A)가 Ipeak 300 mA를 넘던 문제는 R76 18 Ω으로 해결(272 mA, 5.25 V DUT, fast 코너).
 - TLV3501: SHDN 극성(현재 GND = 동작으로 가정). **확인함**: TI 모델과 데이터시트 모두 SHDN < V+ − 1.7 V에서 동작.
 - OPA365(U26, OPA354AIDBVR가 JLC 재고 0이라 교체, 6.8절 4): +5 V 단일 전원에서 입력 범위(0–5 V, 레일-투-레일)와 100 Ω 뒤 케이블 용량 부하에서의 안정성. **확인함**(SBOS365G): 입력 범위 (V−) − 0.1…(V+) + 0.1 V(제로 크로스오버), 출력 레일까지 10 mV, 2.2–5.5 V, 단위 이득 안정, 순수 용량 부하 약 1 nF까지 안정, SOT-23-5 핀 배치(1 OUT, 2 V−, 3 +IN, 4 −IN, 5 V+)가 OPA354 DBV와 같아 풋프린트와 배선은 그대로. **시뮬레이션함**: 솔레노이드 분압 최대 3.2 V(빠른 감쇠 포함). 위상 여유 57°(부하 없음)…66°(1 nF) generic, TI 모델 67°…84°, 프로브 쪽 오버슈트 2 % 이하. 대가로 엣지가 OPA354보다 느립니다(250 → 50 MHz, 150 → 25 V/µs: 1.5 V 엣지 상승 약 10 → 50 ns, 지연 약 8 → 35 ns). 디버그 포트라 측정값(SENSE/MOTION 캡처)에는 영향이 없습니다.
-- DRV8871: ILIM 값(현재 30 kΩ → ITRIP 2.13 A). EM OUT 부하는 불명입니다. 시뮬레이션에서 EM 2 A와 솔레노이드를 함께 켜도 +12V 최저 10.3 V(UVLO 6.4 V).
+- DRV8871: ILIM 값(현재 30 kΩ → ITRIP 2.13 A, A_ITRIP 59–69 kV와 R60 ± 1 %로 1.95–2.32 A). EM OUT 부하는 불명이라 R60을 키워 ITRIP을 낮추지 않고 C51을 최악 ITRIP에 맞췄습니다(6.8의 5). 시뮬레이션에서 EM 2 A와 솔레노이드를 함께 켜도 +12V 최저 10.3 V(UVLO 6.4 V).
 - 솔레노이드: TSN0101B의 코일 저항과 인덕턴스(1.2 A 가정), SMAJ18A 클램프 전압, BUK9M15-60EX의 5 V Rds(on)과 LFPAK33 발열, 빠른 감쇠/느린 감쇠 중 기본값. **시뮬레이션함**(인덕턴스 5–50 mH 가정): 빠른 감쇠 Vds 최대 35 V(60 V의 58 %), TVS 펄스당 최대 25 mJ / 26 W, FET 평균 10 mW. 인덕턴스와 풀인 전류는 실측이 필요합니다.
 - USB3300: VBUS 핀 처리(장치 모드에서는 VBUS 감지를 끔), 1.8 V 핀 커패시터 값과 배치.
 - H743 VOS0(480 MHz) 사용 여부(현재 400 MHz).
 
 ---
 
-## 6. PCB 레이아웃 (v1.0)
+## 6. PCB 레이아웃 (v1.1)
 
 > **주문 전 상태.** 아래 파일은 제조사에 올리지 않았고 주문도 하지 않았습니다. 6.8의 확인 항목을 끝낸 뒤 주문하세요.
 
 ### 6.1 보드와 커넥터 배치
 
-- **크기 84 × 94 mm**(v0.9 84 × 72 mm에서 기준 기기 자리로 **위 변을 22 mm 늘림**. v0.8은 100 × 100 mm), 1.6 mm, 4층, 모서리 M3 구멍 4개(위쪽 두 개는 새 위 변으로 옮김). 부품은 **윗면에만** 실장합니다(SMT 145개, 스루홀 17개, DNP 2개).
-- **v1.0 기준 기기 구역**: 늘린 22 mm 띠(보드 좌표 y < 0)에 U27, Y3, J19(오른쪽 변, CONTROL J4 위), U28, J20과 JP7(왼쪽 위), D22, TP4와 수동 부품이 있습니다. v0.9 부품과 배선은 좌표가 그대로이고(`kicad_io.Y0 = -22`), 기존 구역에 새로 놓인 것은 J18(J7 위, U10 왼쪽), R77(CH1_A 탭), R86(H743 95번 핀 옆)뿐입니다. 판이 100 × 100 mm 안이라 JLC PCB 가격 구간은 같습니다. 판을 넓히지 않고 기존 구역에 넣을 자리는 없었습니다(LQFP-64 + USB-C + 헤더 두 개).
+- **크기 84 × 85 mm**(v0.9 84 × 72 mm에서 기준 기기 자리로 **위 변을 13 mm 늘림**. v1.0은 22 mm 늘린 84 × 94 mm, v0.8은 100 × 100 mm), 1.6 mm, 4층, 모서리 M3 구멍 4개(위쪽 두 개는 새 위 변으로 옮김). 부품은 **윗면에만** 실장합니다(SMT 144개, 스루홀 17개, DNP 2개).
+- **기준 기기 구역**: 늘린 13 mm 띠(보드 좌표 y < 0, v1.1)에 U27(왼쪽 위, 12 V 잭 위), Y3, J20과 JP7(위 변 가운데), D22, TP4가 있고, J19(오른쪽 변, CONTROL J4 위)와 U28은 v0.9 구역 오른쪽 위 가장자리에 걸칩니다. v1.0은 22 mm 띠에 U27을 가운데, J20/JP7을 왼쪽에 두었는데, v1.1에서 U27을 왼쪽으로, 헤더를 가운데로 옮겨 띠를 9 mm 줄였습니다. v0.9 부품과 배선은 좌표가 그대로이고(`kicad_io.Y0 = -13`), 기존 구역에 새로 놓인 것은 J18(J7 위, U10 왼쪽), R77(CH1_A 탭), R86(H743 95번 핀 옆)뿐입니다. 판이 100 × 100 mm 안이라 JLC PCB 가격 구간은 같습니다. 판을 넓히지 않고 기존 구역에 넣을 자리는 없었습니다(LQFP-64 + USB-C + 헤더 두 개).
 - v0.8에서 J5(HS HID USB-C), FSUSB42(U7), J11 `CONTACT`, J12 `PC IN`과 그 비교기, J15 `SOL12V`, `JP4`, 클로저 3채널(TMUX1101, 비교기, CPC1017N 자리, 단자, `B=GND` 점퍼)을 빼고 **전체를 다시 배치/배선**했습니다. ULPI와 DUT HS 쌍은 v0.8에서 검증한 기하를 그대로 옮겼습니다(`tools/ulpi_v08.json`, MCU 기준 상대 좌표, `route_pcb.py copy_ulpi`).
 - 커넥터는 쓰임새별로 변을 나눴습니다.
   - **왼쪽 변(12 V 쪽)**: 12 V 잭 J1(위), 솔레노이드 출력 J16(가운데), EM 출력 J14(아래). 12 V 루프(F2/F3, D2/D3/D16–D19, C52, Q1, U24, C51)가 모두 왼쪽 1/3 안에 있습니다.
   - **오른쪽 변(USB)**: PC USB-C J4(위)와 DUT USB-A J6(가운데)를 나란히 둡니다.
   - **아래 변(측정 신호)**: 클릭·키 직결 J7과 `B=GND` JP6, 프로브 GND 고리 TP3, 오실로스코프 J8, 그 위의 소스 선택 헤더 J17, 그 오른쪽에 MOTION 나사 단자 J13, 오른쪽 아래 모서리에 MARKER 헤더 J3. 사용자가 측정 중에 만지는 선이 한 변에 모입니다.
-  - 위 변: 리셋 SW1, SWD J2. VSW 점퍼 JP1은 MCU 오른쪽, 솔레노이드 감쇠 점퍼 JP5는 Q1 옆입니다.
-- **커넥터 표와 실크**. 사용자가 배선하는 커넥터마다 **한글 용도 라벨**을 앞면에 넣었습니다(TrueType `Noto Sans CJK KR`, 0.85–1.2 mm, 0.9 mm 미만은 굵게. Gerber에서 외곽선으로 바뀌므로 제조사에는 글꼴이 필요 없음). 위치는 `tools/finish_pcb.py`가 패드, 부품 외곽(코트야드), 다른 실크를 피해 고르고(`KLABELS`, 고정 자리 `KPOS`), 핀 라벨(`A`/`B`, `SIG`/`GND` 등)은 핀 바로 옆에 둡니다. 패드 위나 부품 밑에 들어가는 실크는 없습니다(DRC `silk_overlap`은 D4 자기 외곽선과 참조 번호 하나뿐).
+  - 위 변: SWD J2(v1.1에서 사용자 버튼 SW1을 뺌, NRST는 SWD의 NRST 핀으로). VSW 점퍼 JP1은 MCU 오른쪽, 솔레노이드 감쇠 점퍼 JP5는 Q1 옆입니다.
+- **커넥터 표와 실크**. 사용자가 배선하는 커넥터마다 **한글 용도 라벨**을 앞면에 넣었습니다(TrueType `Noto Sans CJK KR`, 0.85–1.2 mm, 0.9 mm 미만은 굵게. Gerber에서 외곽선으로 바뀌므로 제조사에는 글꼴이 필요 없음). 위치는 `tools/finish_pcb.py`가 패드, 부품 외곽(코트야드), 다른 실크를 피해 고르고(`KLABELS`, 고정 자리 `KPOS`), 핀 라벨(`A`/`B`, `SIG`/`GND` 등)은 핀 바로 옆에 둡니다. 패드 위나 부품 밑에 들어가는 실크는 없고, 라벨과 참조 번호는 부품 자기 실크 외곽선도 피합니다(v1.1, DRC 실크 경고 0).
 
   | Ref | 커넥터 | 실크(한글 용도) | 핀 라벨 / 영문 | 면 |
   |---|---|---|---|---|
@@ -844,7 +860,7 @@ ngspice 42로 다섯 경로를 코너 스윕합니다(`python3 hardware/sim/run.
   | J14 | 5.08 mm 2핀 | 전자석(EM) 출력 | `EM OUT` | 앞 |
   | J7 | 5.08 mm 2핀 | 클릭·키 직결 | `B` `A` (나사 순서) | 앞 |
   | JP6 | 솔더 점퍼(열림) | | `B=GND` | 앞 |
-  | J8 | 5.08 mm 2핀 | 오실로스코프 (SIG GND) | `SIG` `GND` (나사 순서) | 앞 |
+  | J8 | 5.08 mm 2핀 | 스코프 (J8 바로 위) | `SIG` `GND` (나사 순서) | 앞 |
   | J17 | 2×4 2.54 mm 헤더 | 스코프 선택 (점퍼 1개) | `A` `MOT` `SOL` `MRK` | 앞 |
   | TP3 | GND 고리(Keystone 5001) | 프로브 GND | `GND` | 앞 |
   | J13 | 5.08 mm 2핀 (KF128) | 센서 MOTION 직결 (단자 오른쪽, 세로) | `GND(3번)` `MOTION(9번)` (나사 순서) | 앞 |
@@ -858,14 +874,14 @@ ngspice 42로 다섯 경로를 코너 스윕합니다(`python3 hardware/sim/run.
   | JP7 | 1×2 2.54 mm 헤더 (v1.0, 열림) | 기준 기기 BOOT0 | `B0` `3V3` | 앞 |
   | TP4 | 테스트 패드 (v1.0) | 기준 기기 마커 | | 앞 |
 
-  J13도 같은 단자 블록이며 핀 1(MOTION_EXT)이 오른쪽 나사, 핀 2(GND)가 왼쪽 나사입니다. 핀 라벨의 번호는 센서 핀 번호입니다(PAW3395 배치: 9번 MOTION, 3번 GND). J8은 v0.8 `SENS` 단자와 같은 부품(KF128-5.08-2P)입니다. 단자 블록이 변 쪽을 보게 돌려 놓았으므로 회로도 핀 2(SCOPE_OUT)가 왼쪽 나사, 핀 1(GND)이 오른쪽 나사가 되어 실크 "(SIG GND)"가 나사 순서와 같습니다. 보드 이름(`itlubs-bench v1.0`)은 뒷면에 있습니다.
+  J13도 같은 단자 블록이며 핀 1(MOTION_EXT)이 오른쪽 나사, 핀 2(GND)가 왼쪽 나사입니다. 핀 라벨의 번호는 센서 핀 번호입니다(PAW3395 배치: 9번 MOTION, 3번 GND). J8은 v0.8 `SENS` 단자와 같은 부품(KF128-5.08-2P)입니다. 단자 블록이 변 쪽을 보게 돌려 놓았으므로 회로도 핀 2(SCOPE_OUT)가 왼쪽 나사, 핀 1(GND)이 오른쪽 나사가 되어 실크 "(SIG GND)"가 나사 순서와 같습니다. 보드 이름(`itlubs-bench v1.1`)은 뒷면에 있습니다.
 - **v0.8에서 옮긴 것과 이유**:
   - **MOTION(J13)과 MARKER(J3)**: 위 변 → 아래 변 오른쪽. 클릭·키, 스코프와 함께 측정 신호를 한 변에 모으고, 12 V 루프(왼쪽 변)에서 50 mm 이상 떨어뜨렸습니다.
   - **J13을 나사 단자로 바꾼 재배치**(오너 요청, 2.54 mm 헤더 → KF128-5.08-2P): J13은 아래 변 J8 오른쪽, H4 구멍 바로 왼쪽에 놓고(나사 x 68.8 / 73.9 mm), 자리를 내려고 J8을 1.6 mm 왼쪽으로 옮겼습니다(SCOPE_OUT ESD D21은 J8 핀 라벨 사이로). MOTION 비교기 U23과 그 수동 부품(R57 직렬 1k, R58/R59 임계값·히스테리시스, R4/R5/C6 VTHM 분압, C49, ESD D15, 스코프 탭 R71)은 J13 바로 위 두 줄(DUT USB-A 아래)로 모았습니다. MOTION_EXT는 단자 → D15 → R57 → U23과 R71 탭까지 합쳐 20 mm이고, 12 V 부품에서 50 mm 이상 떨어져 있습니다. 판 크기(84 × 72 mm)는 그대로입니다. MARKER J3은 2.54 mm 헤더로 남겼습니다(로직 분석기 / 스코프 트리거용). 한글 라벨 `센서 MOTION 직결`은 J13과 J3 사이에 세로로 넣었습니다.
   - **클로저 채널(J7, U9 TMUX1101, U11 TLV3501)**: 아래 변 가운데. 가장 가까운 12 V 부품(U24)까지 약 26 mm. A 노드(CH1_A)는 단자 → ESD → TMUX(R76 18 Ω 경유) → 분압 → 비교기와 스코프 탭(R70)까지 합쳐 33 mm, 비교기 출력 SENSE1은 MCU PA15까지 58 mm입니다(디지털 엣지, 약 0.4 ns).
   - **스코프 포트(J17, U26, J8)**: 새로 추가. 선택 헤더를 클로저와 MOTION 사이에 두어 소스 탭(220 Ω) 선이 짧고(CH1_A 16 mm, MOTION 17 mm, MARKER 20 mm), 버퍼 U26은 J8 바로 위입니다. 솔레노이드 드레인 탭만 Q1(왼쪽 변)에서 오므로 길지만(분압 뒤 53 mm), 1/11 분압 뒤의 저임피던스(0.9 kΩ) 신호이고 측정 경로가 아닙니다.
   - **DUT USB-A(J6)**: 오른쪽 변 가운데로, PHY(U8)에서 ESD(U5)를 거쳐 J6까지 쌍 길이 26 mm(FSUSB42를 뺀 만큼 짧아짐).
-  - **SW1(리셋)**: J1 위쪽 → SWD 헤더 J2 옆.
+  - **SW1(사용자 버튼)**: J1 위쪽 → SWD 헤더 J2 옆(v1.1에서 뺌).
   - **12 V 잭 J1**: 하나뿐인 12 V 입력. J15를 빼면서 솔레노이드 폴리퓨즈 F3가 잭 바로 아래로 왔습니다.
 
 ### 6.2 적층 (JLCPCB JLC04161H-7628)
@@ -876,11 +892,17 @@ ngspice 42로 다섯 경로를 코너 스윕합니다(`python3 hardware/sim/run.
 | 프리프레그 7628 | 0.2104 mm, εr 4.4 | |
 | In1.Cu | 15.2 µm | **GND 전면** (끊김 없음) |
 | 코어 | 1.065 mm, εr 4.6 | |
-| In2.Cu | 15.2 µm | **+3V3 전면** |
+| In2.Cu | 15.2 µm | **+3V3 전면**, USB HS B.Cu 구간 밑 GND 섬 2곳 |
 | 프리프레그 7628 | 0.2104 mm | |
 | B.Cu | 35 µm | 신호, 점퍼, GND 채움 |
 
 마감은 무연 HASL입니다. 스택업은 `.kicad_pcb`의 Board Setup에 들어 있습니다.
+
+**USB HS의 기준면은 끊김 없는 한 장이 아닙니다.** F.Cu 구간은 In1 GND 전면을 기준으로 하지만, 쌍이 B.Cu로 내려가는 곳(DUT_DP 교차 3.04 mm, J19의 A6/B6·A7/B7 점퍼 1.0 mm씩)은 가장 가까운 면이 In2이고, 그 밑에만 In2 GND 섬(+3V3 면보다 우선)이 있습니다. 복귀 전류는 신호 비아 옆 GND 비아로 In1에서 In2 섬으로 옮겨 갑니다. 실제 구리(채움 계산 뒤, `tools/check_usb_pairs.py`):
+- B.Cu 중심선 밑 In2 GND: DUT_DP 76 %, REF_DP/REF_DM 29 %. 나머지는 구간 양 끝 신호 비아의 안티패드(드릴 0.3 mm + 간격 0.2 mm)이고, 안티패드 밖 중심선은 세 구간 모두 **100 %** GND 위입니다. 중심선에서 GND 구리까지 가장 먼 곳 0.35 mm.
+- 신호 비아 6개는 쓰지 않는 내층 패드를 없앴고(KiCad "remove unconnected layers"), 섬의 간격/최소 폭은 0.2 mm라 안티패드가 작아졌습니다. 리뷰 1차 전에는 J19 점퍼 밑 섬이 안티패드에 모두 먹혀 두 점퍼 중심선 밑 GND가 0 %였습니다.
+- GND 복귀 비아(중심 간): DUT_DP 비아 2개 0.65 mm, REF 비아 4개 0.61/0.61/0.61/0.99 mm(리뷰 1차 전 1.07–1.50 mm). 자리를 내려고 J19의 REF_VBUS 점퍼(F.Cu 0.4 mm)를 x 178.9 → 179.6 mm로 넓혔습니다(`tools/review_v11r1.py`).
+- 어느 B.Cu 구간도 +3V3 면 위를 지나지 않습니다(`check_ulpi.py`, 0.00 mm).
 
 **4층 + 한 면 실장을 고른 이유.** 오너는 양면 실장과 2층도 허용했지만, 2층에서는 USB HS 쌍과 ULPI 12가닥 밑에 끊기지 않는 GND 기준면을 둘 수 없습니다(신호와 전원이 같은 두 층을 나눠 써야 함). 2층 1.6 mm에서 90 Ω 차동을 만들려면 선폭이 1 mm 가까이 되어 USB-C/QFN 패드에 들어가지 않습니다. 4층 JLC 표준 스택업은 추가 비용 없이 0.21 mm 프리프레그 위 마이크로스트립을 주므로 그대로 썼습니다. 부품은 위에 모두 들어가서 양면 실장(PCBA 비용 증가)은 쓰지 않았습니다.
 
@@ -891,7 +913,8 @@ ngspice 42로 다섯 경로를 코너 스윕합니다(`python3 hardware/sim/run.
 | Default | 0.2 | 0.15 | 나머지 |
 | Power | 0.4 | 0.15 | +5V, +3V3, VSW, PHY 1.8 V 등 |
 | HighCurrent | 1.0 | 0.25 | +12V, SOL_*, EM 출력 |
-| USB_HS / USB_FS | 0.28 (쌍 간격 0.17) | 0.15 | DUT D± / CTL D± |
+| USB_HS | 0.29 (쌍 간격 0.16, v1.1) | 0.15 | DUT D± / 기준 기기 REF D± |
+| USB_FS | 0.28 (쌍 간격 0.17) | 0.15 | CTL D± (FS 12 Mbit/s) |
 | ULPI | 0.2 | 0.15 | ULPI_D0–D7, CK, DIR, NXT, STP, RST |
 | Closer | 0.3 | **0.3** | 클로저 A/B 노드, MOTION 입력 |
 
@@ -899,8 +922,8 @@ ngspice 42로 다섯 경로를 코너 스윕합니다(`python3 hardware/sim/run.
 
 ### 6.4 중요 넷에서 지킨 것
 
-- **USB HS D+/D− 90 Ω 차동 (DUT 쌍)**: L1 마이크로스트립(In1 GND 기준), 선폭 0.28 mm, 간격 0.17 mm. Hammerstad–Jensen + 결합 보정으로 약 90 Ω(솔더마스크 아래에서는 몇 Ω 낮음)입니다. 쌍은 스크립트로 직접 그립니다(`route_pcb.py preroute()`): PHY → USBLC6(U5) → DUT USB-A, CONTROL은 MCU → USBLC6 → USB-C. PHY 핀 순서 때문에 D+를 비아로 한 번 B.Cu로 내려 D− 아래를 건너게 했고(약 3 mm), 그 밑 In2에는 **GND 섬**(구간 양옆 1 mm, `review_fixes.py`)을 두어 쌍이 어디서나 GND를 기준으로 합니다. 쌍이 층을 바꾸는 비아마다 0.65 mm 안에 GND 복귀 비아가 있고, 이 비아가 In1 GND와 In2 GND 섬을 잇습니다. `tools/check_ulpi.py`가 USB_HS 넷의 B.Cu 구간이 +3V3 면 위를 지나지 않는지 CI에서 검사합니다(0.00 mm). 쌍 근처 바깥층 채움은 0.5 mm 떨어뜨렸습니다. KiCad는 `DP/DM` 이름을 차동쌍으로 인식하지 못해 차동쌍 DRC는 적용되지 않습니다(기하는 스크립트가 보장).
-- **USB HS 90 Ω 차동 (기준 기기 쌍, v1.0)**: DUT 쌍과 같은 기하(L1, 0.28/0.17 mm, In1 GND 기준)입니다. U27 PB6/PB7 → USBLC6(U28) → USB-C J19, CONTROL 쌍과 같은 방식(`route_pcb.py`의 ESD 분기와 USB-C A6/B6/A7/B7 점퍼)을 `rework_refdev.py`가 복사합니다. 길이 D+ 17.5 mm, D− 19.1 mm(B.Cu 점퍼 1.0 mm씩, 비아 2개씩), 점퍼 아래 In2에는 GND 섬과 복귀 비아(`review_fixes.py`, DUT 쌍과 같음). `check_ulpi.py`가 이 쌍의 B.Cu 구간도 +3V3 면 위가 아닌지 검사합니다(0.00 mm). 쌍 넷은 넷 클래스 USB_HS(`/Reference device/REF_D?`)입니다.
+- **USB HS D+/D− 90 Ω 차동 (DUT 쌍)**: L1 마이크로스트립(In1 GND 기준), 선폭 0.29 mm, 간격 0.16 mm(v1.1, 피치 0.45 mm 그대로). 2D 유한차분 해석(`sim/usb_impedance.py`, LPI 솔더마스크 포함, 기본값이 v1.1 기하)으로 **90.5 Ω**입니다(v1.0의 0.28/0.17 mm는 같은 해석에서 93.1 Ω, 마스크 없이 96.8 Ω). **스큐(비아 배럴 포함)**: D+는 교차 때문에 F.Cu → B.Cu → F.Cu로 비아 배럴 2개(1.551 mm씩, 적층 두께에서 계산, 약 11.0 ps씩)를 지나고 D−는 비아가 없습니다. v1.1에서 평면 길이(D+ 26.4, D− 25.7 mm, +0.64 mm ≈ +3.7 ps)만 보고 3.7 ps라고 적었지만, 배럴 +22.0 ps를 더하면 **+25.8 ps**로 게이트(25 ps)를 넘었습니다. 리뷰 1차에서 D− 직선 구간(PHY와 U5 사이, D+ 반대쪽)에 45° 모따기 직사각형 범프 2개(높이 1.46 mm, 다리 간격 0.8 mm, +4.44 mm)를 넣어(`tools/review_v11r1.py`) **평면 −22.0 ps + 배럴 +22.0 ps = 0.0 ps, 게이트까지 여유 25.0 ps**입니다(D+ 26.4 mm, D− 30.2 mm). 범프 구간(약 3 mm)에서는 쌍이 결합되지 않아 국부 임피던스가 조금 오르지만 480 Mbit/s 상승 시간(수백 ps, 선로 수십 mm)에 비해 짧습니다. 비아의 여분 커패시턴스 지연은 모델에 없습니다(D+ 쪽에 조금 더 붙는 방향). 쌍은 스크립트로 직접 그립니다(`route_pcb.py preroute()`): PHY → USBLC6(U5) → DUT USB-A, CONTROL은 MCU → USBLC6 → USB-C. PHY 핀 순서 때문에 D+를 비아로 한 번 B.Cu로 내려 D− 아래를 건너게 했고(약 3 mm), 그 밑 In2에는 **GND 섬**(구간 양옆 1 mm, `review_fixes.py`)이 있습니다. 중심선 밑 In2 GND는 76 %이고 나머지는 양 끝 비아 안티패드입니다(안티패드 밖 100 %, 6.2). 쌍이 층을 바꾸는 비아마다 0.65 mm 안에 GND 복귀 비아가 있고, 이 비아가 In1 GND와 In2 GND 섬을 잇습니다. `tools/check_usb_pairs.py`가 B.Cu 구간 밑 In2 GND(안티패드 밖 ≥ 90 %, 어디서나 0.5 mm 안)와 복귀 비아(≤ 1.0 mm)를, `tools/check_ulpi.py`가 +3V3 면 위를 지나지 않는지(0.00 mm) CI에서 검사합니다. 쌍 근처 바깥층 채움은 0.5 mm 떨어뜨렸습니다. KiCad는 `DP/DM` 이름을 차동쌍으로 인식하지 못해 차동쌍 DRC는 적용되지 않습니다(기하는 스크립트가 보장).
+- **USB HS 90 Ω 차동 (기준 기기 쌍, v1.0)**: DUT 쌍과 같은 기하(L1, 0.29/0.16 mm, In1 GND 기준)입니다. U27 PB6/PB7 → USBLC6(U28) → USB-C J19, CONTROL 쌍과 같은 방식(`route_pcb.py`의 ESD 분기와 USB-C A6/B6/A7/B7 점퍼)을 `rework_refdev.py`가 복사합니다. 길이 D+ 46.5 mm, D− 48.1 mm(v1.0 17.5/19.1 mm: v1.1에서 U27을 띠 왼쪽으로 옮겨 J19까지 길어짐. 스큐는 1.6 mm ≈ 9.3 ps로 같고, 90 Ω 선로에서 50 mm의 손실은 480 Mbit/s에 문제 되지 않음. B.Cu 점퍼 1.0 mm씩, 비아 2개씩이라 배럴 지연은 D+/D−가 같음, 총 스큐 −9.3 ps). 점퍼 아래 In2 GND 섬(`review_fixes.py`)은 v1.1까지 네 신호 비아(0.8/1.0 mm 간격)의 안티패드에 먹혀 점퍼 중심선 밑에 GND가 없었고, 가장 가까운 GND 비아도 1.07–1.50 mm였습니다. 리뷰 1차(`review_v11r1.py`)에서 신호 비아의 내층 패드를 없애고 섬 간격을 0.2 mm로 줄여 안티패드 밖 중심선이 100 % GND 위(전체 29 %)가 되었고, REF_VBUS 점퍼를 넓혀 신호 비아마다 GND 복귀 비아를 0.61–0.99 mm에 두었습니다(6.2). `check_usb_pairs.py`와 `check_ulpi.py`가 CI에서 검사합니다. 쌍 넷은 넷 클래스 USB_HS(`/Reference device/REF_D?`)입니다.
 - **ULPI**: PHY(U8)를 MCU 바로 아래에 두고, v0.8에서 검증한 ULPI 배선을 MCU 기준 상대 좌표로 그대로 옮겨 잠갔습니다(`tools/ulpi_v08.json`, Freerouting 전). 그래서 길이와 비아가 v0.8과 같습니다. MCU의 ULPI 핀이 패키지 세 변에 흩어져 있어(STP/DIR/NXT 왼쪽, D0–D6/CK 아래, D7 위) 길이가 7.7–36.6 mm로 벌어집니다.
 
   | 넷 | 길이 (mm) | CK 대비 (mm / ps) |
@@ -915,32 +938,29 @@ ngspice 42로 다섯 경로를 코너 스윕합니다(`python3 hardware/sim/run.
 - **패드 밖 비아**: SMD 패드에 걸친 비아는 모두 패드 밖으로 옮기고 짧은 선으로 이었습니다(도그본, `review_fixes.py`). 남은 것은 **USB3300(U8) 노출 패드의 GND 비아 4개**뿐이며, 패드가 QFN 핀으로 둘러싸여 패드 밖으로 뺄 곳이 없어 그대로 두고 **비아 메움+캡(via-in-pad) 공정으로 주문**합니다(6.8의 10번, `fab/FAB-NOTES.txt`). `tools/check_via_in_pad.py`가 CI에서 SMD 패드에 걸친 비아를 찾고, 허용 목록은 U8 33번 패드 하나입니다.
 - **크리스털**: HSE 25 MHz(Y1)는 MCU OSC 핀에서 패드 중심 기준 4–6 mm, PHY 24 MHz(Y2)는 XI/XO 핀에서 5–7 mm, 기준 기기 24 MHz(Y3)는 U27 위쪽 OSC 핀 바로 옆입니다. 부하 커패시터는 크리스털 패드에 붙였고, 크리스털 아래는 In1 GND면입니다.
 - **디커플링**: VDD 핀마다 100 nF를 그 핀 바로 옆에 두고(배치 스크립트의 `ANCHOR`), 핀 → 커패시터 → 비아(In2 +3V3) 순서로 짧게 연결했습니다. 커패시터 GND 패드는 가장 가까운 비아로 In1에 내립니다. VCAP 2.2 µF와 PHY 1.8 V 4.7 µF도 같은 방식입니다.
-- **12 V 고전류 루프와 타이밍 경로의 거리**: 12 V 부품은 모두 왼쪽 1/3(x < 32 mm)에 있습니다. 가장 가까운 거리(부품 중심): 클로저 스위치 U9 ↔ U24 26 mm, SENSE 비교기 U11 ↔ C52 27 mm, 스코프 헤더 J17 ↔ C52 34 mm, 스코프 버퍼 U26 ↔ C52 41 mm, MOTION 비교기 U23 ↔ C52 51 mm, J13 ↔ C52 58 mm. Closer 넷과 HighCurrent 넷 사이는 DRC 규칙으로 1.0 mm 이상입니다.
+- **12 V 고전류 루프와 타이밍 경로의 거리**: 12 V 부품은 모두 왼쪽 1/3(x < 32 mm)에 있습니다. v1.1에서 기준 기기 U27이 12 V 잭 위로 왔지만, 기준 기기 USB 쌍에서 12 V 구리까지 16 mm(입력 DC_F, 스위칭 노드 SOL_SW/SOL_DRV/EM_OUT까지는 32 mm), DUT 쌍은 23 mm이고, 사이는 In1 GND 전면입니다. 가장 가까운 거리(부품 중심): 클로저 스위치 U9 ↔ U24 26 mm, SENSE 비교기 U11 ↔ C52 27 mm, 스코프 헤더 J17 ↔ C52 34 mm, 스코프 버퍼 U26 ↔ C52 41 mm, MOTION 비교기 U23 ↔ C52 51 mm, J13 ↔ C52 58 mm. Closer 넷과 HighCurrent 넷 사이는 DRC 규칙으로 1.0 mm 이상입니다.
 - **MOTION/SENSE 입력**: 비교기(U11, U23)를 단자 바로 옆에 두어 입력선이 짧고(MOTION_EXT 20 mm, 스코프 탭 포함), 각 입력 옆에 단자의 GND 핀이 있어 복귀 경로가 같은 커넥터로 돌아갑니다. 비교기 출력은 TIM2 하드웨어 캡처 핀(PA15, PA2)으로 갑니다.
 - **GND**: In1 전면 + F/B.Cu 남는 곳 GND 채움 + 4 mm 격자 스티칭 비아.
 
 ### 6.5 DRC
 
-`kicad-cli pcb drc --severity-all --schematic-parity` (KiCad 9.0.9) 결과: **오류 0, 미연결 0, 회로도 불일치 0**. CI(`kicad-drc` 작업)가 같은 검사를 `--severity-error --exit-code-violations`로 돌려 오류가 하나라도 있으면 실패하고, `tools/check_ulpi.py`로 ULPI 길이와 USB HS 기준면을, `tools/check_via_in_pad.py`로 패드에 걸친 비아를 검사합니다. 보고서 전체는 `fab/drc.rpt`에 있습니다.
+`kicad-cli pcb drc --severity-all --schematic-parity` (KiCad 9.0.9) 결과: **오류 0, 경고 0, 미연결 0, 회로도 불일치 0, 풋프린트-라이브러리 불일치 0**. CI(`kicad-drc` 작업)가 같은 검사를 `--severity-error --exit-code-violations`로 돌려 오류가 하나라도 있으면 실패하고, `tools/check_ulpi.py`로 ULPI 길이와 USB HS 기준면을, `tools/check_via_in_pad.py`로 패드에 걸친 비아를, `tools/check_usb_pairs.py`로 USB 쌍 스큐(비아 배럴 포함, ≤ 25 ps), HS 선폭, HS B.Cu 구간의 In2 GND와 GND 복귀 비아를 검사합니다. 보고서 전체는 `fab/drc.rpt`에 있습니다.
 
-남은 경고 20개는 모두 실크 관련이며 아래 이유로 면제했습니다(v0.9는 17개, 기준 기기가 3개 더함).
+v1.0의 실크 경고 20개(`silk_edge_clearance` 18: 판 가장자리 커넥터의 외곽 실크가 판 밖으로 나감, `silk_overlap` 2: D4와 J20 참조 번호가 자기 외곽선에 닿음)는 v1.1에서 0이 되었습니다.
+- 가장자리 커넥터 4종(USB-C J4/J19, USB-A J6, 배럴 잭 J1, 5.08 mm 단자 J7/J8/J13/J14/J16)은 실크를 판 외곽 0.35 mm 안에서 끊은 프로젝트 풋프린트(`itlubs.pretty`, `tools/edge_footprints.py`)로 바꿨습니다. 패드와 코트야드는 KiCad 표준 풋프린트와 같습니다. 보드 위 실크를 잘라내기만 하면 DRC가 `lib_footprint_mismatch`를 내므로 라이브러리 쪽을 고쳤습니다.
+- `finish_pcb.py`가 남은 실크(라벨, 판 이름)를 판 외곽 0.35 mm에서 자르고(`clip_silk`), 참조 번호와 라벨 자리를 고를 때 부품 자기 실크 외곽선도 피합니다. 자리가 없는 참조 번호는 F.Fab에만 둡니다(실크 참조 번호 117개, Fab 전용 50개).
 
-| 경고 | 개수 | 이유 |
-|---|---|---|
-| `silk_edge_clearance` | 18 | 판 가장자리에 걸치는 커넥터(USB-C J4/J19, USB-A, 배럴 잭, 터미널 블록)의 외곽 실크가 판 밖으로 나감. 부품 모양 그대로이고, JLC는 판 밖 실크를 잘라냄 |
-| `silk_overlap` | 2 | D4(LED)의 참조 번호가 자기 외곽선에 닿음, J20의 참조 번호가 자기 외곽선에 닿음 |
-
-한글 라벨은 TrueType 글꼴이라 CI 러너처럼 `Noto Sans CJK KR`이 없는 환경에서는 KiCad가 대체 글꼴로 크기를 계산해 실크 경고 개수가 조금 다를 수 있습니다(경고라 CI 결과에는 영향 없음). `fab/` 파일은 글꼴이 설치된 환경에서 만들었습니다(`fonts-noto-cjk`). `finish_pcb.py`는 글꼴이 없으면 멈춥니다.
+한글 라벨은 TrueType 글꼴이라 `Noto Sans CJK KR`이 없는 환경에서는 KiCad가 대체 글꼴로 계산해 `text_thickness`/`silk_overlap` 경고가 생깁니다. CI `kicad-drc` 잡은 v1.1부터 `fonts-noto-cjk`를 설치해 같은 글꼴로 검사합니다(경고 0). `fab/` 파일도 글꼴이 설치된 환경에서 만들었고, `finish_pcb.py`는 글꼴이 없으면 멈춥니다.
 
 ### 6.6 제조 파일 (`hardware/kicad/fab/`)
 
 | 파일 | 내용 |
 |---|---|
-| `itlubs-bench-v1.0-gerbers.zip`, `gerbers/` | Gerber X2(4층, 마스크, 실크, 페이스트, 외곽) + Excellon 드릴(PTH/NPTH 분리) |
-| `bom-jlcpcb.csv` | JLCPCB BOM (Comment, Designator, Footprint, LCSC Part #). SMT 부품만 |
+| `itlubs-bench-v1.1-gerbers.zip`, `gerbers/` | Gerber X2(4층, 마스크, 실크, 페이스트, 외곽) + Excellon 드릴(PTH/NPTH 분리) |
+| `bom-jlcpcb.csv` | JLCPCB BOM (Comment, Designator, Footprint, LCSC Part #). SMT 부품만, LCSC 품번마다 한 줄(v1.1: J4/J19 USB-C가 한 줄) |
 | `cpl-jlcpcb.csv` | JLCPCB CPL (Designator, Mid X/Y, Layer, Rotation). 회전은 JLC 보정 포함 |
-| `bom-full.csv` | 전체 부품(스루홀 수작업, 미실장 포함), MPN과 LCSC 번호 |
-| `itlubs-bench-v1.0.pdf` | 층별 도면 |
+| `bom-full.csv` | 전체 부품(스루홀 수작업, 미실장 포함): 제조사와 MPN은 LCSC/JLC가 그 LCSC 번호에 붙인 주문 품명 그대로(예: C19077535 = R+O SMAJ15A), 비고는 Note 열 |
+| `itlubs-bench-v1.1.pdf` | 층별 도면 |
 | `render-top.png`, `render-bottom.png` | `kicad-cli pcb render` 3D 렌더 |
 | `drc.rpt` | DRC 보고서 |
 | `FAB-NOTES.txt` | 주문 옵션 메모 (비아 메움+캡, 스택업, 마감, 스루홀, 점퍼, 12 V 어댑터) |
@@ -949,7 +969,7 @@ ngspice 42로 다섯 경로를 코너 스윕합니다(`python3 hardware/sim/run.
 
 ```
 python3 tools/gen_schematic.py    # 회로도 (뺀 부품은 removed()로 번호 유지)
-python3 tools/build_pcb.py        # 회로도 넷리스트 → 부품 배치, 판 84 x 94 (Y0 = -22), 넷 클래스, 스택업
+python3 tools/build_pcb.py        # 회로도 넷리스트 → 부품 배치, 판 84 x 85 (Y0 = -13), 넷 클래스, 스택업
 python3 tools/route_pcb.py --workdir /tmp/fr --freerouting ~/tools/freerouting-1.9.0.jar
                                   # USB 쌍/고전류/디커플링 스크립트 배선, ULPI는 ulpi_v08.json 복사
                                   # → Freerouting (배치 직후의 보드에서 한 번만: 두 번 돌리면 비아가 겹침)
@@ -978,7 +998,7 @@ python3 tools/rework_closer_r76.py    # U9 주변 국소 수정, 채움 다시 �
 python3 tools/check_ulpi.py && python3 tools/check_via_in_pad.py && python3 tools/make_fab.py
 ```
 
-**v1.0 기준 기기**도 같은 방식의 국소 수정입니다. `rework_refdev.py`가 v0.9 배선 보드에 새 부품을 넣고(넷리스트는 `build_pcb.export_netlist`, U2.95 패드 넷 → REF_TRIG), 외곽선을 위로 22 mm 늘리고(H1/H2 이동, 바깥층 GND 채움 제거, In1/In2 면 확장), 기준 기기 부품을 놓고(`build_pcb.py`의 `REFDEV` 고정 자리 + 핀 기준 배치), 새 부품 밑의 v0.9 선/비아를 지운 뒤, 기준 기기 USB 쌍과 U27 팬아웃(REF_TX/REF_RX는 B.Cu로 J20까지)을 스크립트로 그립니다. 나머지는 `repair_route.py`가 배선합니다. ULPI, DUT 쌍, 다른 v0.9 배선은 그대로입니다. 스크립트는 U27이 없는 보드에 한 번만 적용합니다.
+**v1.0 기준 기기**도 같은 방식의 국소 수정이었습니다(v1.1에서는 아래 v1.1 흐름이 대신합니다). `rework_refdev.py`가 v0.9 배선 보드에 새 부품을 넣고(넷리스트는 `build_pcb.export_netlist`, U2.95 패드 넷 → REF_TRIG), 외곽선을 위로 22 mm 늘리고(H1/H2 이동, 바깥층 GND 채움 제거, In1/In2 면 확장), 기준 기기 부품을 놓고(`build_pcb.py`의 `REFDEV` 고정 자리 + 핀 기준 배치), 새 부품 밑의 v0.9 선/비아를 지운 뒤, 기준 기기 USB 쌍과 U27 팬아웃(REF_TX/REF_RX는 B.Cu로 J20까지)을 스크립트로 그립니다. 나머지는 `repair_route.py`가 배선합니다. ULPI, DUT 쌍, 다른 v0.9 배선은 그대로입니다. 스크립트는 U27이 없는 보드에 한 번만 적용합니다.
 
 ```
 python3 tools/gen_schematic.py        # refdev.kicad_sch, J18/R77, PB8 = REF_TRIG
@@ -989,6 +1009,22 @@ python3 tools/finish_pcb.py && python3 tools/review_fixes.py
 python3 tools/rework_refdev_boot1.py  # 리뷰 반영: BOOT1(PB2) 10k 풀다운 R87 (0402)
 python3 tools/check_ulpi.py && python3 tools/check_via_in_pad.py && python3 tools/make_fab.py
 ```
+
+**v1.1 보드**는 v0.9 배선 보드에서 시작하는 아래 순서로 만듭니다(v1.0 기준 기기 흐름을 대체, 약 5분).
+
+```
+python3 tools/gen_schematic.py        # v1.1 회로도 (SW1/R7 removed(), LED 색, C51 100 µF 고분자 고체, itlubs 풋프린트)
+git show ea3cc63:hardware/kicad/itlubs-bench.kicad_pcb > itlubs-bench.kicad_pcb   # v0.9 배선 보드
+python3 tools/rework_v11.py           # SW1/R7과 그 배선 제거, 가장자리 커넥터 → itlubs 풋프린트, 필드 동기화
+python3 tools/rework_refdev.py        # 판 +13 mm, 기준 기기 배치(build_pcb.REFDEV), USB 쌍, 팬아웃, R87
+python3 tools/repair_route.py         # 나머지 배선
+python3 tools/finish_pcb.py && python3 tools/review_fixes.py && python3 tools/finish_v11.py
+python3 tools/review_v11r1.py         # 리뷰 1차: DUT_DM 스큐 범프, J19 점퍼 복귀 경로 (한 번 더 돌려도 바뀌지 않음)
+python3 tools/check_ulpi.py && python3 tools/check_via_in_pad.py && python3 tools/check_usb_pairs.py
+python3 tools/make_fab.py
+```
+
+`parts.py`의 LCSC 품번만 바꿀 때는 `python3 tools/gen_schematic.py && python3 tools/rework_v11.py --fields-only && python3 tools/make_fab.py`면 됩니다. `rework_refdev_boot1.py`는 v1.1 흐름에서 할 일이 없습니다(R87을 `rework_refdev.py`가 놓음).
 
 실크만 고칠 때는 `python3 tools/finish_pcb.py --silk-only`(채움과 스티칭은 그대로)를 쓰면 됩니다. `review_fixes.py`는 보드 파일 옆에 `.kicad_pro`가 있는 자리에서 돌리세요(없으면 채움이 기본 규칙으로 계산되어 DRC 간격 오류가 납니다). Freerouting은 매번 결과가 조금씩 다르지만, ULPI와 HS 쌍은 스크립트가 미리 그려 잠그므로 `check_ulpi.py` 결과는 같습니다.
 
@@ -1025,13 +1061,43 @@ PCB는 0.2 mm 비아 옵션이 빠져 $71.37 → $33.87입니다(5장). SMT 부�
 - **2장**: 약 $3 + 2 × $3.7 ≈ **$10.5**, 5장: 약 $3 + 5 × $3.7 ≈ **$22** 늘어납니다. SMT 조인트는 장당 약 100개 늘지만(LQFP-64, USB-C, 수동 부품) 조인트 단가가 작아 위 합계에 비해 무시할 만합니다.
 - PCB: 84 × 94 mm로 커져도 100 × 100 mm 안이라 JLC 4층 가격 구간(5장 $8 기본)은 같습니다. 견적 화면에서 한 번 더 확인하세요.
 
+**v1.1 비용 비교 (2장, 2026-12-24 JLC 부품 API와 PCBA 요금표, 배송 제외)**. 계산: 부품값은 BOM 줄마다 주문 수량 = max(2장 × 수량 + JLC 손실 수량, 최소 실장 수량)에 해당 구간 단가. PCBA는 Economic(4층 지원, 한 면): 셋업 $8.18, 스텐실 $1.53, 확장 부품 로딩비 종류당 $3.07(기본 부품과 preferred 확장 부품은 0), 조인트 $0.0016. PCB는 위 견적(5장이 최소 주문, 2장만 조립).
+
+| 항목 | v1.0 | v1.1 |
+|---|---|---|
+| PCB 4층 5장 + HASL + Epoxy Filled & Capped | 33.87 | 33.87 (두 판 모두 100 × 100 mm 안이라 같은 가격 구간) |
+| PCBA 셋업 + 스텐실 | 9.71 | 9.71 |
+| 확장 부품 로딩비 | 26종 × 3.07 = 79.82 | **19종** × 3.07 = **58.33** |
+| SMT 조인트 (2장) | 588 × 2 → 1.88 | 582 × 2 → 1.86 |
+| SMT 부품값 (2장분, 최소 수량 반영) | 77.59 | 76.61 |
+| **합계** | **약 $203** | **약 $180** (−$22, −11 %) |
+| 스루홀 부품 (단자 5, USB-A, 잭, 헤더, 220 µF, GND 고리; 직접 납땜) | 약 10 (추정, 같음) | 약 10 |
+
+**리뷰 1차(C51 하이브리드)**: C51이 C26과 다른 줄(Lelon HBO151M1ETR-0608, C23692907, 확장 부품, $0.35)이 되어 로딩비가 붙는 확장 부품이 **20종**(+$3.07), 부품값 +$0.70(2개)으로 합계 **약 $184**입니다(2026-12-24 JLC 부품 API). C26은 RVT25V150M6X8 그대로입니다.
+
+**리뷰 2차(C51 고분자 고체)**: C51 줄이 CapXon PM101M025E077PTR(C2858382, 확장 부품, $0.3968, 최소 실장 수량 5개)로 바뀌어 부품값이 $0.70 → $1.98(+$1.28)이고 확장 부품 종류는 **20종** 그대로라 합계 **약 $185**($184.15 → $185.43)입니다(2026-12-24 JLC 부품 API).
+
+- 줄어든 확장 부품 7종: 사용자 버튼 TL3342(SW1, 제거), 초록·파랑 LED(→ 기본 부품 빨강 C2286, 흰색 C2290), 47 µF 25 V(C51 → C26과 같은 150 µF 25 V로 합침, 리뷰 1차에서 C51만 하이브리드로 다시 나눔, 150 µF 10V도 같은 품번으로), BAT54S(C19726 → C7420333), SMAJ15A(C113958 → C19077535), SMAJ18A(C148219 → C19077538). 마지막 셋은 같은 부품 번호·패키지(다른 제조사)의 **preferred 확장 부품**이라 Economic PCBA 로딩비가 없습니다.
+- v1.0 BOM은 J4와 J19(같은 USB-C C165948)가 값 이름이 달라 두 줄이었습니다. v1.1의 `make_fab.py`는 LCSC 품번마다 한 줄로 묶습니다(로딩비가 두 번 붙지 않게, 12k R3/R21도 한 줄).
+- 기본 부품끼리의 값 합치기(예: 1k/10k 저항)는 Economic PCBA에서 로딩비가 없어 비용이 줄지 않고, 시뮬레이션으로 정한 아날로그 값(R25/R26/R74, R76 18 Ω, 분압, 임계값)을 바꿀 위험만 있어 하지 않았습니다.
+- Standard PCBA로 주문하면(셋업 $25.56, 스텐실 $8.21, 기본·확장 모두 종류당 $1.53) 종류 수가 57 → 55로 줄어 약 $3 차이만 납니다. 이 판은 Economic으로 충분합니다.
+
 ### 6.8 주문 전에 확인할 것
 
-1. **임피던스** (주문 전 확인으로 남김): JLC 임피던스 계산기에서 JLC04161H-7628, L1 기준 차동 0.28/0.17 mm가 90 Ω ± 10 %인지 확인하고, 주문 시 해당 스택업을 지정하세요. 다르면 `route_pcb.py`의 `W_PAIR`, `GAP`만 바꾸고 다시 생성합니다.
-2. **CPL 회전** (주문 전 확인으로 남김): JLC 주문 화면의 부품 배치 미리보기에서 모든 IC(특히 LQFP-100, LQFP-64(U27, KiCad −90° → CPL 180°), QFN-32, MSOP-10, SOT-23-5/6, HTSOP-8, LFPAK33)와 전해 커패시터, 다이오드 방향을 확인하세요.
+1. **임피던스** (주문 전 확인으로 남김): JLC 임피던스 계산기에서 JLC04161H-7628, L1 기준 차동 0.29/0.16 mm(v1.1)가 90 Ω ± 10 %인지 확인하고, 주문 시 해당 스택업을 지정하세요. `sim/usb_impedance.py --check`(기본값 0.29/0.16 mm, 피치 0.45 mm도 검사)는 90.5 Ω(마스크 포함)입니다. 다르면 `finish_v11.py`의 선폭(같은 중심선이라 피치 0.45 mm 안에서 폭과 간격이 함께 바뀜)과 넷 클래스를 바꾸고 다시 생성합니다.
+2. **CPL 회전** (주문 전 확인으로 남김): `make_fab.py`의 `JLC_ROT`(SOT-23/SOT-223/CP_Elec +180°, LQFP/QFN/MSOP/HTSOP/SOP-4 +270°)는 흔히 쓰는 JLC 보정값이고, JLC 쪽 풋프린트 데이터로 자동 대조하지는 못했습니다. JLC 주문 화면의 부품 배치 미리보기에서 모든 IC(특히 LQFP-100 U2, LQFP-64 U27(CPL 180°), QFN-32 U8, HTSOP-8 U24, SOT-23-5/6, LFPAK33 Q1)와 전해 커패시터, D_SMA 다이오드 방향, USB-C J4/J19의 위치(풋프린트 원점 차이로 어긋나 보일 수 있음)를 확인하세요.
 3. **비아 드릴 0.3 mm** (해결함): 0.45/0.2 mm 비아 74개(USB-C A6/B6/A7/B7 점퍼, HS 쌍과 복귀 비아, 전원 가지)를 0.45/0.3 mm로 바꿨습니다. 위치와 패드 지름이 그대로라 HS 쌍 형상(90 Ω)과 복귀 비아 거리는 같고, `check_ulpi.py`, `check_via_in_pad.py`, DRC(오류 0, 미연결 0, 패리티 0)가 통과합니다. 링 0.075 mm에 맞춰 넷 클래스 규칙(최소 링 0.075 mm, 최소 구멍 0.3 mm)과 생성 스크립트(`route_pcb.py` `VIA_S`, `repair_route.py`, `review_fixes.py`, `build_pcb.py`)도 0.3 mm로 바꿔 다시 생성해도 0.2 mm가 생기지 않습니다. U8 노출 패드 비아(0.6/0.3)는 그대로입니다. 견적 화면에서 "Min via hole size/diameter"가 0.3mm/(0.4/0.45mm)이고 0.2 mm 비아, 4-wire Kelvin, Tg155 추가 비용이 붙지 않는지 확인하세요(Epoxy Filled & Capped는 지름 0.5 mm 이하 비아 조건으로 그대로 주문).
-4. **재고** (2026-12-17 JLC 부품 API): OPA354AIDBVR(C36384)는 재고 0이라 **OPA365AIDBVR(C96626, TI, 11,563개)**로 바꿨습니다(5.1절). JLC가 대체로 보이는 C56396392 "OPA354AIDBVR-TP"(재고 약 2,900, $0.61)는 TECH PUBLIC(台舟电子) 제품이고, 자체 데이터시트상 5 V에서 입력 범위가 −0.2…+3.8 V(레일-투-레일 입력이 아님, 표지의 "Rail-to-Rail Input"과 모순), −3 dB 대역 100 MHz, Vos 최대 8 mV이며 그래프에 다른 부품(SGM8051)의 회로가 그대로 있어 쓰지 않았습니다. A 노드(5 V DUT에서 5 V)와 MOTION(최대 5 V)을 받아야 하기 때문입니다. 나머지: Q1 BUK9M15-60EX(C550010) **11개**로 매우 적음(5장에 5개 필요), TMUX1101(C1852057) 152, 배럴 잭(C22434582) 259, 150 µF(C970688) 210, 1812L300/24SLER(C1512049) 7,331, STM32H743VIT6(C114409) 397. 주문 직전에 다시 확인하고, 없으면 대체품을 고르세요.
-5. **전해 커패시터**: 150 µF(C26)와 47 µF(C51)는 6.3×5.4 mm 부품을 6.3×7.7 mm 풋프린트에 올립니다(패드 호환). 220 µF/25 V(C52, 솔레노이드, 방사형 D8)는 LCSC 품번이 없어 직접 구해 납땜합니다. v0.8의 330 µF(C7)는 뺐습니다.
+4. **재고** (v1.1 갱신은 이 항목 끝, 2026-12-17 JLC 부품 API): OPA354AIDBVR(C36384)는 재고 0이라 **OPA365AIDBVR(C96626, TI, 11,563개)**로 바꿨습니다(5.1절). JLC가 대체로 보이는 C56396392 "OPA354AIDBVR-TP"(재고 약 2,900, $0.61)는 TECH PUBLIC(台舟电子) 제품이고, 자체 데이터시트상 5 V에서 입력 범위가 −0.2…+3.8 V(레일-투-레일 입력이 아님, 표지의 "Rail-to-Rail Input"과 모순), −3 dB 대역 100 MHz, Vos 최대 8 mV이며 그래프에 다른 부품(SGM8051)의 회로가 그대로 있어 쓰지 않았습니다. A 노드(5 V DUT에서 5 V)와 MOTION(최대 5 V)을 받아야 하기 때문입니다. 나머지: Q1 BUK9M15-60EX(C550010) **11개**로 매우 적음(5장에 5개 필요), TMUX1101(C1852057) 152, 배럴 잭(C22434582) 259, 150 µF(C970688) 210, 1812L300/24SLER(C1512049) 7,331, STM32H743VIT6(C114409) 397. 주문 직전에 다시 확인하고, 없으면 대체품을 고르세요. **2026-12-24 (v1.1)**: STM32H743VIT6 C114409(트레이)가 **2개**로 줄어 같은 MPN의 테이프 릴 **C5271084(STM32H743VIT6TR, 10개)**로 바꿨습니다. **TMUX1101 C1852057은 2개**뿐이라 2장(손실 수량 포함 4개)에 모자랍니다. 같은 핀 배치의 TPTMUX1101DBVR(C47117642, 2,900개)이 있지만 R76 18 Ω과 클로저 시뮬레이션은 TI 부품의 Ipeak 300 mA와 Ron을 전제로 하므로 데이터시트로 확인하기 전에는 바꾸지 않았습니다. 주문 때 재고가 없으면 JLC 부품 사전 주문(Global Sourcing)을 쓰거나 U9만 직접 납땜하세요. BUK9M15-60EX(C550010) 11개, CH32V305RBT6 491개, 150 µF 25 V(C49233127) 5,324개.
+
+   **U9 TMUX1101DBVR 주문 (조립 전 필수, 오너)**: JLC 재고(C1852057)는 2026-12-24에 **2개**이고 2장에는 손실 수량 포함 **4개**가 필요합니다. **TI TMUX1101DBVR을 그대로** 씁니다. 대체품(TPTMUX1101DBVR 등 핀 배치만 같은 부품)으로 바꾸지 마세요. R76 18 Ω, 클로저 시뮬레이션, 4.4.7의 전류 조건은 TI의 DBV-5 패키지, Ron, Ipeak 300 mA(펄스 조건)를 전제로 합니다. 주문 전에 오너가 **JLC Global Sourcing**(JLC가 공인 유통사에서 대신 사 오는 서비스)으로 U9를 요청하거나, 공인 유통사(TI, Digi-Key, Mouser 등)에서 산 부품을 JLC에 **위탁(consign)**하세요. 둘 다 안 되면 U9를 비워 두고(DNP) 받은 뒤 직접 납땜합니다. `fab/FAB-NOTES.txt`에 같은 내용이 있습니다.
+5. **전해 커패시터** (리뷰 1차, 2차): C26(DUT VBUS)은 150 µF 25 V 6.3×7.7 mm RVT25V150M6X8(JIERR, C49233127). **C51(DRV8871 VM)은 CapXon PM101M025E077PTR(C2858382, 도전성 고분자 고체, 25 V 100 µF ± 20 %, 6.3×7.7 mm, 같은 랜드 패턴)**입니다.
+   - **경과**: v1.1의 C51(RVT25V150M6X8, 리플 정격 135 mA @10 kHz 이상)은 EM 초핑 리플(약 0.73 A rms)에 비해 너무 작아 리뷰 1차에서 Lelon HBO151M1ETR-0608(하이브리드 150 µF, 1.8 A @100 kHz/125 °C, 10–100 kHz ×0.6 = 1.08 A)로 바꿨지만, ITRIP 2.13 A·온 14 µs 한 점만 보고 1.05 A rms로 통과라고 적은 것이 잘못이었습니다. 리뷰 2차에서 ITRIP과 초핑 시간을 쓸어 보니 하이브리드는 최악에서 정격의 **0.93배**입니다(아래 표).
+   - **최악 조건**: ITRIP = A_ITRIP / R60이고 A_ITRIP은 59 / 64 / 69 kV(최소/일반/최대, TI 6.5, 1 A에서 규정된 값을 2 A에도 씀), R60 30 kΩ ± 1 % → **1.95 / 2.13 / 2.32 A**. tOFF는 25 µs(일반, 슬로 디케이, 그동안 VM 전류 0)이고 온 시간은 EM 코일(불명)의 L/R로 정해지므로 5–400 µs를 쓸고, 리플이 가장 큰 50 % 듀티는 tOFF 20/25/30 µs로 봅니다. 솔레노이드도 켜고, 어댑터 0.1/0.3 Ω, C51 코너 모두. C51 전류의 스펙트럼을 데이터시트 주파수 구간(1 kHz 미만, 1–10 kHz, 10–100 kHz, 100 kHz 이상)으로 나눠 구간 배수로 나눈 제곱합(√Σ(I/k)², 같은 ESR 발열)으로 정격 주파수에 환산합니다(`sim/run.py` `ripple_equiv`).
+   - **R60을 키우지 않은 이유**: EM OUT 부하가 불명(8절 7)이라 ITRIP을 낮추면 기존 용도를 못 쓸 수 있습니다. 하이브리드 두 개를 병렬로 두는 안은 부품과 배치가 늘고, ESR 편차(10 mΩ / 150 mΩ)를 생각하면 ESR이 낮은 쪽 하나가 0.98 A rms를 받아 하이브리드 정격(1.08 A)에 1.2배 여유가 나지 않았습니다. 그래서 같은 풋프린트에 리플 정격이 큰 고체 고분자 부품 하나로 바꿨습니다(재고 8,544, 판 84×85 mm 그대로, 배선 그대로).
+   - **PM101M025E077PTR**: ESR ≤ 30 mΩ @100 kHz/20 °C, 수명 끝 ≤ 150 %, Z(−55 °C)/Z(20 °C) ≤ 2 → 코너 ESR 10 / 90 mΩ, 용량 80 / 120 µF. 리플 **2.67 A rms @100 kHz/105 °C**, 배수 0.05 / 0.3 / 0.7 / 1.0(120 Hz–1 kHz / 1–10 kHz / 10–100 kHz / 100–300 kHz). 서지 전압 27.5 V, 12 V에서 정격의 48 %.
+   - **결과** (`sim/results/summary.md`의 "C51 ripple: ITRIP × chopping on/off time", 검사 21): 최악은 ITRIP 최대 2.32 A, 온/오프 20/20 µs(50 %, 25 kHz), 80 µF·10 mΩ, 어댑터 0.1 Ω에서 **1.21 A rms**, 10–100 kHz 성분 1.15 A, 100 kHz 이상 0.35 A → **100 kHz 환산 1.69 A, 정격 2.67 A의 1.58배**(검사 한계 1.2배, 미만이면 `run.py --check` 실패). 같은 조건에서 하이브리드는 1.93 A 환산 / 1.80 A = 0.93배였습니다. 그 밖의 rail12 결과: +12V 최저 **10.34 V**(UVLO 6.4 V), 최고 **12.00 V**(SMAJ15A 클램프 전류 0), 솔레노이드 드레인 최고 35.0 V/TVS 26 W(48 V/400 W). 펌웨어 가드로 EM은 한 번에 500 ms까지이지만 위 결과는 연속 초핑 기준이라 듀티 제한이 필요 없습니다.
+   - **핫플러그**(켜진 어댑터에 방전된 보드를 꽂음, 접점이 t = 10 µs에 10 ns로 닫힘; 펄스 폭은 F2/D2 전류의 반치폭): 피크와 I²t를 경우별로 따로 봅니다. PM101 코너에서 **최대 피크 47.2 A**(120 µF·10 mΩ, 어댑터 0.1 Ω·케이블 1.2 µH, 반치폭 34 µs, 0.071 A²s), **최대 I²t 0.077 A²s**(120 µF·10 mΩ, 어댑터 0.05 Ω·케이블 2.5 µH, 42.1 A, 52 µs). 리뷰 1차에 적은 50.3 A는 하이브리드 180 µF·10 mΩ에서 **어댑터 0.1 Ω·케이블 1.2 µH**(반치폭 약 40 µs, 0.093 A²s)의 값이었고, "약 10 µs"는 접점이 닫히는 시각을 펄스 폭으로 잘못 적은 것입니다(0.05 Ω·2.5 µH는 45.8 A, 60 µs, 0.102 A²s). 용량이 줄어 PM101에서는 피크와 I²t가 모두 작아졌습니다. D2 SS34는 IFSM 80 A(8.3 ms 반파 한 번, I²t 26.6 A²s)에 피크 1.7배, I²t 345배 여유입니다. F2의 50 A는 24 V에서의 차단 정격이라 1.5 V 이하로 짧게 흐르는 충전 펄스에는 맞는 기준도 틀린 기준도 아닙니다. F2/F3의 I²t는 폴리퓨즈 동작 에너지보다 훨씬 작습니다(검사 16). 피크가 D2/F2 한계 안이라 돌입 전류 제한 회로는 넣지 않았습니다. **잭을 먼저 꽂고 어댑터를 켜세요**(J1 실크 `꽂고 켜기`, 2.5). 그러면 어댑터의 소프트 스타트로 충전되어 펄스가 없습니다. 켜진 어댑터에 꽂는 것은 가끔이면 위 수치 안이지만, 반복하려면 실제 어댑터로 확인하세요.
+   - 220 µF/25 V(C52, 솔레노이드, 방사형 D8)는 LCSC 품번이 없어 직접 구해 납땜합니다. v0.8의 330 µF(C7)는 뺐습니다.
 6. **크리스털 부하**: Y1(C21/C22 12 pF), Y2(C29/C30 18 pF), Y3(C64/C65 18 pF, 기준 기기)의 부하 커패시터를 실제 크리스털 CL과 기판 부유 용량에 맞춰 확인하세요.
 7. **스루홀 부품**(단자 J7/J8/J13/J14/J16, USB-A J6, 잭 J1, 헤더 J2/J3/J17/JP1/JP5/J18/J20/JP7, 220 µF C52, GND 고리 TP3)은 BOM-JLC에 없습니다. 직접 납땜하거나 JLC THT 조립을 따로 고르세요. J17용 2.54 mm 점퍼(쇼트 핀) 1개, JP5용 1개, J18용 2개, JP7용 1개를 함께 준비합니다. **J18과 JP7은 점퍼 없이** 받습니다. 루프 케이블(USB-A 수 ↔ USB-C 수, 짧은 것, USB 2.0 HS 지원) 하나도 준비합니다.
 8. **미실장**: CPC1017N(U10)과 220 Ω(R24)은 DNP입니다.
@@ -1039,9 +1105,45 @@ PCB는 0.2 mm 비아 옵션이 빠져 $71.37 → $33.87입니다(5장). SMT 부�
 10. **비아 메움+캡(via-in-pad)**: U8(USB3300) 노출 패드 안에 GND 비아 4개(0.6/0.3)가 있습니다. 주문 화면에서 비아 처리를 **Epoxy Filled & Capped**로 고르세요(JLC는 판 전체 비아에 적용, 4층은 추가 비용). 열린 비아로 주문하면 리플로 때 노출 패드 땜납이 비아로 빠져 U8 GND 접합이 약해질 수 있습니다. `fab/FAB-NOTES.txt`에 같은 내용이 있습니다.
 11. **클로저 점퍼 JP6은 열린 채로 주문**: 맨 솔더 점퍼 패드라 BOM/CPL에 없습니다. 받은 뒤에도 열어 두고, B 리드 쪽에 GND가 없는 장치(무선 마우스 등, 4.4.2)에만 납땜으로 잇습니다. `vcc`/`matrix` 배선에서 이으면 장치 전원이나 키 매트릭스가 보드 GND에 단락됩니다.
 12. **한글 실크**: Gerber 뷰어(또는 JLC 주문 화면의 미리보기)에서 F Silkscreen의 한글 라벨이 깨지지 않고 외곽선으로 들어갔는지 확인하세요.
-13. **12 V 어댑터**: 솔레노이드와 EM을 함께 쓰면 **12 V 3 A 이상**(센터 +, J1 CUI PJ-063AH에 맞는 플러그) 어댑터 하나를 준비합니다(F2 3 A 폴리퓨즈).
-14. **기준 기기 재고**: CH32V305RBT6(C5187529) 재고 496(2026-12-23)으로 많지 않습니다. 주문 직전에 다시 확인하고, 없으면 CH32V307VCT6(LQFP-100, 재고 8,145)은 풋프린트가 달라 판을 다시 배치해야 합니다. 기준 기기의 실보드 확인 항목은 2.9.5입니다.
+13. **12 V 어댑터**: 솔레노이드와 EM을 함께 쓰면 **12 V 3 A 이상**(센터 +, J1 CUI PJ-063AH에 맞는 플러그) 어댑터 하나를 준비합니다(F2 3 A 폴리퓨즈). 잭을 먼저 꽂고 어댑터를 켭니다(J1 실크 `꽂고 켜기`, 5).
+14. **기준 기기 재고**: CH32V305RBT6(C5187529) 재고 491(2026-12-24)로 많지 않습니다. 주문 직전에 다시 확인하고, 없으면 CH32V307VCT6(LQFP-100, 재고 8,145)은 풋프린트가 달라 판을 다시 배치해야 합니다. 기준 기기의 실보드 확인 항목은 2.9.5입니다.
 15. **시뮬레이션이 남긴 판단**(5.1절, `sim/README.md`): (a) **해결함**: 5 V DUT의 100 nF 디바운스 커패시터를 닫을 때 TMUX1101 피크(약 2.6 A)는 R76 18 Ω으로 272 mA(정격 300 mA)가 되었습니다. 대가로 100 nF DUT에서 누름 지연이 약 3 µs 늘고 가변 오차가 +4.81 µs(한계 5 µs, 여유 0.19 µs)입니다. R76 값을 키우지 마세요. (b) 솔레노이드를 가드 한계(500 ms 켜짐 / 1 ms 꺼짐)로 연속 구동하면 F3 RMS 1.18 A로 40 °C 유지 전류 1.23 A에 가깝습니다. (c) 받은 뒤 `SOL SW`/SOL 전류 파형으로 TSN0101B의 인덕턴스(전류 상승 시정수 L/R)와 풀인 시각을 재서 `sim/run.py`의 가정(5–50 mH)을 바꿉니다.
+
+### 6.9 v1.1 기판 최적화 (v1.0 → v1.1)
+
+기능, 펌웨어(`firmware/h743`, `firmware/refdev`)가 쓰는 핀, 안전 회로(클로저 풀다운, 솔레노이드 게이트 풀다운, 폴리퓨즈, TVS, R76), 오너 결정(J6 USB-A, 직결 1채널, 2핀 나사 단자 + 한글 라벨, 12 V 잭 하나, 스코프 단자 하나, 기준 기기 + J19 + J18 기본 열림)은 그대로입니다. 펌웨어는 바꿀 것이 없습니다(PC13은 펌웨어가 쓰지 않던 핀).
+
+| 항목 | v1.0 | v1.1 |
+|---|---|---|
+| SMT 부품 종류 (LCSC 품번) / BOM 줄 | 57 / 59 | **55 / 55**; 리뷰 1차 C51을 따로 나눠 56 / 56(리뷰 2차 C51 고분자 고체도 같음) |
+| 로딩비가 붙는 확장 부품 종류 | 26 (preferred 0) | **19** (+ preferred 확장 3, 로딩비 없음); 리뷰 1차 C51을 따로 나눠 **20**(리뷰 2차도 20) |
+| 추정 비용, 2장 (PCB + PCBA + 부품, 배송·스루홀 제외, 6.7) | 약 $203 | **약 $180**; 리뷰 1차 약 $184, 리뷰 2차 약 $185 |
+| 판 크기 | 84 × 94 mm | **84 × 85 mm** |
+| 층 | 4 | 4 |
+| DRC (`--severity-all --schematic-parity`) | 오류 0, 경고 20(실크), 미연결 0, 불일치 0 | **오류 0, 경고 0**, 미연결 0, 불일치 0 |
+| ERC | 오류 0, 경고 0, 제외 2 | 오류 0, 경고 0, 제외 2 |
+| USB HS 쌍 선폭/간격 → Zdiff (`sim/usb_impedance.py`, 마스크 포함) | 0.28/0.17 mm → 93.1 Ω | **0.29/0.16 mm → 90.5 Ω** |
+| DUT 쌍 (U8 → U5 → J6) 길이 D+/D−, 스큐 (평면 + 비아 배럴) | 26.4/25.7 mm, +3.7 + 22.0 = **+25.8 ps** (v1.0/v1.1 문서는 평면 3.7 ps만 적음) | 리뷰 1차: 26.4/30.2 mm, −22.0 + 22.0 = **0.0 ps** (게이트 25 ps) |
+| 기준 기기 쌍 (U27 → U28 → J19) 길이 D+/D−, 스큐 | 17.5/19.1 mm, 9.3 ps | 46.5/48.1 mm, −9.3 ps (비아 2/2, 배럴 같음) |
+| ULPI (`check_ulpi.py`) | 편차 28.9 mm / 175 ps | 같음 (ULPI 배선 그대로) |
+
+**부품 변경**
+- 제거: SW1(TL3342 사용자 버튼, PC13)과 풀업 R7. 펌웨어에 기능이 없었고 확장 부품 로딩비($3)만 붙었습니다. PC13은 No-Connect, MCU 리셋은 SWD J2의 NRST(10번)나 CONTROL USB 재연결로 합니다. 참조 번호는 `removed()`로 유지합니다.
+- LED: D1 전원 초록 → **빨강**(KT-0603R, C2286), D4 상태 파랑 → **흰색**(KT-0603W, C2290), D22 기준 기기 초록 → **흰색**. 모두 기본 부품이고 직렬 1k는 같습니다(흰색은 Vf가 이전 파랑·초록과 비슷해 밝기도 비슷, `sim/power_budget.py` 반영).
+- C51 47 µF 25 V → 150 µF 25 V(C26과 같은 품번 C49233127) → 리뷰 1차에서 리플 정격 때문에 Lelon HBO151M1ETR-0608(C23692907, 하이브리드 150 µF 25 V) → 리뷰 2차에서 최악 ITRIP·초핑 조건 때문에 **CapXon PM101M025E077PTR**(C2858382, 고분자 고체 100 µF 25 V, 같은 랜드 패턴). C26 150 µF 10 V(C970688, 재고 134)는 C49233127(25 V)로 바꾼 그대로입니다. 12 V 코너 시뮬레이션 통과(6.8의 5).
+- BAT54S, SMAJ15A, SMAJ18A: 같은 부품 번호·패키지(다른 제조사)의 preferred 확장 품번(C7420333, C19077535, C19077538, 재고 5,768–909,058). 세 품번의 공급사 표기 제조사는 R+O입니다(v1.1 BOM의 "HJC"는 잘못, 리뷰 1차에서 `bom-full.csv`를 LCSC 주문 품명과 제조사로 고침).
+- U2 STM32H743VIT6: C114409(재고 2) → C5271084(같은 MPN의 테이프 릴, 재고 10).
+- 바꾸지 않은 것: 시뮬레이션으로 정한 아날로그 값, TMUX1101/TLV3501/OPA365(측정 경로, 대체품은 데이터시트 확인 전), 폴리퓨즈 3종(F1 1206 1.5 A는 +5V용 6 V 정격, F3 1812 1.5 A는 솔레노이드 24 V 정격이라 하나로 합칠 수 없음), 24 MHz 크리스털(부하 커패시터를 다시 맞춰야 함).
+
+**크기.** 기준 기기 띠를 22 → 13 mm로 줄였습니다. U27(LQFP-64)을 띠 왼쪽(12 V 잭 위, x 28 mm)으로, J20/JP7을 위 변 가운데로 옮기고, U27 팬아웃 비아를 엇갈려 띠 높이를 LQFP 몸체 + 헤더 한 줄에 맞췄습니다. 그 아래 v0.9 구역(84 × 72 mm)은 ULPI, DUT 쌍, 클로저, 12 V 배선을 그대로 두려고 다시 배치하지 않았습니다. 더 줄이려면 v0.9 구역 전체를 다시 배치·배선해야 하고, 검증된 ULPI 기하(`ulpi_v08.json`)와 측정 경로 배선을 다시 검증해야 합니다.
+
+**4층 유지.** JLC에서 4층 5장(100 × 100 mm 안)은 $8로 2층과 몇 달러 차이입니다. 2층은 USB HS 쌍과 ULPI 밑에 끊기지 않는 GND 기준면이 없고, 1.6 mm 2층에서 90 Ω 차동은 선폭이 1 mm 가까이 되어 USB-C/QFN 패드에 들어가지 않습니다(6.2). 비용의 큰 몫은 via-in-pad($20.67, U8 노출 패드)와 로딩비이고, via-in-pad는 U8의 GND가 노출 패드뿐이라 뺄 수 없습니다.
+
+**배선 품질 (v1.1에서 확인한 것)**
+- USB HS: 두 쌍 모두 L1, In1 GND 전면 위, ESD(U5, U28)가 커넥터 쪽 흐름 통과 배치(스텁 없음), 층 바꿈 비아마다 GND 복귀 비아(≤ 0.99 mm, 리뷰 1차), B.Cu 구간 밑은 In2 GND 섬(안티패드 밖 100 %, +3V3 위 0.00 mm). 스큐는 `check_usb_pairs.py`가 비아 배럴 지연까지 넣어 CI에서 25 ps 이하를 검사합니다(USB 2.0 채널 전체 예산 100 ps 중 보드 몫; DUT 0.0 ps, 기준 기기 −9.3 ps).
+- 디커플링: v0.9 구역은 그대로(VDD 핀마다 100 nF, 핀 → 커패시터 → 비아). 기준 기기 U27의 커패시터도 핀 기준으로 놓습니다(`rework_refdev.py`, v1.1에서 64번 핀 커패시터는 핀에서 2.4 mm).
+- 12 V: 솔레노이드·EM 루프(J1, F2, D2/D3, Q1, C52, U24, C51)는 왼쪽 1/3에 그대로이고, 타이밍 입력(CH1_A, MOTION_EXT, SENSE)과 USB 쌍까지의 거리는 6.4에 있습니다.
+- 타이밍 입력 경로(J7 → D5 → U9/R76 → U11, J13 → U23)는 v1.0과 같습니다.
 
 ---
 

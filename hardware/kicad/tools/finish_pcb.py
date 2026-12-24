@@ -46,7 +46,7 @@ LABELS = {
     "J20/4": ("CLK", 0.0, 2.1, 0, 0.8), "J20/5": ("TX", 0.0, 2.1, 0, 0.8), "J20/6": ("RX", 0.0, 2.1, 0, 0.8),
     "JP7/1": ("B0", 0.0, 2.1, 0, 0.8), "JP7/2": ("3V3", 0.0, 2.1, 0, 0.8),
 }
-TITLE = ("itlubs-bench v1.0", W / 2, H - 2.0)
+TITLE = ("itlubs-bench v1.1", W / 2, H - 2.0)
 
 # What each user-wired connector is for, in Korean (owner request), next to the English name /
 # pin-polarity label above.  TrueType face (KiCad 9 renders it to outlines in the Gerbers, so the
@@ -55,8 +55,8 @@ TITLE = ("itlubs-bench v1.0", W / 2, H - 2.0)
 KFONT = "Noto Sans CJK KR"
 KSIZE = 1.2          # mm em size: Hangul glyphs about 1.05 mm tall
 KLABELS = {
-    "J1": "12V 전원 (솔레노이드·EM, 3A 이상)", "J16": "솔레노이드 출력", "J14": "전자석(EM) 출력",
-    "J7": "클릭·키 직결", "J8": "오실로스코프 (SIG GND)", "J17": "스코프 선택 (점퍼 1개)",
+    "J1": "12V 전원 (솔레노이드·EM, 3A↑, 꽂고 켜기)", "J16": "솔레노이드 출력", "J14": "전자석(EM) 출력",
+    "J7": "클릭·키 직결", "J8": ("스코프", 0.95), "J17": "스코프 선택 (점퍼 1개)",
     "J13": ("센서 MOTION 직결", 0.95), "J3": ("마커", 1.0), "J4": "PC 연결 (웹, 전원)", "J6": "측정 장비(DUT)",
     "TP3": ("프로브 GND", 0.9),
     # v1.0 reference device
@@ -65,7 +65,8 @@ KLABELS = {
 }
 # fixed spots tried first (dx, dy from the footprint origin, F.SilkS, optional rot, default 0)
 KPOS = {"J3": (0.0, 6.3), "TP3": (-0.75, 3.6),     # under the header / hook, below its GND pin label
-        "J13": (4.55, -7.5, 90)}                   # up the gap between the J13 terminal and J3
+        "J13": (4.55, -7.5, 90),                   # up the gap between the J13 terminal and J3
+        "J8": (-6.1, -7.4)}                        # v1.1 r1: over J8's own SIG pin label (was above J7)
 
 # labels that go on the back, under their own connector
 KBACK = set()
@@ -302,6 +303,64 @@ def kor_labels(board, taken, pads, courts):
     return out
 
 
+SILK_EDGE = 0.35     # mm, footprint silk kept this far inside the board edge (line centre + half width)
+
+
+def clip_silk(board):
+    """v1.1: footprint silk lines of the edge-mounted connectors (USB-C, USB-A, barrel jack, terminal
+    blocks) run along or past the board edge; JLC would cut them off anyway.  Clip every footprint
+    silk line to the board outline inset by SILK_EDGE, drop what is left outside.  Clears the
+    silk_edge_clearance warnings without touching the parts."""
+    x0, y0, x1, y1 = 0.0, Y0, W, H
+    n_clip = n_drop = 0
+    for fp in board.GetFootprints():
+        for g in list(fp.GraphicalItems()):
+            if g.GetClass() != "PCB_SHAPE" or g.GetLayer() not in (pcbnew.F_SilkS, pcbnew.B_SilkS):
+                continue
+            m = SILK_EDGE + tomm(g.GetWidth()) / 2
+            r = (x0 + m, y0 + m, x1 - m, y1 - m)
+            if g.GetShape() != pcbnew.SHAPE_T_SEGMENT:
+                b = board_rect(g.GetBoundingBox())
+                if b[0] < r[0] - m or b[1] < r[1] - m or b[2] > r[2] + m or b[3] > r[3] + m:
+                    print(f"  NOTE: {fp.GetReference()} silk {g.GetShapeStr()} crosses the edge (not a line)")
+                continue
+            a = (tomm(g.GetStart().x) - OX, tomm(g.GetStart().y) - OY)
+            e = (tomm(g.GetEnd().x) - OX, tomm(g.GetEnd().y) - OY)
+            c = _clip(a, e, r)
+            if c is None:
+                fp.Remove(g)
+                _KEEP.append(g)
+                n_drop += 1
+            elif c != (a, e):
+                g.SetStart(pcbnew.VECTOR2I(mm(OX + c[0][0]), mm(OY + c[0][1])))
+                g.SetEnd(pcbnew.VECTOR2I(mm(OX + c[1][0]), mm(OY + c[1][1])))
+                n_clip += 1
+    print(f"silk at the board edge: {n_clip} line(s) clipped, {n_drop} removed")
+
+
+def _clip(a, e, r):
+    """Liang-Barsky: segment a-e clipped to rect r; None if outside, or if clipping leaves < 0.05 mm"""
+    dx, dy = e[0] - a[0], e[1] - a[1]
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, a[0] - r[0]), (dx, r[2] - a[0]), (-dy, a[1] - r[1]), (dy, r[3] - a[1])):
+        if abs(p) < 1e-12:
+            if q < 0:
+                return None
+            continue
+        t = q / p
+        if p < 0:
+            t0 = max(t0, t)
+        else:
+            t1 = min(t1, t)
+        if t0 > t1:
+            return None
+    if t0 == 0.0 and t1 == 1.0:
+        return (a, e)
+    if (t1 - t0) * math.hypot(dx, dy) < 0.05:
+        return None
+    return ((a[0] + t0 * dx, a[1] + t0 * dy), (a[0] + t1 * dx, a[1] + t1 * dy))
+
+
 def silk(board):
     """Connector labels, then reference designators placed where they do not overlap
     pads, other parts' courtyards or other text; refs that do not fit stay on F.Fab only."""
@@ -309,7 +368,10 @@ def silk(board):
         if d.GetClass() == "PCB_TEXT" and d.GetLayer() in (pcbnew.F_SilkS, pcbnew.B_SilkS):
             board.Remove(d)
             _KEEP.append(d)      # pcbnew frees a removed item twice if its wrapper dies: keep it
-    taken = []
+    clip_silk(board)
+    # footprint outlines on silk count as taken: no label or reference on a part's own outline
+    taken = [board_rect(g.GetBoundingBox()) for fp in board.GetFootprints() for g in fp.GraphicalItems()
+             if g.GetClass() == "PCB_SHAPE" and g.GetLayer() == pcbnew.F_SilkS]
     pads = [board_rect(p.GetBoundingBox()) for fp in board.GetFootprints() for p in fp.Pads()]
     courts = {fp.GetReference(): board_rect(fp.GetCourtyard(pcbnew.F_CrtYd).BBox())
               for fp in board.GetFootprints() if fp.GetCourtyard(pcbnew.F_CrtYd).OutlineCount()}
