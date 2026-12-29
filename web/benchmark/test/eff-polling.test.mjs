@@ -153,10 +153,10 @@ for (const [label, opts, cmds, hz] of [
   ["click, full-speed 1 kHz", {}, ["DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "CLICKRUN 10 4 600"], 1000],
   ["click, high-speed bInterval 4 (1 kHz) polled every microframe (8 kHz)", { dutSpeed: "high", dutBinterval: 4, dutPeriodUs: 1000 }, ["DUTPOLL FRAME", "CLICKCH b1 gnd sense", "CLICKRUN 10 4 600"], 8000],
   ["click, high-speed 4 kHz", { dutSpeed: "high", dutBinterval: 2, dutPeriodUs: 250 }, ["DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "CLICKRUN 10 4 600"], 4000],
-  ["sensor, high-speed 8 kHz", { dutSpeed: "high", dutBinterval: 1, dutPeriodUs: 125 }, ["DUTPOLL BINTERVAL", "SOLRUN 20 8 600"], 8000],
+  ["sensor, high-speed 8 kHz", { dutSpeed: "high", dutBinterval: 1, dutPeriodUs: 125 }, ["DUTPOLL BINTERVAL", "SOLRUN 40 8 600"], 8000], // 20 %: the 0.11.6 solenoid duty limit
 ]) {
   test(`virtual board latency jitter follows the DUT polling: ${label} -> 실 폴링레이트 ≈ ${hz} Hz`, () => {
-    const res = runMock(opts, cmds, 15000);
+    const res = runMock(opts, cmds, cmds.at(-1).startsWith("SOLRUN") ? 30000 : 15000);
     assert.equal(res.length, cmds.at(-1).startsWith("SOLRUN") ? 600 : 1200);
     const series = cmds.at(-1).startsWith("SOLRUN") ? [res] : [res.filter((r) => r.edge === "press"), res.filter((r) => r.edge === "release")];
     for (const v of series) {

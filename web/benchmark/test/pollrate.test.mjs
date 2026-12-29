@@ -101,9 +101,9 @@ test("POLLRATE and PRD lines (firmware formats)", () => {
 });
 
 test("sensor plan arms POLLRATE before SOLRUN only when asked", () => {
-  assert.deepEqual(P.planSensor({ intervalMs: 300, durationMs: 150, count: 1010, dutPoll: "binterval", pollN: 4000 }).lines, ["DUTPOLL BINTERVAL", "POLLRATE 4000", "SOLRUN 300 150 1010"]);
-  assert.deepEqual(P.planSensor({ intervalMs: 300, durationMs: 150, count: 1010, dutPoll: "binterval", pollN: 0 }).lines, ["DUTPOLL BINTERVAL", "SOLRUN 300 150 1010"]);
-  assert.ok(P.planSensor({ intervalMs: 300, durationMs: 150, count: 10, pollN: 5 }).error);
+  assert.deepEqual(P.planSensor({ intervalMs: 300, durationMs: 50, count: 1010, dutPoll: "binterval", pollN: 4000 }).lines, ["DUTPOLL BINTERVAL", "POLLRATE 4000", "SOLRUN 300 50 1010"]);
+  assert.deepEqual(P.planSensor({ intervalMs: 300, durationMs: 50, count: 1010, dutPoll: "binterval", pollN: 0 }).lines, ["DUTPOLL BINTERVAL", "SOLRUN 300 50 1010"]);
+  assert.ok(P.planSensor({ intervalMs: 300, durationMs: 50, count: 10, pollN: 5 }).error);
 });
 
 test("collector: chunks in any order, completeness checked against n", () => {
@@ -203,8 +203,8 @@ test("virtual board: POLLRATE errors, OFF, STOP discards, 0.11.0 does not know i
 test("virtual board: sensor run streams a burst per push; the dump waits for the end of the run", () => {
   const { lines, send, clock } = rig({ flagRate: 0 });
   send("POLLRATE 4000");
-  send("SOLRUN 40 15 30");
-  clock.advance(30 * 40 + 50);
+  send("SOLRUN 75 15 30");
+  clock.advance(30 * 75 + 50);
   const doneAt = lines.findIndex((l) => l.startsWith("DONE;"));
   assert.ok(doneAt > 0);
   assert.ok(!lines.slice(0, doneAt).some((l) => l.startsWith("PRD;")), "no dump during the run");

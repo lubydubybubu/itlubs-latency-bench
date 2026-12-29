@@ -22,7 +22,7 @@ async function open(page, mockOptions = {}) {
   return errors;
 }
 
-async function connectMock(page, fw = "0.11.5") {
+async function connectMock(page, fw = "0.11.6") {
   await page.check("#useMock");
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
@@ -91,7 +91,7 @@ test("click/key mode: connect, run, stats, histogram, CSV and JSON export", asyn
   const csv = await download(page, "#exportCsv");
   expect(csv.name).toMatch(/^itlubs-h743_click_.+_virtual\.csv$/);
   expect(csv.text).toContain("# device_name,가상 유선 마우스");
-  expect(csv.text).toContain("# firmware,0.11.5");
+  expect(csv.text).toContain("# firmware,0.11.6");
   expect(csv.text).toContain("# virtual_board,yes");
   expect(csv.text).toContain("# hold_ms,15");
   const rows = csvBody(csv.text);
@@ -110,15 +110,15 @@ test("sensor mode: connect, run, latency and MOTION stats, CSV and JSON export",
   await page.fill("#deviceName", "가상 센서 지그");
   await page.click("#tabSensor");
   await expect(page.locator("#sensorForm")).toBeVisible();
-  await expect(page.locator("#solDuration")).toHaveAttribute("max", "498");
-  await page.fill("#solInterval", "40");
+  await expect(page.locator("#solDuration")).toHaveAttribute("max", "100");
+  await page.fill("#solInterval", "90"); // 90 x 20 % = 15 + 3 ms: wait-free (protocol.js solWaitFree)
   await page.fill("#solDuration", "15");
   await page.fill("#solCount", "30");
   await page.click("#startBtn");
   await expect(page.locator("#progressText")).toContainText("30 / 30 회", { timeout: 15_000 });
   await expect(page.locator("#progressText")).toContainText("완료 (DONE)");
   const sent = await page.evaluate(() => window.benchApp.t.board.sent);
-  expect(sent).toContain("SOLRUN 40 15 30");
+  expect(sent).toContain("SOLRUN 90 15 30");
   await expect(page.locator("#sampleRows tr")).toHaveCount(30);
   await expect(page.locator('.stat-card[data-series="latency"] .basis')).toHaveText("기준: MOTION 엣지 (J13)");
   await expect(page.locator('.stat-card[data-series="motion"] tr[data-stat="개수"] td').nth(1)).toHaveText("30");
@@ -149,6 +149,80 @@ test("limits: the page never sends a solenoid or hold time beyond the firmware g
   await expect(page.locator('.alert[data-key="run"]')).toContainText("최대 498 ms");
   const sent = await page.evaluate(() => window.benchApp.t.board.sent);
   expect(sent.filter((l) => /^(SOLRUN|CLICKRUN|CLICKCH|EMOUT|EMRUN)/.test(l))).toEqual([]);
+});
+
+test("solenoid limit (0.11.6): live check with a valid setting, nothing sent over it, board card shows the limit", async ({ page }) => {
+  await open(page);
+  await connectMock(page);
+  await expect(page.locator("#infoSol")).toHaveText("기본 · 1회 최대 100 ms · 듀티 20 %");
+  await page.fill("#deviceName", "x");
+  await page.click("#tabSensor");
+  await expect(page.locator("#solDuration")).toHaveValue("50");
+  await expect(page.locator("#solCheck")).toHaveAttribute("data-warn", "false");
+  await page.selectOption("#stimMode", "fixed");
+  await page.fill("#solInterval", "300");
+  await page.fill("#solDuration", "150");
+  await expect(page.locator("#solCheck")).toHaveAttribute("data-warn", "true");
+  await expect(page.locator("#solCheck")).toContainText("솔레노이드 구동 150 ms가 솔레노이드 한계(1회 최대 100 ms)를 넘습니다");
+  await expect(page.locator("#solCheck")).toContainText("솔레노이드 구동을 60 ms 이하로 줄이기");
+  await page.click("#startBtn");
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("솔레노이드 한계");
+  await page.fill("#solDuration", "80");
+  await expect(page.locator("#solCheck")).toContainText("듀티) 26");
+  await expect(page.locator("#solCheck")).toContainText("간격을 400 ms 이상으로 늘리기");
+  await page.click("#startBtn");
+  // a tighter limit set on the board from a terminal is picked up from STATE and kept
+  await page.evaluate(() => window.benchApp.t.board.write("SOLLIM 50 10\r\n"));
+  await expect(page.locator("#infoSol")).toHaveText("사용자 값 · 1회 최대 50 ms · 듀티 10 %", { timeout: 5000 });
+  await page.fill("#solInterval", "300");
+  await page.fill("#solDuration", "40");
+  await expect(page.locator("#solCheck")).toContainText("듀티) 13");
+  await expect(page.locator("#solCheck")).toContainText("솔레노이드 한계(보드 사용자 값) 10 %");
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent.filter((l) => /^(SOLRUN|EMRUN|EMOUT)/.test(l))).toEqual([]);
+});
+
+test("solenoid credit (PR #32): the default random run is narrowed to a wait-free range; one that could wait is refused in Korean", async ({ page }) => {
+  await open(page);
+  await connectMock(page);
+  await page.fill("#deviceName", "x");
+  await page.click("#tabSensor");
+  // defaults: 300 / 50 ms, 1010 cycles, RAND ±40 % -> 265-335 / 50 ms (mean interval 300 kept)
+  await expect(page.locator("#solInterval")).toHaveValue("300");
+  await expect(page.locator("#solCount")).toHaveValue("1010");
+  await expect(page.locator("#stimSpread")).toHaveValue("40");
+  await expect(page.locator("#solCheck")).toHaveAttribute("data-warn", "false");
+  await expect(page.locator("#solCheck")).toContainText("크레딧 대기가 없도록 무작위 범위를 좁혔습니다: 간격 265–335 ms, 구동 50 ms 고정");
+  await page.click("#startBtn");
+  await expect.poll(() => page.evaluate(() => window.benchApp.t.board.sent.filter((l) => /^(STIM|SOLRUN)/.test(l)))).toEqual(["STIM RAND 265 335 50 50", "SOLRUN 300 50 1010"]);
+  await page.click("#stopBtn");
+  await expect(page.locator("#startBtn")).toBeEnabled({ timeout: 5000 });
+  // A/B with the fixed A block at exactly 20 % (250 / 50): it could wait, so the page refuses it
+  await page.selectOption("#stimMode", "ab");
+  await page.fill("#solInterval", "250");
+  await expect(page.locator("#solCheck")).toHaveAttribute("data-warn", "true");
+  await expect(page.locator("#solCheck")).toContainText("A/B의 고정 블록 50/250 ms는 솔레노이드 듀티 한계 20 %에 너무 가까워");
+  await expect(page.locator("#solCheck")).toContainText("간격을 265 ms 이상으로 늘리기");
+  // fixed timing at 250 / 50 only gets a note
+  await page.selectOption("#stimMode", "fixed");
+  await expect(page.locator("#solCheck")).toHaveAttribute("data-warn", "false");
+  await expect(page.locator("#solCheck")).toContainText("간격을 265 ms 이상으로 하세요");
+});
+
+test("solenoid limit on a 0.11.5 board: the page keeps the default limit itself and says why", async ({ page }) => {
+  await open(page, { fw: "0.11.5" });
+  await connectMock(page, "0.11.5");
+  await expect(page.locator("#infoSol")).toHaveText("펌웨어에 없음 (페이지가 100 ms · 20 %로 막음)");
+  await page.fill("#deviceName", "x");
+  await page.click("#tabSensor");
+  await expect(page.locator("#solCheck")).toContainText("0.11.6 이상으로 올리세요");
+  await page.selectOption("#stimMode", "fixed");
+  await page.fill("#solInterval", "300");
+  await page.fill("#solDuration", "150");
+  await page.click("#startBtn");
+  await expect(page.locator('.alert[data-key="run"]')).toContainText("솔레노이드 한계(1회 최대 100 ms)");
+  const sent = await page.evaluate(() => window.benchApp.t.board.sent);
+  expect(sent.filter((l) => /^SOLRUN/.test(l))).toEqual([]);
 });
 
 test("STOP mid-run waits for STOPPED; partial results still export", async ({ page }) => {
@@ -220,7 +294,7 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("보드 연결됨");
   await expect(page.locator("#infoLink")).toHaveText("Web Serial · CONTROL CDC");
-  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.5 · 지원");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.6 · 지원");
   const serial = await page.evaluate(() => window.__serial);
   expect(serial.filters).toEqual([{ usbVendorId: 0x1209, usbProductId: 0x0001 }]);
   await page.fill("#deviceName", "serial path");
@@ -311,7 +385,7 @@ test("board running while the page is idle: Start blocked until STOPPED and a fr
   await connectMock(page);
   await page.fill("#deviceName", "foreign run");
   await expect(page.locator("#stopBtn")).toBeEnabled();
-  await page.evaluate(() => window.benchApp.t.board.write("SOLRUN 100 50 1000\r\n"));
+  await page.evaluate(() => window.benchApp.t.board.write("SOLRUN 250 50 1000\r\n"));
   await expect(page.locator('.alert[data-key="boardrun"]')).toContainText("보드가 측정 중입니다", { timeout: 5000 });
   await expect(page.locator("#stopBtn")).toBeEnabled();
   await expect(page.locator("#startBtn")).toBeDisabled();
@@ -534,7 +608,7 @@ test("sensor mode records the polling rate while the solenoid moves the sensor (
   await page.fill("#deviceName", "가상 센서 지그");
   await page.click("#tabSensor");
   await expect(page.locator("#solPollrate")).toBeChecked();
-  await page.fill("#solInterval", "40");
+  await page.fill("#solInterval", "90"); // 90 x 20 % = 15 + 3 ms: wait-free (protocol.js solWaitFree)
   await page.fill("#solDuration", "15");
   await page.fill("#solCount", "30");
   await page.click("#startBtn");
@@ -545,8 +619,8 @@ test("sensor mode records the polling rate while the solenoid moves the sensor (
   await expect(panel.locator('tr[data-poll="used"]')).toContainText("멈춘 구간 29개 제외");
   const sent = await page.evaluate(() => window.benchApp.t.board.sent);
   expect(sent.indexOf("POLLRATE 4000")).toBeGreaterThan(-1);
-  expect(sent.indexOf("POLLRATE 4000")).toBeLessThan(sent.indexOf("SOLRUN 40 15 30"));
-  expect(sent.indexOf("POLLRATE OFF")).toBeGreaterThan(sent.indexOf("SOLRUN 40 15 30")); // not full: OFF after DONE
+  expect(sent.indexOf("POLLRATE 4000")).toBeLessThan(sent.indexOf("SOLRUN 90 15 30"));
+  expect(sent.indexOf("POLLRATE OFF")).toBeGreaterThan(sent.indexOf("SOLRUN 90 15 30")); // not full: OFF after DONE
   const json = JSON.parse((await download(page, "#exportJson")).text);
   expect(json.polling.source).toBe("sensor-run");
   expect(json.polling.analysis.ok).toBe(true);
@@ -567,14 +641,14 @@ test("firmware 0.11.0: still accepted, measured polling rate unavailable (declar
   await expect(panel.locator('[data-poll="note"]')).toContainText("디스크립터 선언값 1,000 Hz");
   await page.fill("#deviceName", "구 펌웨어");
   await page.click("#tabSensor");
-  await page.fill("#solInterval", "40");
+  await page.fill("#solInterval", "90"); // 90 x 20 % = 15 + 3 ms: wait-free (protocol.js solWaitFree)
   await page.fill("#solDuration", "15");
   await page.fill("#solCount", "5");
   await page.click("#startBtn");
   await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
   const sent = await page.evaluate(() => window.benchApp.t.board.sent);
   expect(sent.some((l) => l.startsWith("POLLRATE"))).toBe(false);
-  expect(sent).toContain("SOLRUN 40 15 5");
+  expect(sent).toContain("SOLRUN 90 15 5");
   const csv = (await download(page, "#exportCsv")).text;
   const meta = csvMeta(csv);
   expect(meta.poll_measured_hz).toBe("");
@@ -621,7 +695,7 @@ test("reconnect to a 0.11.0 board: the previous polling rate is gone from the pa
   expect(await page.evaluate(() => window.benchApp.poll)).toBeNull();
   await page.fill("#deviceName", "재연결");
   await page.click("#tabSensor");
-  await page.fill("#solInterval", "40");
+  await page.fill("#solInterval", "90"); // 90 x 20 % = 15 + 3 ms: wait-free (protocol.js solWaitFree)
   await page.fill("#solDuration", "15");
   await page.fill("#solCount", "5");
   await page.click("#startBtn");
@@ -642,7 +716,7 @@ test("a fresh stand-alone measurement wins on screen over a sensor run's; the sa
   await connectMock(page);
   await page.fill("#deviceName", "두 번 측정");
   await page.click("#tabSensor");
-  await page.fill("#solInterval", "40");
+  await page.fill("#solInterval", "90"); // 90 x 20 % = 15 + 3 ms: wait-free (protocol.js solWaitFree)
   await page.fill("#solDuration", "15");
   await page.fill("#solCount", "30");
   await page.click("#startBtn");
@@ -713,8 +787,8 @@ test("실 폴링레이트 from the sensor latencies (8 kHz virtual mouse); too f
   await page.fill("#deviceName", "가상 8k 센서");
   await page.click("#tabSensor");
   await page.uncheck("#solPollrate");
-  await page.fill("#solInterval", "20");
-  await page.fill("#solDuration", "8");
+  await page.fill("#solInterval", "40");
+  await page.fill("#solDuration", "5"); // wait-free: 40 x 20 % = 5 + 3 ms
   await page.fill("#solCount", "100");
   await page.click("#startBtn");
   await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
@@ -757,7 +831,7 @@ test("step flow and status bar follow connect, DUT, name, run and results; disab
   await page.fill("#deviceName", "");
   await connectMock(page);
   await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "ok");
-  await expect(page.locator("#chipFw")).toContainText("0.11.5");
+  await expect(page.locator("#chipFw")).toContainText("0.11.6");
   await expect(page.locator("#chipDut")).toHaveAttribute("data-kind", "ok");
   await expect(page.locator("#chipDut")).toContainText("1209:");
   await expect(page.locator("#chipGuard")).toContainText("정상");
@@ -887,7 +961,7 @@ test("Esc stops a board run the page has not seen yet (RUN reply lost), before t
   const r = await page.evaluate(() => {
     const app = window.benchApp;
     const statusBefore = app.t.board.sent.filter((l) => l === "STATUS").length;
-    app.t.board.write("SOLRUN 100 50 1000\r\n");
+    app.t.board.write("SOLRUN 250 50 1000\r\n");
     return { run: !!app.t.board.run, phase: app.phase, boardRun: !!app.boardRun, statusBefore };
   });
   expect(r).toMatchObject({ run: true, phase: "idle", boardRun: false });
@@ -895,7 +969,7 @@ test("Esc stops a board run the page has not seen yet (RUN reply lost), before t
   const after = await page.evaluate(() => {
     const sent = window.benchApp.t.board.sent;
     const stop = sent.lastIndexOf("STOP");
-    return { status: sent.slice(0, stop).filter((l) => l === "STATUS").length, stop, solrun: sent.lastIndexOf("SOLRUN 100 50 1000") };
+    return { status: sent.slice(0, stop).filter((l) => l === "STATUS").length, stop, solrun: sent.lastIndexOf("SOLRUN 250 50 1000") };
   });
   expect(after.status).toBe(r.statusBefore); // no STATUS poll before the STOP: the page still thought it was idle
   expect(after.stop).toBeGreaterThan(after.solrun);
@@ -914,7 +988,7 @@ test("settings are remembered in this browser; 기본값으로 restores the defa
   await page.fill("#clickCount", "500");
   await page.locator("#clickCount").blur();
   await page.click("#tabSensor");
-  await page.fill("#solDuration", "120");
+  await page.fill("#solDuration", "80");
   await page.locator("#solDuration").blur();
   await page.uncheck("#solPollrate");
   await page.fill("#deviceName", "기억할 이름");
@@ -922,7 +996,7 @@ test("settings are remembered in this browser; 기본값으로 restores the defa
   await page.reload();
   await expect(page.locator("#tabSensor")).toHaveAttribute("aria-selected", "true");
   await expect(page.locator("#sensorForm")).toBeVisible();
-  await expect(page.locator("#solDuration")).toHaveValue("120");
+  await expect(page.locator("#solDuration")).toHaveValue("80");
   await expect(page.locator("#solPollrate")).not.toBeChecked();
   await expect(page.locator("#clickTarget")).toHaveValue("b2");
   await expect(page.locator("#clickCount")).toHaveValue("500");
@@ -934,7 +1008,7 @@ test("settings are remembered in this browser; 기본값으로 restores the defa
   await expect(page.locator("#clickCount")).toHaveValue("77");
   await page.click("#resetSettings");
   await expect(page.locator("#clickCount")).toHaveValue("1010");
-  await expect(page.locator("#solDuration")).toHaveValue("150");
+  await expect(page.locator("#solDuration")).toHaveValue("50");
   await expect(page.locator("#deviceName")).toHaveValue("기억할 이름");
   await page.reload();
   await expect(page.locator("#clickCount")).toHaveValue("1010");
@@ -1020,7 +1094,7 @@ test("screenshots of both modes with virtual-board data", async ({ page }) => {
   await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 30_000 });
   await fullShot(page, "click-mode.png");
   await page.click("#tabSensor");
-  await page.fill("#solInterval", "30");
+  await page.fill("#solInterval", "75"); // wait-free: 75 x 20 % = 12 + 3 ms
   await page.fill("#solDuration", "12");
   await page.fill("#solCount", "200");
   await page.click("#startBtn");

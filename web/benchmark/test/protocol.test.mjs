@@ -141,10 +141,12 @@ test("click plan: CLICKCH then CLICKRUN, firmware limits", () => {
   assert.ok(!P.planClick({ target: "b1", wiring: "gnd", onset: "sense", intervalMs: 1000, holdMs: 498, count: 5 }).error);
 });
 
-test("sensor plan: SOLRUN never beyond the 498 ms guard limit", () => {
-  assert.deepEqual(P.planSensor({ intervalMs: 300, durationMs: 150, count: 110 }).lines, ["SOLRUN 300 150 110"]);
-  assert.deepEqual(P.planSensor({ intervalMs: 300, durationMs: 150, count: 110, dutPoll: "frame" }).lines, ["DUTPOLL FRAME", "SOLRUN 300 150 110"]);
-  assert.ok(!P.planSensor({ intervalMs: 1000, durationMs: 498, count: 1 }).error);
+test("sensor plan: SOLRUN within the solenoid limit (0.11.6: 100 ms, 20 %) and never beyond the 498 ms guard limit", () => {
+  assert.deepEqual(P.planSensor({ intervalMs: 300, durationMs: 50, count: 110 }).lines, ["SOLRUN 300 50 110"]);
+  assert.deepEqual(P.planSensor({ intervalMs: 300, durationMs: 50, count: 110, dutPoll: "frame" }).lines, ["DUTPOLL FRAME", "SOLRUN 300 50 110"]);
+  assert.ok(!P.planSensor({ intervalMs: 500, durationMs: 100, count: 1 }).error);
+  assert.match(P.planSensor({ intervalMs: 300, durationMs: 150, count: 110 }).error, /솔레노이드 구동 150 ms가 솔레노이드 한계\(1회 최대 100 ms\)를 넘습니다/);
+  assert.match(P.planSensor({ intervalMs: 1000, durationMs: 498, count: 1 }).error, /1회 최대 100 ms/);
   assert.match(P.planSensor({ intervalMs: 1000, durationMs: 499, count: 1 }).error, /498/);
   assert.ok(P.planSensor({ intervalMs: 1000, durationMs: 500, count: 1 }).error);
   assert.ok(P.planSensor({ intervalMs: 100, durationMs: 100, count: 1 }).error);
@@ -152,9 +154,9 @@ test("sensor plan: SOLRUN never beyond the 498 ms guard limit", () => {
 });
 
 test("send gate: only the page's commands, within firmware limits", () => {
-  for (const ok of ["STATUS", "STOP", "DUTPOLL FRAME", "DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "CLICKCH off", "CLICKRUN 100 40 10", "CLICKRUN 1000 498 1", "SOLRUN 300 150 110", "SOLRUN 1000 498 1"])
+  for (const ok of ["STATUS", "STOP", "DUTPOLL FRAME", "DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "CLICKCH off", "CLICKRUN 100 40 10", "CLICKRUN 1000 498 1", "SOLRUN 300 50 110", "SOLRUN 500 100 1"])
     assert.equal(P.checkCommand(ok), "", ok);
-  for (const bad of ["SOLRUN 1000 499 1", "SOLRUN 1000 600 1", "SOLRUN 100 100 1", "CLICKRUN 1000 500 1", "CLICKRUN 70000 10 1", "EMRUN 300 150 1", "EMOUT FWD", "CLOSE", "OPEN", "PULSE 100", "RPTLOG ON", "STATUS x", "SOLRUN 300 150", "SOLRUN 300 -1 5", "CLICKCH b1 gnd", "STOP\nSOLRUN 1000 900 1", "X".repeat(64)])
+  for (const bad of ["SOLRUN 300 150 110", "SOLRUN 1000 498 1", "SOLRUN 499 100 1", "SOLRUN 1000 499 1", "SOLLIM 50 10", "SOLLIM DEFAULT", "SOLRUN 1000 600 1", "SOLRUN 100 100 1", "CLICKRUN 1000 500 1", "CLICKRUN 70000 10 1", "EMRUN 300 150 1", "EMOUT FWD", "CLOSE", "OPEN", "PULSE 100", "RPTLOG ON", "STATUS x", "SOLRUN 300 150", "SOLRUN 300 -1 5", "CLICKCH b1 gnd", "STOP\nSOLRUN 1000 900 1", "X".repeat(64)])
     assert.notEqual(P.checkCommand(bad), "", bad);
 });
 
@@ -164,4 +166,110 @@ test("onset basis", () => {
   assert.equal(P.basisOf({ mode: "click", onset: "sense" }, "matrix"), "scan");
   assert.equal(P.basisOf({ mode: "click", onset: "act" }, "matrix"), "cmd");
   assert.equal(P.basisOf({ mode: "sensor" }, ""), "motion");
+});
+
+// ------------------------------------------------------------ solenoid limits (firmware 0.11.6, src/ctl.c run_limits)
+test("solenoid limits: STATE sol_* and SOLLIM parsed; 0.11.6 detection; board limits never loosened", () => {
+  const st = P.parseLine("STATE;fw=itlubs-bench-0.11.6;tb_hz=200000000;ctl=3;run=0;drops=0;guard_latched=0;guard_crit_cyc=21;dut=off;closer_lim=switch;closer_max_ms=498;closer_duty_pct=50;closer_waits=0;hb_ms=10000;failsafes=0;failsafe=none;reset=por;sol_lim=custom;sol_max_ms=50;sol_duty_pct=10;sol_waits=3");
+  assert.equal(st.solLim, "custom");
+  assert.equal(st.solMaxMs, 50);
+  assert.equal(st.solDutyPct, 10);
+  assert.equal(st.solWaits, 3);
+  const old = P.parseLine("STATE;fw=itlubs-bench-0.11.5;run=0;closer_lim=switch;reset=por");
+  assert.equal(old.solLim, "");
+  assert.equal(old.solMaxMs, null);
+  assert.deepEqual(P.parseLine("SOLLIM;profile=default;max_ms=100;duty_pct=20"), { type: "sollim", profile: "default", maxMs: 100, dutyPct: 20 });
+  assert.equal(P.hasSolLimits("itlubs-bench-0.11.6"), true);
+  assert.equal(P.hasSolLimits("itlubs-bench-0.11.5"), false);
+  assert.equal(P.hasSolLimits("itlubs-bench-0.12.0"), false);
+  assert.deepEqual(P.SOLENOID, { profile: "default", maxMs: 100, dutyPct: 20 });
+  // unknown board (older firmware, not connected): the default limits, never looser
+  assert.deepEqual(P.solLimits(null), { profile: "default", maxMs: 100, dutyPct: 20 });
+  assert.deepEqual(P.solLimits({ maxMs: 400, dutyPct: 50 }), { profile: "default", maxMs: 100, dutyPct: 20 });
+  assert.deepEqual(P.solLimits({ maxMs: 50, dutyPct: 10 }), { profile: "custom", maxMs: 50, dutyPct: 10 });
+  assert.deepEqual(P.solLimits({ maxMs: 0, dutyPct: 10 }), { profile: "default", maxMs: 100, dutyPct: 20 });
+});
+
+test("solenoid limits: boundaries the firmware refuses are refused before sending, in Korean, with a valid setting", () => {
+  const D = P.SOLENOID;
+  assert.ok(P.solCheck(500, 100, null, D).ok, "exactly 100 ms and exactly 20 %");
+  assert.ok(P.solCheck(300, 60, null, D).ok);
+  assert.ok(P.solCheck(60000, 100, null, D).ok);
+  const hold = P.solCheck(600, 101, null, D);
+  assert.equal(hold.code, "hold");
+  assert.match(hold.error, /솔레노이드 구동 101 ms가 솔레노이드 한계\(1회 최대 100 ms\)를 넘습니다\. TSN0101B 코일 발열과 폴리퓨즈 F3 보호/);
+  const duty = P.solCheck(499, 100, null, D);
+  assert.equal(duty.code, "duty");
+  assert.match(duty.error, /구동 시간\/간격\(듀티\) 20[.,]04 %가 솔레노이드 한계 20 %를 넘습니다/);
+  assert.match(P.solCheck(300, 61, null, D).error, /듀티\) 20[.,]3 %/);
+  // RAND: per-pulse on hold_max, duty on the range mean; a worst cycle that could wait for credit is refused (wait)
+  assert.equal(P.solCheck(500, 80, { mode: "rand", ivMin: 400, ivMax: 600, holdMin: 50, holdMax: 101 }, D).code, "hold");
+  assert.match(P.solCheck(250, 50, { mode: "rand", ivMin: 200, ivMax: 300, holdMin: 40, holdMax: 70 }, D).error, /무작위 범위의 평균 듀티 22 %/);
+  const rnd = P.solCheck(500, 80, { mode: "rand", ivMin: 400, ivMax: 600, holdMin: 60, holdMax: 100 }, D);
+  assert.equal(rnd.code, "wait");
+  assert.match(rnd.error, /가장 짧은 무작위 간격 400 ms에 가장 긴 구동 100 ms가 오면 .*무작위 간격 최소를 515 ms 이상으로/);
+  assert.ok(P.solCheck(500, 80, { mode: "rand", ivMin: 515, ivMax: 600, holdMin: 60, holdMax: 100 }, D).ok, "515 x 20 % = 103 = 100 + 3");
+  assert.equal(P.solCheck(500, 80, { mode: "rand", ivMin: 514, ivMax: 600, holdMin: 60, holdMax: 100 }, D).code, "wait");
+  // AB: the fixed A block must be wait-free too; fixed alone only gets a note
+  assert.equal(P.solCheck(250, 50, { mode: "ab", ivMin: 300, ivMax: 300, holdMin: 50, holdMax: 50, block: 4 }, D).code, "wait");
+  assert.ok(P.solCheck(265, 50, { mode: "ab", ivMin: 265, ivMax: 335, holdMin: 50, holdMax: 50, block: 4 }, D).ok);
+  const fx = P.solCheck(250, 50, null, D);
+  assert.ok(fx.ok);
+  assert.match(fx.notes[0], /간격을 265 ms 이상으로/);
+  assert.deepEqual(P.solCheck(265, 50, null, D).notes, []);
+  // the page's default (300 / 50 ms, ±40 %) is narrowed to a wait-free range with the same means
+  assert.deepEqual(P.stimRanges(300, 50, 40, D), { ivMin: 265, ivMax: 335, holdMin: 50, holdMax: 50, narrowed: true });
+  assert.deepEqual(P.stimRanges(300, 50, 10, D), { ivMin: 270, ivMax: 330, holdMin: 49, holdMax: 51, narrowed: true });
+  assert.deepEqual(P.stimRanges(300, 50, 5, D), { ivMin: 285, ivMax: 315, holdMin: 48, holdMax: 53, narrowed: false });
+  const dp = P.planSensor({ intervalMs: 300, durationMs: 50, count: 1010, sol: D, stim: { mode: "rand", ...P.stimRanges(300, 50, 40, D) }, stimSpread: 40 });
+  assert.ok(!dp.error);
+  assert.equal(dp.lines.at(-2), "STIM RAND 265 335 50 50");
+  assert.match(dp.notes.join(" "), /크레딧 대기가 없도록 무작위 범위를 좁혔습니다: 간격 265–335 ms, 구동 50 ms 고정/);
+  // un-narrowed ±40 % (e.g. an older page or a hand-made range) is refused before sending
+  assert.equal(P.planSensor({ intervalMs: 300, durationMs: 50, count: 1010, sol: D, stim: { mode: "rand", ...P.stimRanges(300, 50, 40) }, stimSpread: 40 }).solError, "wait");
+  // AB: the fixed A block and the random B range both
+  assert.equal(P.solCheck(500, 101, { mode: "ab", ivMin: 500, ivMax: 600, holdMin: 50, holdMax: 60, block: 4 }, D).code, "hold");
+  assert.equal(P.solCheck(500, 50, { mode: "ab", ivMin: 300, ivMax: 300, holdMin: 70, holdMax: 80, block: 4 }, D).code, "duty");
+  // a tighter board (terminal SOLLIM 50 10)
+  const c = P.solLimits({ profile: "custom", maxMs: 50, dutyPct: 10 });
+  assert.match(P.solCheck(500, 60, null, c).error, /솔레노이드 한계\(보드 사용자 값\)\(1회 최대 50 ms\)/);
+  assert.equal(P.solCheck(400, 50, null, c).code, "duty");
+  assert.ok(P.solCheck(500, 50, null, c).ok);
+  // plan: the error and a suggestion that passes
+  const p = P.planSensor({ intervalMs: 300, durationMs: 150, count: 110, sol: D });
+  assert.equal(p.solError, "hold");
+  assert.equal(p.suggest.holdMs, 60);
+  assert.match(p.suggest.text, /솔레노이드 구동을 60 ms 이하로 줄이기/);
+  const q = P.planSensor({ intervalMs: 300, durationMs: 80, count: 110, sol: D });
+  assert.equal(q.solError, "duty");
+  assert.equal(q.suggest.holdMs, 60);
+  assert.equal(q.suggest.intervalMs, 400);
+  assert.ok(!P.planSensor({ intervalMs: q.suggest.intervalMs, durationMs: 80, count: 110, sol: D }).error);
+  const r = P.planSensor({ intervalMs: 500, durationMs: 50, count: 10, sol: c });
+  assert.deepEqual(r.settings.sol, { profile: "custom", maxMs: 50, dutyPct: 10 });
+  assert.match(P.planSensor({ intervalMs: 500, durationMs: 60, count: 10, sol: c }).error, /1회 최대 50 ms/);
+  // random spread suggestion stays valid with its derived ranges
+  assert.equal(P.planSensor({ intervalMs: 300, durationMs: 80, count: 10, sol: D, stim: { mode: "rand", ...P.stimRanges(300, 80, 40, D) }, stimSpread: 40 }).solError, "hold"); // 80 + 40 % = 112 ms
+  const sg = P.planSensor({ intervalMs: 300, durationMs: 80, count: 10, sol: D, stim: { mode: "rand", ...P.stimRanges(300, 80, 20, D) }, stimSpread: 20 });
+  assert.equal(sg.solError, "duty");
+  assert.ok(sg.suggest.holdMs >= 1 && sg.suggest.intervalMs > 300);
+  assert.match(sg.suggest.text, /무작위 범위 ±% 그대로/);
+  assert.ok(!P.planSensor({ intervalMs: 300, durationMs: sg.suggest.holdMs, count: 10, sol: D, stim: { mode: "rand", ...P.stimRanges(300, sg.suggest.holdMs, 20, D) } }).error);
+  assert.ok(!P.planSensor({ intervalMs: sg.suggest.intervalMs, durationMs: 80, count: 10, sol: D, stim: { mode: "rand", ...P.stimRanges(sg.suggest.intervalMs, 80, 20, D) } }).error);
+});
+
+test("solenoid limits: the send gate checks SOLRUN against the run's limits (ctx) or the default as a fixed pattern", () => {
+  assert.equal(P.checkCommand("SOLRUN 500 100 1"), "");
+  assert.match(P.checkCommand("SOLRUN 500 101 1"), /1회 최대 100 ms/);
+  assert.match(P.checkCommand("SOLRUN 499 100 1"), /20 %/);
+  const c = { profile: "custom", maxMs: 50, dutyPct: 10 };
+  assert.match(P.checkCommand("SOLRUN 500 60 1", { sol: c, stim: null }), /1회 최대 50 ms/);
+  assert.equal(P.checkCommand("SOLRUN 500 50 1", { sol: c, stim: null }), "");
+  // RAND: the line's own duration is only the base; the gate checks the armed range like the firmware does
+  const stim = { mode: "rand", ivMin: 520, ivMax: 600, holdMin: 60, holdMax: 100 };
+  assert.equal(P.checkCommand("SOLRUN 450 99 10", { sol: P.SOLENOID, stim }), "");
+  assert.match(P.checkCommand("SOLRUN 450 99 10", { sol: P.SOLENOID, stim: { ...stim, ivMin: 400 } }), /STATE sol_waits/);
+  assert.match(P.checkCommand("SOLRUN 450 99 10", { sol: P.SOLENOID, stim: { ...stim, holdMax: 120 } }), /무작위 구동 최대 120 ms/);
+  // the page never sends SOLLIM or EMOUT
+  for (const bad of ["SOLLIM", "SOLLIM 50 10", "SOLLIM DEFAULT", "EMOUT FWD", "EMOUT OFF"]) assert.notEqual(P.checkCommand(bad), "", bad);
 });

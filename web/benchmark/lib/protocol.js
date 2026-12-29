@@ -4,6 +4,7 @@
  * strings in src/ctl.c, src/main.c, src/usbh.c, src/pollrate.c and src/guard.c, and the expected lines in
  * test/test_ctl.c and test/test_pollrate.c. Nothing here invents a command: the page sends only
  *   STATUS, CLICKCH, CLICKRUN, SOLRUN, DUTPOLL, POLLRATE (0.11.1+), STIM (0.11.3+), CLOSERLIM SWITCH|HALL|<max_ms> <duty_pct> (0.11.5+), STOP
+ * (never SOLLIM: the page reads the board's solenoid limits from STATE and keeps every sensor run inside them)
  * and every one of them passes checkCommand() (firmware limits) before it is written.
  *
  * Classic script (no modules) so the page also works opened from disk: in the browser it sets
@@ -26,6 +27,10 @@
   // Closer limits (CLOSERLIM, per-closure maximum and rolling duty on every closer path), fail-safe stops
   // (ERR;cmd=FAILSAFE;reason=heartbeat|usb|port|dut|guard + STOPPED), the heartbeat and STATE reset= arrived in 0.11.5
   const CLOSER_SINCE_PATCH = 5;
+  // Solenoid limits (SOLLIM, STATE sol_lim / sol_max_ms / sol_duty_pct / sol_waits; per-pulse maximum and rolling duty
+  // on every SOLRUN pulse, ERR;cmd=SOLRUN;reason=hold|duty;max_ms=;duty_pct=) arrived in 0.11.6. Older firmware has no
+  // solenoid limit at all: the page keeps the 0.11.6 default limits for it too (hardware/sensor-jig/README.md 4.1).
+  const SOL_SINCE_PATCH = 6;
 
   // Firmware limits (src/ctl.h, src/ctl.c command()).
   //   CTL_MAX_ON_MS 500: hardware guard (guard.c) cuts every actuator output after 500 ms on.
@@ -35,6 +40,9 @@
   //   4.1 클로저 한계): hold <= max_ms and hold/interval <= duty_pct (RAND: the range mean (hold_min + hold_max) /
   //   (iv_min + iv_max); AB/ABX: both), else ERR;cmd=CLICKRUN;reason=hold|duty. The page checks the same limits
   //   first (closerCheck) and applies the SWITCH limits to older 0.11.x firmware too.
+  //   SOLRUN (0.11.6, src/ctl.c run_limits with the solenoid limits, include/ctl.h CTL_SOL_MAX_MS / CTL_SOL_DUTY_PCT):
+  //   duration <= max_ms (default 100) and duration/interval <= duty_pct (default 20; RAND: the range mean, AB/ABX: both),
+  //   else ERR;cmd=SOLRUN;reason=hold|duty. The page checks the same first (solCheck), for older firmware as well.
   const LIMITS = {
     maxOnMs: 500,
     guardMarginMs: 2,
@@ -57,6 +65,18 @@
   };
   // worst-case physical time a closure takes from the duty credit: hold + guard margin 2 ms + 20 µs cutoff slack
   const CLOSER_WORST_EXTRA_MS = 2.02;
+  // Solenoid default limits (include/ctl.h, 0.11.6): TSN0101B 12 V / 1.2 A (~10 Ω, 14.4 W on), 20 % = 2.9 W mean and
+  // F3 RMS 0.53 A (hold 1.23 A at 40 °C); SOLLIM <max_ms> <duty_pct> (terminal) can only make them tighter.
+  const SOLENOID = { profile: "default", maxMs: 100, dutyPct: 20 };
+  // Wait-free margin (ms) per pulse: the firmware charges the physical on-time, at most the pulse + its 2 ms guard
+  // margin + 20 us cutoff slack (TIM1 cuts it there); 3 ms covers that with ~1 ms to spare. A cycle with
+  // interval x duty >= hold + SOL_WAIT_MARGIN_MS refills at least what it spends, so a run whose shortest random
+  // interval and longest random hold meet it (and the A cycles of A/B) never waits for credit (STATE sol_waits),
+  // whatever order the random cycles come in.
+  const SOL_WAIT_MARGIN_MS = 3;
+  const solWaitFree = (intervalMs, holdMs, dutyPct) => intervalMs * dutyPct >= 100 * (holdMs + SOL_WAIT_MARGIN_MS);
+  // shortest interval that keeps a hold wait-free
+  const solWaitFreeIv = (holdMs, dutyPct) => Math.ceil((100 * (holdMs + SOL_WAIT_MARGIN_MS)) / dutyPct);
   // STATE reset= (main.c reset_cause)
   const RESET_CAUSES = {
     por: "전원 투입 (POR)",
@@ -186,6 +206,10 @@
     const fw = parseFw(raw);
     return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= CLOSER_SINCE_PATCH;
   }
+  function hasSolLimits(raw) {
+    const fw = parseFw(raw);
+    return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= SOL_SINCE_PATCH;
+  }
 
   // RES cycle suffix (0.11.3+): stim=<fixed|rand>;blk=;iv_us=;hold_us=;phase_us=;dt_us= (dt_us -1.000 on the first
   // cycle -> null). Older firmware has none: stim "fixed" and nulls.
@@ -284,6 +308,11 @@
           failsafes: num(f.failsafes),
           failsafe: f.failsafe || "",
           reset: f.reset || "",
+          // 0.11.6+: solenoid limits (older firmware: "" / null)
+          solLim: f.sol_lim || "",
+          solMaxMs: num(f.sol_max_ms),
+          solDutyPct: num(f.sol_duty_pct),
+          solWaits: num(f.sol_waits),
         };
       case "RES": {
         const sample = parseRes(text);
@@ -301,6 +330,9 @@
       case "CLOSERLIM":
         // CLOSERLIM;profile=<switch|hall|custom>;max_ms=;duty_pct= (0.11.5+)
         return { type: "closerlim", profile: f.profile || "", maxMs: num(f.max_ms), dutyPct: num(f.duty_pct) };
+      case "SOLLIM":
+        // SOLLIM;profile=<default|custom>;max_ms=;duty_pct= (0.11.6+)
+        return { type: "sollim", profile: f.profile || "", maxMs: num(f.max_ms), dutyPct: num(f.duty_pct) };
       case "HEARTBEAT":
         return { type: "heartbeat", ms: num(f.ms) };
       case "CLICKCH":
@@ -394,8 +426,11 @@
 
   // pollN: also arm a POLLRATE capture of pollN intervals before SOLRUN (the solenoid moves the sensor, the
   // reports stream). Only for 0.11.1+ (hasPollrate) with a DUT; the page leaves it out otherwise.
+  // p.sol: the solenoid limits the run must meet (solLimits(): the board's, or the 0.11.6 default when unknown);
+  // p.stimSpread: the form's random spread (%), only for the suggested valid setting.
   function planSensor(p) {
     const { intervalMs, durationMs, count, dutPoll, pollN } = p;
+    const sol = solOf(p.sol);
     const L = LIMITS.sensor;
     if (![intervalMs, durationMs, count].every(isInt)) return { error: "간격, 구동 시간, 횟수는 정수로 입력하세요." };
     if (intervalMs < L.minIntervalMs || intervalMs > L.maxIntervalMs) return { error: `간격은 1–${L.maxIntervalMs} ms입니다.` };
@@ -406,26 +441,55 @@
       return { error: `폴링레이트 간격 수는 ${LIMITS.pollrate.min}–${LIMITS.pollrate.max}입니다.` };
     const st = planStim(p.stim, intervalMs, durationMs);
     if (st.error) return { error: st.error };
+    const sc = solCheck(intervalMs, durationMs, st.stim, sol);
+    if (sc.error) {
+      const sg = closerSuggest({ intervalMs, holdMs: durationMs, stim: st.stim, spreadPct: p.stimSpread, closer: sol, code: sc.code, check: solCheck, obj: "솔레노이드 구동을" });
+      return { error: sc.error, suggest: sg, solError: sc.code };
+    }
     const lines = [];
     if (dutPoll) lines.push(`DUTPOLL ${dutPoll === "frame" ? "FRAME" : "BINTERVAL"}`);
     if (pollN) lines.push(`POLLRATE ${pollN}`);
     // DUTPOLL + POLLRATE + STIM + SOLRUN = 4 lines: within the 4-line cmdq even if they were queued at once
     if (st.line) lines.push(st.line);
     lines.push(`SOLRUN ${intervalMs} ${durationMs} ${count}`);
-    return { lines, settings: { mode: "sensor", intervalMs, durationMs, count, dutPoll: dutPoll || "", pollN: pollN || 0, stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs) } };
+    const notes = [...sc.notes];
+    if (p.stim && p.stim.narrowed && st.stim && st.stim.mode !== "fixed")
+      notes.push(`솔레노이드 크레딧 대기가 없도록 무작위 범위를 좁혔습니다: 간격 ${st.stim.ivMin}–${st.stim.ivMax} ms, 구동 ${st.stim.holdMin === st.stim.holdMax ? `${st.stim.holdMin} ms 고정` : `${st.stim.holdMin}–${st.stim.holdMax} ms`} (평균 간격·구동은 그대로, 듀티 한계 ${sol.dutyPct} %에서 가장 짧은 간격이 가장 긴 구동 + ${SOL_WAIT_MARGIN_MS} ms를 채움).`);
+    return { lines, notes, settings: { mode: "sensor", intervalMs, durationMs, count, dutPoll: dutPoll || "", pollN: pollN || 0, stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs), sol } };
   }
 
   // Random ranges from the run's own interval / hold and a spread (%): interval and hold each
   // U[(1 - s) x, (1 + s) x], kept inside the firmware's clamps (hold 1..498, iv_min > hold_max, iv <= 60000), so the
   // board never has to clamp them. -> { ivMin, ivMax, holdMin, holdMax }
-  function stimRanges(intervalMs, holdMs, spreadPct) {
+  // sol (sensor runs, solenoid limits { dutyPct }): the ranges are then narrowed so no random cycle can wait for
+  // solenoid credit (solWaitFree on the shortest interval and the longest hold), keeping the mean interval and the
+  // mean hold: first the hold range shrinks around the hold (down to a fixed hold), then the interval range shrinks
+  // around the interval. A credit wait would stretch a random off gap and distort the very timing the randomization
+  // (and the A/B pattern check) relies on. When even the fixed interval / hold cannot be wait-free the plain ranges
+  // are returned and solCheck refuses them. -> { ivMin, ivMax, holdMin, holdMax, narrowed }
+  function stimRanges(intervalMs, holdMs, spreadPct, sol) {
     const L = LIMITS.stim;
     const s = Math.min(90, Math.max(0, Number(spreadPct) || 0)) / 100;
     const holdMax = Math.min(L.maxHoldMs, Math.max(1, Math.round(holdMs * (1 + s))));
     const holdMin = Math.min(holdMax, Math.max(1, Math.round(holdMs * (1 - s))));
     const ivMax = Math.min(L.maxIntervalMs, Math.max(holdMax + 1, Math.round(intervalMs * (1 + s))));
     const ivMin = Math.min(ivMax, Math.max(holdMax + 1, Math.round(intervalMs * (1 - s))));
-    return { ivMin, ivMax, holdMin, holdMax };
+    if (!sol) return { ivMin, ivMax, holdMin, holdMax };
+    const r = { ivMin, ivMax, holdMin, holdMax, narrowed: false };
+    const duty = solOf(sol).dutyPct;
+    if (solWaitFree(ivMin, holdMax, duty)) return r;
+    if (!solWaitFree(intervalMs, holdMs, duty) || holdMin > holdMs || holdMax < holdMs) return r;
+    const out = { ...r, narrowed: true };
+    // longest hold the shortest interval refills, kept symmetric around the hold
+    const hFit = Math.floor((ivMin * duty) / 100 - SOL_WAIT_MARGIN_MS);
+    if (hFit >= holdMs) {
+      const w = Math.min(holdMax - holdMs, hFit - holdMs);
+      return { ...out, holdMax: holdMs + w, holdMin: Math.max(1, holdMs - w) };
+    }
+    out.holdMin = out.holdMax = holdMs;
+    out.ivMin = Math.max(ivMin, solWaitFreeIv(holdMs, duty));
+    out.ivMax = Math.max(out.ivMin, Math.min(ivMax, 2 * intervalMs - out.ivMin));
+    return out;
   }
 
   // The firmware's clamp (src/stim.c stim_clamp) applied to a range: what the board would arm.
@@ -571,18 +635,19 @@
   // and the shortest interval above it (same hold), each with the random ranges the page would derive (stimRanges with
   // spreadPct). A longer interval only helps the duty (code "duty"); a hold over the maximum needs a shorter hold.
   // -> { holdMs, intervalMs, text } (either value null if there is none)
-  function closerSuggest({ intervalMs, holdMs, stim, spreadPct, closer, code = "duty" }) {
-    const c = closerOf(closer);
+  // check / obj: the same search for the solenoid (solCheck, "솔레노이드 구동을").
+  function closerSuggest({ intervalMs, holdMs, stim, spreadPct, closer, code = "duty", check = closerCheck, obj = "누름 유지를" }) {
+    const c = check === solCheck ? solOf(closer) : closerOf(closer);
     const mode = !stim ? null : stim.mode;
     const rangesOf = (iv, h) => {
       if (!mode || mode === "fixed") return stim;
       if (!(spreadPct >= 0)) return null;
-      return { ...stim, ...stimRanges(iv, h, spreadPct) };
+      return { ...stim, ...stimRanges(iv, h, spreadPct, check === solCheck ? c : undefined) };
     };
     const ok = (iv, h) => {
       const st = rangesOf(iv, h);
       if (mode && mode !== "fixed" && !st) return false;
-      return h >= 1 && h < iv && !closerCheck(iv, h, st, c).error && (!st || mode === "fixed" || !planStim(st, iv, h).error);
+      return h >= 1 && h < iv && !check(iv, h, st, c).error && (!st || mode === "fixed" || !planStim(st, iv, h).error);
     };
     let hold = null;
     for (let h = Math.min(holdMs - 1, c.maxMs); h >= 1; h--)
@@ -591,23 +656,85 @@
         break;
       }
     let iv = null;
-    if (code === "duty" && holdMs <= c.maxMs)
+    if ((code === "duty" || code === "wait") && holdMs <= c.maxMs)
       for (let i = intervalMs + 1; i <= LIMITS.click.maxIntervalMs; i++)
         if (ok(i, holdMs)) {
           iv = i;
           break;
         }
     const parts = [];
-    if (hold !== null) parts.push(`누름 유지를 ${hold} ms 이하로 줄이기`);
+    if (hold !== null) parts.push(`${obj} ${hold} ms 이하로 줄이기`);
     if (iv !== null) parts.push(`간격을 ${iv} ms 이상으로 늘리기`);
-    const text = parts.length ? `→ 가능한 설정: ${parts.join(" 또는 ")}${mode && mode !== "fixed" ? " (무작위 범위 ±% 그대로)" : ""}.` : "→ 누름 유지를 줄이거나 간격을 늘리세요.";
+    const text = parts.length ? `→ 가능한 설정: ${parts.join(" 또는 ")}${mode && mode !== "fixed" ? " (무작위 범위 ±% 그대로)" : ""}.` : `→ ${obj} 줄이거나 간격을 늘리세요.`;
     return { holdMs: hold, intervalMs: iv, text };
+  }
+
+  // ------------------------------------------------------------ solenoid limits (firmware 0.11.6+, src/ctl.c)
+  // { profile, maxMs, dutyPct } never looser than the default (the firmware accepts only tighter SOLLIM values)
+  function solOf(c) {
+    if (!c || !(c.maxMs >= 1) || !(c.dutyPct >= 1)) return { ...SOLENOID };
+    const maxMs = Math.min(c.maxMs, SOLENOID.maxMs), dutyPct = Math.min(c.dutyPct, SOLENOID.dutyPct);
+    return { profile: maxMs === SOLENOID.maxMs && dutyPct === SOLENOID.dutyPct ? "default" : "custom", maxMs, dutyPct };
+  }
+  // The limits a sensor run will meet: the board's active ones (STATE sol_*, null when unknown or older firmware)
+  // or the default, whichever is tighter.
+  const solLimits = (board) => solOf(board);
+  const SOL_WHY = "TSN0101B 코일 발열과 폴리퓨즈 F3 보호";
+  // a duty above lim, shown with as many decimals (1..3, rounded down) as it takes to look above it (20.04 %, not 20 %)
+  function pctAbove(x, lim) {
+    for (const d of [1, 2, 3]) {
+      const v = Math.floor(x * 10 ** d) / 10 ** d;
+      if (v > lim) return v.toLocaleString("ko-KR", { maximumFractionDigits: d });
+    }
+    return `${lim} 초과`;
+  }
+  // The firmware's SOLRUN check (src/ctl.c run_limits with the solenoid limits), same rules as closerCheck:
+  //   per pulse: fixed / A duration <= max_ms, random hold_max <= max_ms                     -> reason=hold
+  //   duty:      fixed / A duration * 100 <= duty * interval, random range mean               -> reason=duty
+  // -> { ok, notes } | { error, code, notes }. notes: a random cycle above the duty that the board delays (STATE sol_waits).
+  function solCheck(intervalMs, durationMs, stim, lim) {
+    const c = solOf(lim);
+    const mode = !stim ? "fixed" : stim.mode;
+    const fixedPart = mode === "fixed" || mode === "ab" || mode === "abx";
+    const randPart = mode === "rand" || mode === "ab" || mode === "abx";
+    const notes = [];
+    const lname = `솔레노이드 한계${c.profile === "custom" ? "(보드 사용자 값)" : ""}`;
+    if (fixedPart && durationMs > c.maxMs)
+      return { error: `솔레노이드 구동 ${durationMs} ms가 ${lname}(1회 최대 ${c.maxMs} ms)를 넘습니다${mode === "fixed" ? "" : " (A/B의 고정 블록)"}. ${SOL_WHY}를 위한 펌웨어 한계입니다.`, code: "hold", notes };
+    if (randPart && stim.holdMax > c.maxMs)
+      return { error: `무작위 구동 최대 ${stim.holdMax} ms가 ${lname}(1회 최대 ${c.maxMs} ms)를 넘습니다. ${SOL_WHY}를 위한 펌웨어 한계입니다.`, code: "hold", notes };
+    if (fixedPart && durationMs * 100 > c.dutyPct * intervalMs)
+      return { error: `구동 시간/간격(듀티) ${pctAbove((100 * durationMs) / intervalMs, c.dutyPct)} %가 ${lname} ${c.dutyPct} %를 넘습니다. ${SOL_WHY}를 위한 펌웨어 한계입니다.`, code: "duty", notes };
+    if (randPart && (stim.holdMin + stim.holdMax) * 100 > c.dutyPct * (stim.ivMin + stim.ivMax))
+      return {
+        error: `무작위 범위의 평균 듀티 ${pctAbove((100 * (stim.holdMin + stim.holdMax)) / (stim.ivMin + stim.ivMax), c.dutyPct)} % (구동 ${stim.holdMin}–${stim.holdMax} ms / 간격 ${stim.ivMin}–${stim.ivMax} ms)가 ${lname} ${c.dutyPct} %를 넘습니다. ${SOL_WHY}를 위한 펌웨어 한계입니다.`,
+        code: "duty",
+        notes,
+      };
+    // wait-free (SOL_WAIT_MARGIN_MS): a credit wait stretches an off gap, which breaks a random / A-B schedule (the
+    // pattern check compares exactly those timings), so random runs must not be able to wait at all
+    if (mode !== "fixed" && fixedPart && !solWaitFree(intervalMs, durationMs, c.dutyPct))
+      return {
+        error: `A/B의 고정 블록 ${durationMs}/${intervalMs} ms는 솔레노이드 듀티 한계 ${c.dutyPct} %에 너무 가까워(펄스마다 여유 ${SOL_WAIT_MARGIN_MS} ms 포함), 보드가 펄스를 늦춰 A/B 타이밍이 바뀔 수 있습니다 (STATE sol_waits). 간격을 ${solWaitFreeIv(durationMs, c.dutyPct)} ms 이상으로 늘리거나 구동 시간을 줄이세요.`,
+        code: "wait",
+        notes,
+      };
+    if (randPart && !solWaitFree(stim.ivMin, stim.holdMax, c.dutyPct))
+      return {
+        error: `가장 짧은 무작위 간격 ${stim.ivMin} ms에 가장 긴 구동 ${stim.holdMax} ms가 오면 솔레노이드 듀티 한계 ${c.dutyPct} %의 크레딧이 모자라, 보드가 펄스를 늦춰 무작위 타이밍이 바뀔 수 있습니다 (STATE sol_waits). 무작위 간격 최소를 ${solWaitFreeIv(stim.holdMax, c.dutyPct)} ms 이상으로 하거나(구동 ${stim.holdMax} ms 기준, 펄스마다 여유 ${SOL_WAIT_MARGIN_MS} ms 포함) 무작위 범위(±%)를 줄이세요.`,
+        code: "wait",
+        notes,
+      };
+    if (mode === "fixed" && !solWaitFree(intervalMs, durationMs, c.dutyPct))
+      notes.push(`구동 ${durationMs}/${intervalMs} ms는 듀티 한계 ${c.dutyPct} %에 가까워, 펄스가 조금이라도 늦게 꺼지면 보드가 다음 펄스를 늦출 수 있습니다 (STATE sol_waits). 고정 간격이 그대로 지켜져야 하면 간격을 ${solWaitFreeIv(durationMs, c.dutyPct)} ms 이상으로 하세요.`);
+    return { ok: true, notes };
   }
 
   // Last gate before a line goes to the board: only the commands this page uses, within firmware limits.
   // Returns "" when the line may be sent, else the reason. EMOUT, CLOSE, OPEN, PULSE, RPTLOG are never sent.
   // ctx (optional): { closer, stim } of the run being started: CLICKRUN is then also checked against those closer
-  // limits (closerCheck); without it, against the SWITCH per-closure maximum only.
+  // limits (closerCheck); without it, against the SWITCH per-closure maximum only. { sol, stim }: SOLRUN against those
+  // solenoid limits (solCheck); without it, against the default limits as a fixed pattern.
   function checkCommand(line, ctx = {}) {
     const s = String(line);
     if (s.length > LIMITS.lineMax) return "명령이 너무 깁니다";
@@ -655,7 +782,8 @@
         if (ints.length !== 3 || !ints.every(isInt)) return "SOLRUN 인자 오류";
         if (du < 1 || du >= iv || iv > LIMITS.sensor.maxIntervalMs || n < 1 || n > LIMITS.sensor.maxCount) return "SOLRUN 범위 오류";
         if (du > LIMITS.sensor.maxDurationMs) return `솔레노이드 ${du} ms > ${LIMITS.sensor.maxDurationMs} ms`;
-        return "";
+        const sc = solCheck(iv, du, ctx.stim === undefined ? null : ctx.stim, solOf(ctx.sol));
+        return sc.error || "";
       }
       default:
         return `이 페이지는 ${cmd} 명령을 보내지 않습니다`;
@@ -703,5 +831,5 @@
     motion: "MOTION 엣지 (J13)",
   };
 
-  return { FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
+  return { FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
 });

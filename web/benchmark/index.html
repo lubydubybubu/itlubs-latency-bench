@@ -59,6 +59,7 @@
           <div><dt>타이머</dt><dd id="infoTb">—</dd></div>
           <div><dt>안전 가드</dt><dd id="infoGuard">—</dd></div>
           <div><dt>클로저 한계</dt><dd id="infoCloser">—</dd></div>
+          <div><dt>솔레노이드 한계</dt><dd id="infoSol">—</dd></div>
           <div><dt>하트비트</dt><dd id="infoHb">—</dd></div>
           <div><dt>리셋 원인</dt><dd id="infoReset">—</dd></div>
         </dl>
@@ -158,8 +159,8 @@
         <div class="grid">
           <div class="field"><label for="solInterval">간격 (ms)</label>
             <input id="solInterval" type="number" min="2" max="60000" value="300"></div>
-          <div class="field"><label for="solDuration">솔레노이드 구동 (ms, 최대 498)</label>
-            <input id="solDuration" type="number" min="1" max="498" value="150"></div>
+          <div class="field"><label for="solDuration">솔레노이드 구동 (ms, 최대 100)</label>
+            <input id="solDuration" type="number" min="1" max="100" value="50"></div>
           <div class="field"><label for="solCount">횟수</label>
             <input id="solCount" type="number" min="1" max="100000" value="1010"></div>
           <div class="field"><label for="solPoll">DUT 폴링</label>
@@ -169,6 +170,7 @@
             </select></div>
         </div>
         <label class="toggle"><input type="checkbox" id="solPollrate" checked> 측정 중 리포트 간격도 기록 (솔레노이드가 움직인 구간의 리포트 간격, 펌웨어 0.11.1 이상)</label>
+        <p class="hint closer-check" id="solCheck" aria-live="polite"></p>
         <p class="hint est" id="solEst"></p>
       </div>
 

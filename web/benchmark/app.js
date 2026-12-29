@@ -72,7 +72,7 @@
     statusTimer: null, // BenchHeartbeat clock (main-thread interval + worker) while connected
     lastTx: 0, // performance.now() of the last line written to the board
     lastStatus: 0, // ... of the last STATUS
-    runCtx: null, // { closer, stim } of the run being started: the CLICKRUN send gate checks it again
+    runCtx: null, // { closer, stim } / { sol, stim } of the run being started: the CLICKRUN / SOLRUN send gate checks it again
     closerBusy: false, // a CLOSERLIM from the closer mode control is on its way
     stopTimer: null,
     log: [],
@@ -195,7 +195,7 @@
   // every line to the board goes through here: firmware limits are checked again right before writing
   // tok (STATUS only): the token the reply's STATE carries (m.tok), for a wait on the reply to this very STATUS
   async function send(line, tok = null) {
-    const why = P.checkCommand(line, line.startsWith("CLICKRUN ") && app.runCtx ? app.runCtx : {});
+    const why = P.checkCommand(line, (line.startsWith("CLICKRUN ") || line.startsWith("SOLRUN ")) && app.runCtx ? app.runCtx : {});
     if (why) throw new Error(`보내지 않음: ${line} (${why})`);
     if (!app.t) throw new Error("보드가 연결되어 있지 않습니다.");
     logLine(`> ${line}`);
@@ -607,6 +607,8 @@
         alert("closer", "info", "보드가 홀 센서 한계(CLOSERLIM HALL: 1회 최대 20 ms, 듀티 10 %)로 설정되어 있어 ‘클로저 모드’를 홀 센서 출력으로 맞췄습니다.");
       }
     } else b.closer = null;
+    // 0.11.6+: the solenoid limits the board enforces (null: older firmware, the page keeps the default itself)
+    b.sol = m.solLim && m.solMaxMs && m.solDutyPct ? { profile: m.solLim, maxMs: m.solMaxMs, dutyPct: m.solDutyPct, waits: m.solWaits } : null;
     b.hbMs = m.hbMs;
     retuneHeartbeat();
     b.failsafes = m.failsafes;
@@ -645,6 +647,10 @@
     if (!closerFw() || !app.board.closer) return "";
     return P.closerPlan($("closerMode").value, app.board.closer).cmd;
   }
+  // ------------------------------------------------------------ solenoid limits (firmware 0.11.6: per pulse, rolling duty)
+  const solFw = () => !!app.board.fw && P.hasSolLimits(app.board.fw);
+  // the limits a sensor run started now must meet: the board's (0.11.6+), or the default for older / unknown firmware
+  const solFor = () => P.solLimits(solFw() ? app.board.sol : null);
   // custom limits this page set itself (closerPlan), so choosing 일반 스위치 again may return them to SWITCH
   let closerSetByPage = null;
   const sameLimits = (a, b) => !!a && !!b && a.maxMs === b.maxMs && a.dutyPct === b.dutyPct;
@@ -742,7 +748,8 @@
     if (!Number.isInteger(spread) || spread < 5 || spread > 90) return { error: "무작위 범위는 5–90 %입니다." };
     const seed = P.parseSeed($("stimSeed").value);
     if (Number.isNaN(seed)) return { error: "seed는 0–0xffffffff (10진수 또는 0x16진수)입니다." };
-    const r = P.stimRanges(intervalMs, holdMs, spread);
+    // sensor runs: ranges narrowed so no random cycle can wait for solenoid credit (protocol.js stimRanges)
+    const r = P.stimRanges(intervalMs, holdMs, spread, mode === "sensor" ? solFor() : undefined);
     return { mode: kind, ...r, block: kind === "ab" ? Number($("stimBlock").value) : null, seed };
   }
 
@@ -751,7 +758,7 @@
     const stim = formStim();
     if (stim && stim.error) return { error: stim.error };
     if (app.mode === "sensor")
-      return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value, pollN: sensorPollN(), stim });
+      return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value, pollN: sensorPollN(), stim, stimSpread: Number($("stimSpread").value), sol: solFor() });
     let target = $("clickTarget").value;
     if (target === "k") target = `k${$("clickKey").value.trim()}`;
     if ($("closerMode").value === "hall" && app.board.fw && !closerFw())
@@ -817,6 +824,7 @@
 
   // click mode: the closer limits checked live under the settings (same check as at start), with a valid setting
   function renderCloserCheck() {
+    renderSolCheck();
     const el = $("closerCheck");
     renderCloser();
     if (app.mode !== "click") return void ((el.textContent = ""), (el.dataset.warn = "false"));
@@ -824,6 +832,17 @@
     const closerProblem = plan.error && (plan.closerError || /클로저 한계|CLOSERLIM/.test(plan.error));
     el.dataset.warn = String(!!closerProblem);
     el.textContent = closerProblem ? `${plan.error}${plan.suggest ? ` ${plan.suggest.text}` : ""}` : plan.notes && plan.notes.length ? plan.notes.join(" ") : "";
+  }
+
+  // sensor mode: the solenoid limits checked live under the settings (same check as at start), with a valid setting
+  function renderSolCheck() {
+    const el = $("solCheck");
+    if (app.mode !== "sensor") return void ((el.textContent = ""), (el.dataset.warn = "false"));
+    const plan = formSettings();
+    const problem = !!(plan.error && plan.solError);
+    const old = app.board.fw && !solFw() ? `펌웨어 ${P.parseFw(app.board.fw).version}에는 솔레노이드 한계가 없어 페이지가 기본 한계(1회 ${P.SOLENOID.maxMs} ms · 듀티 ${P.SOLENOID.dutyPct} %)를 대신 지킵니다. 0.11.6 이상으로 올리세요.` : "";
+    el.dataset.warn = String(problem);
+    el.textContent = problem ? `${plan.error}${plan.suggest ? ` ${plan.suggest.text}` : ""}` : [...(plan.notes || []), old].filter(Boolean).join(" ");
   }
 
   function startBlockedReason() {
@@ -899,6 +918,12 @@
       const verifyAt = lines.length >= 2 && lines[lines.length - 2].startsWith("STIM ") ? lines.length - 2 : lines.length - 1;
       const verify = async () => {
         if (!(await checkBoard(`${runCmd} 전 확인`))) return false;
+        if (plan.settings.mode === "sensor" && solFw()) {
+          // a tighter SOLLIM (terminal) since the plan was made: the board would refuse the run (reason=hold|duty)
+          if (!app.board.sol) throw new Error(`${runCmd} 전 확인: STATUS에 보드 솔레노이드 한계가 없습니다`);
+          const sc = P.solCheck(plan.settings.intervalMs, plan.settings.durationMs, plan.settings.stim, app.board.sol);
+          if (sc.error) throw new Error(`보드 솔레노이드 한계가 바뀌었습니다 (1회 최대 ${app.board.sol.maxMs} ms · 듀티 ${app.board.sol.dutyPct} %): ${sc.error}`);
+        }
         if (closerRun && closerFw() && !P.closerSatisfies(app.board.closer, plan.settings.closer)) {
           const b = app.board.closer;
           throw new Error(`보드 클로저 한계가 바뀌었습니다 (${P.closerName(b)} ${b.maxMs} ms / ${b.dutyPct} %, 필요 ${plan.settings.closer.maxMs} ms / ${plan.settings.closer.dutyPct} % 이하). 보드가 리셋되었을 수 있습니다`);
@@ -934,7 +959,7 @@
       const runLine = lines[lines.length - 1];
       if (!alive()) return;
       if (verifyAt === lines.length - 1 && !(await verify())) return;
-      app.runCtx = plan.settings.closer ? { closer: plan.settings.closer, stim: plan.settings.stim } : null;
+      app.runCtx = plan.settings.closer ? { closer: plan.settings.closer, stim: plan.settings.stim } : plan.settings.sol ? { sol: plan.settings.sol, stim: plan.settings.stim } : null;
       alert("closer", plan.notes && plan.notes.length ? "info" : "", (plan.notes || []).join(" "));
       app.session = {
         page: PAGE,
@@ -961,6 +986,10 @@
       if (!alive()) return;
       if (reply.type === "err") {
         // the page checks the same limits first, so this means the board's limits changed under it (terminal, reset)
+        if (runCmd === "SOLRUN" && (reply.reason === "hold" || reply.reason === "duty"))
+          throw new Error(`${runLine} → 보드가 솔레노이드 한계로 거부했습니다 (reason=${reply.reason}${reply.fields.max_ms ? `, 1회 최대 ${reply.fields.max_ms} ms, 듀티 ${reply.fields.duty_pct} %` : ""}). 보드 한계가 바뀌었을 수 있습니다: 보드 정보의 ‘솔레노이드 한계’를 보고 구동 시간이나 간격을 맞추세요`);
+        if (runCmd === "SOLRUN" && reply.reason === "em_on")
+          throw new Error(`${runLine} → 보드가 거부했습니다 (reason=em_on): EM OUT이 켜져 있습니다. 솔레노이드와 EM OUT은 같은 하드웨어 타이머를 써서 함께 구동할 수 없습니다. 터미널에서 \`EMOUT OFF\`를 보내거나 EM OUT의 500 ms 차단이 끝난 뒤 다시 시작하세요`);
         if (runCmd === "CLICKRUN" && (reply.reason === "hold" || reply.reason === "duty"))
           throw new Error(`${runLine} → 보드가 클로저 한계로 거부했습니다 (reason=${reply.reason}${reply.fields.duty_pct ? `, 듀티 ${reply.fields.duty_pct} %, 1회 최대 ${reply.fields.max_ms} ms` : ""}). 보드 한계가 바뀌었을 수 있습니다: 보드 정보의 ‘클로저 한계’를 보고 설정을 맞추세요`);
         throw new Error(`${runLine} → ERR ${reply.reason}`);
@@ -1294,6 +1323,8 @@
     const old = on && b.fw && !v5 ? `없음 (펌웨어 ${P.parseFw(b.fw).version}, 0.11.5부터)` : "—";
     const c = b.closer;
     $("infoCloser").textContent = v5 && c ? `${P.CLOSER_NAME[c.profile] || c.profile} · 1회 최대 ${c.maxMs} ms · 듀티 ${c.dutyPct} %${c.waits ? ` · 듀티로 늦춘 닫힘 ${c.waits}회` : ""}` : on && b.fw && !v5 ? "펌웨어에 없음 (페이지가 498 ms · 50 %로 막음)" : "—";
+    const s6 = on && solFw(), sl = b.sol;
+    $("infoSol").textContent = s6 && sl ? `${sl.profile === "custom" ? "사용자 값" : "기본"} · 1회 최대 ${sl.maxMs} ms · 듀티 ${sl.dutyPct} %${sl.waits ? ` · 듀티로 늦춘 구동 ${sl.waits}회` : ""}` : on && b.fw && !s6 ? `펌웨어에 없음 (페이지가 ${P.SOLENOID.maxMs} ms · ${P.SOLENOID.dutyPct} %로 막음)` : "—";
     const hbKind = app.statusTimer ? (app.statusTimer.kind === "worker" ? "백그라운드에서도 유지 (워커)" : `탭이 앞에 있을 때만 확실 (${fromDisk() ? "파일로 열림" : "백그라운드 클록(워커) 사용 불가"})`) : "";
     const fs = b.failsafes ? ` · 안전 정지 ${b.failsafes}회 (마지막: ${b.failsafe && b.failsafe !== "none" ? b.failsafe : "?"})` : v5 ? " · 안전 정지 없음" : "";
     $("infoHb").textContent = v5 && b.hbMs ? `${b.hbMs / 1000} s 안에 PC 신호 필요 · 페이지가 ${hbPeriod() / 1000} s마다 STATUS${hbKind ? `, ${hbKind}` : ""}${fs}` : old;

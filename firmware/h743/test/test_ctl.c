@@ -21,7 +21,7 @@
  * level in test_guard.c.)
  *
  *   ./test_ctl                 all cases
- *   ./test_ctl legacy|astra|sweep|guard|dut|drain|click|state|stim|closer|failsafe|fuzz|iwdg   one group */
+ *   ./test_ctl legacy|astra|sweep|guard|dut|drain|click|state|stim|closer|failsafe|sol|fuzz|iwdg   one group */
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -118,8 +118,25 @@ int closer_state;
 static void closer_off(uint64_t t);
 static int any_pin(void) { return pin_sol || pin_em1 || pin_em2 || pin_marker || closer_state; }
 
+/* every solenoid pulse and every EM OUT coil drive (IN1 or IN2 high), pin
+ * on to pin off: the 0.11.6 limiter's duty bound is checked on these */
+#define PT_MAX 4096
+struct ptrace {
+    uint64_t on[PT_MAX], off[PT_MAX];
+    int n, is_on;
+};
+static struct ptrace tr_sol, tr_em;
+static void pt_edge(struct ptrace *p, int v, uint64_t t)
+{
+    if (v && !p->is_on && p->n < PT_MAX) p->on[p->n] = t;
+    if (!v && p->is_on && p->n < PT_MAX) p->off[p->n++] = t;
+    p->is_on = v;
+}
+
 static void pin_set(int i, int v, uint64_t t)
 {
+    if (i == P_SOL) pt_edge(&tr_sol, v, t);
+    if (i == P_EM1 || i == P_EM2) pt_edge(&tr_em, v || (i == P_EM1 ? pin_em2 : pin_em1), t);
     if (v && !*pins[i]) {
 #ifndef FAKE_NO_MAXON
         if (guard_hw && (!any_pin() || !guard_maxon_at)) guard_maxon_at = t + ms_to_ticks(CTL_MAX_ON_MS);
@@ -328,6 +345,21 @@ static void reset(void)
     rx_last = '\n';
     sol_off_write = 0;
     ctl_reset(); /* again, now that the fake clock and guard are reset */
+    memset(&tr_sol, 0, sizeof tr_sol);
+    memset(&tr_em, 0, sizeof tr_em);
+    /* The groups written before 0.11.6 exercise STOP ordering, the pulse
+     * timing and the hardware guard with pulses up to 498 ms at up to
+     * 498/499 duty, which the solenoid limit now refuses: they run with the
+     * limiter at 498 ms / 100 % (it never binds there: refill = elapsed time).
+     * reset_prod() keeps the production limits (groups sol, fuzz). */
+    ctl_test_limits(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS, 100, 100);
+}
+
+/* reset() with the production limits (solenoid 100 ms / 20 %, EM OUT 20 %) */
+static void reset_prod(void)
+{
+    reset();
+    ctl_reset();
 }
 
 static void drain(void)
@@ -472,12 +504,19 @@ static int legacy(void)
     check_stopped("restart then stop");
     n++;
 
-    /* 5. STOP drives EM OUT off too, whatever the state flags say. */
+    /* 5. STOP drives EM OUT off too, whatever the state flags say. Since
+     * 0.11.6 a SOLRUN is refused while EM OUT is driven (shared TIM1). */
     reset();
     feed("EMOUT FWD\r\n");
     loop_pass();
     assert(pin_em1 == 1 && pin_em2 == 0);
-    run_until_solenoid_on();
+    feed("SOLRUN 300 50 110\r\n");
+    loop_pass();
+    if (ctl_run_active() || pin_sol || !strstr(log_buf, "ERR;cmd=SOLRUN;reason=em_on|")) {
+        fprintf(stderr, "FAIL em + solenoid: SOLRUN with EM on: %s\n", log_buf);
+        exit(1);
+    }
+    assert(pin_em1 == 1);
     feed("STOP\r\n");
     drain();
     check_stopped("em + solenoid");
@@ -776,15 +815,15 @@ static int guard_cases(void)
 
     /* max-on independent of the pulse cutoff: cutoff never armed */
     reset();
-    feed("SOLRUN 900 495 1\r\nEMOUT REV\r\n");
-    loop_pass();
+    feed("EMOUT REV\r\n");
     loop_pass();
     guard_cut_at = 0; /* pulse cutoff lost */
     advance_ms(5000);
     if (any_pin() || max_on[P_EM2] != ms_to_ticks(CTL_MAX_ON_MS)) fail("guard max-on", "em on %.3f ms, still on=%d", tms(max_on[P_EM2]), pin_em2);
     n++;
 
-    /* a held output does not re-arm max-on: SOL pulses while EM is held */
+    /* a held output does not re-arm max-on; since 0.11.6 a SOLRUN while EM
+     * is held is refused (em_on) and never pulses SOL */
     reset();
     feed("EMOUT FWD\r\nSOLRUN 100 50 10\r\n");
     loop_pass();
@@ -793,7 +832,8 @@ static int guard_cases(void)
         advance_ms(1);
         loop_pass();
     }
-    if (max_on[P_EM1] > ms_to_ticks(CTL_MAX_ON_MS) || on_over) fail("guard no re-arm", "em on %.3f ms", tms(max_on[P_EM1]));
+    if (max_on[P_EM1] > ms_to_ticks(CTL_MAX_ON_MS) || on_over || max_on[P_SOL])
+        fail("guard no re-arm", "em on %.3f ms, sol on %.3f ms", tms(max_on[P_EM1]), tms(max_on[P_SOL]));
     n++;
 
     /* argument limit: a pulse may not need more than max-on */
@@ -1446,7 +1486,8 @@ static int state_cases(void)
         .rpt_max_cyc = 4294967295ul, .rptlog_skipped = 4294967295ul, .tx_refused = 4294967295ul,
         .closer_lim = "custom", .closer_max_ms = 4294967295ul, .closer_duty_pct = 4294967295ul,
         .closer_waits = 4294967295ul, .hb_ms = 4294967295ul, .failsafes = 4294967295ul, .failsafe = "heartbeat",
-        .reset = "other",
+        .reset = "other", .sol_lim = "default", .sol_max_ms = 4294967295ul, .sol_duty_pct = 4294967295ul,
+        .sol_waits = 4294967295ul,
     };
     char line[CTL_LINE_MAX + 1];
     int len = ctl_format_state(line, sizeof line, &st);
@@ -1455,10 +1496,11 @@ static int state_cases(void)
         exit(1);
     }
     out("%s", line);
-    /* the 0.11.4 fields unchanged, then the 0.11.5 safety fields */
+    /* the 0.11.4 fields unchanged, then the 0.11.5 safety fields, then the 0.11.6 solenoid limits */
     static const char tail[] = ";rptlog_skipped=4294967295;tx_refused=4294967295;closer_lim=custom;closer_max_ms=4294967295;"
                                "closer_duty_pct=4294967295;closer_waits=4294967295;hb_ms=4294967295;failsafes=4294967295;"
-                               "failsafe=heartbeat;reset=other\r\n";
+                               "failsafe=heartbeat;reset=other;sol_lim=default;sol_max_ms=4294967295;"
+                               "sol_duty_pct=4294967295;sol_waits=4294967295\r\n";
     if (last_write_n != (unsigned)len + 2 || strcmp(last_write + len + 2 - (sizeof tail - 1), tail) ||
         strncmp(last_write, "STATE;fw=itlubs-bench-0.11.2;tb_hz=200000000;", 45) ||
         !strstr(last_write, ";dut_period_us=4096000;dut_lost=4294967295;dut_resync=4294967295;dut_hb=unsupported;"
@@ -2479,6 +2521,376 @@ static int failsafe_cases(void)
     return n;
 }
 
+/* ------------------------------------------------------------ solenoid / EM OUT limits (0.11.6)
+ * trace_bound(): over any window from a drive's start to a later drive's end,
+ * physical on-time <= (max + guard margin + cutoff slack) + duty x window, on
+ * the pin trace (late polls and guard cuts included). */
+static void trace_bound(const char *what, const struct ptrace *p, uint32_t max_ms, uint32_t duty_pct)
+{
+    for (int i = 0; i < p->n; i++) {
+        uint64_t on = 0;
+        for (int j = i; j < p->n; j++) {
+            on += p->off[j] - p->on[j];
+            uint64_t w = p->off[j] - p->on[i];
+            uint64_t lim = ms_to_ticks(max_ms + CTL_GUARD_MARGIN_MS) + (uint64_t)CTL_CUT_SLACK_US * (TB_HZ / 1000000u) +
+                           w * duty_pct / 100u;
+            if (on > lim)
+                fail(what, "drives %d..%d: %.3f ms on in %.3f ms (limit %.3f: %u ms + %u %%)", i, j, tms(on), tms(w),
+                     tms(lim), max_ms, duty_pct);
+        }
+    }
+}
+
+/* the whole run, the main loop polling every step_us */
+static void run_to_end(uint32_t step_us)
+{
+    for (uint64_t guard = 0; (ctl_run_active() || pin_sol) && guard < 100000000u; guard++) {
+        set_time(now_t + (uint64_t)step_us * US);
+        loop_pass();
+    }
+}
+
+static unsigned long sol_waits(void)
+{
+    struct ctl_safety sf;
+    ctl_safety(&sf);
+    return sf.sol_waits;
+}
+
+static uint32_t wait_ms_of(const char *log)
+{
+    const char *w = strstr(log, "wait_ms=");
+    if (!w) fail("sol", "no wait_ms in %s", log);
+    return (uint32_t)atol(w + 8);
+}
+
+static int sol_cases(void)
+{
+    int n = 0;
+    struct ctl_safety sf;
+    static const char HOLD[] = "reason=hold;max_ms=100;duty_pct=20|", DUTY[] = "reason=duty;max_ms=100;duty_pct=20|";
+
+    /* boot defaults, STATE fields, SOLLIM reply */
+    reset_prod();
+    ctl_safety(&sf);
+    if (strcmp(sf.sol_lim, "default") || sf.sol_max_ms != CTL_SOL_MAX_MS || sf.sol_duty_pct != CTL_SOL_DUTY_PCT ||
+        sf.sol_waits || CTL_SOL_MAX_MS != 100 || CTL_SOL_DUTY_PCT != 20 || CTL_EM_DUTY_PCT != 20)
+        fail("sol defaults", "%s %lu %lu %lu", sf.sol_lim, sf.sol_max_ms, sf.sol_duty_pct, sf.sol_waits);
+    log_buf[0] = 0;
+    cmd("SOLLIM");
+    EXPECT("SOLLIM;profile=default;max_ms=100;duty_pct=20|");
+    n++;
+
+    /* SOLRUN refused up front at the boundaries, accepted exactly at them */
+    static const struct {
+        const char *line, *want;
+    } up[] = {
+        {"SOLRUN 300 150 110", HOLD}, /* the 0.11.5 page default (50 %) */
+        {"SOLRUN 600 101 1", HOLD},
+        {"SOLRUN 1000 498 1", HOLD},
+        {"SOLRUN 499 100 1", DUTY},   /* 20.04 % */
+        {"SOLRUN 300 61 1", DUTY},    /* 20.33 % */
+        {"SOLRUN 101 100 5", DUTY},   /* 99 % */
+        {"SOLRUN 102 101 5", HOLD},   /* hold is checked first */
+        {"SOLRUN 1000 499 1", "ERR;cmd=SOLRUN;reason=args|"},
+        {"SOLRUN 500 100 3", "RUN;"}, /* exactly 100 ms and exactly 20 % */
+        {"SOLRUN 300 60 3", "RUN;"},
+        {"SOLRUN 300 50 3", "RUN;"},  /* the jig's setting (16.7 %) */
+        {"SOLRUN 60000 100 1", "RUN;"},
+        {"SOLRUN 5 1 3", "RUN;"},
+    };
+    for (unsigned i = 0; i < sizeof up / sizeof *up; i++) {
+        for (int alias = 0; alias < 2; alias++) {
+            char line[64], want[80];
+            snprintf(line, sizeof line, "%s%s", alias ? "EMRUN" : "SOLRUN", up[i].line + 6);
+            if (up[i].want[0] == 'r') snprintf(want, sizeof want, "ERR;cmd=%s;%s", alias ? "EMRUN" : "SOLRUN", up[i].want);
+            else if (up[i].want[0] == 'E') snprintf(want, sizeof want, "ERR;cmd=%s;reason=args|", alias ? "EMRUN" : "SOLRUN");
+            else snprintf(want, sizeof want, "%s", up[i].want);
+            reset_prod();
+            log_buf[0] = 0;
+            cmd(line);
+            if (!strstr(log_buf, want)) fail("sol up-front", "%s -> %s (want %s)", line, log_buf, want);
+            if (want[0] == 'E') {
+                run_ms(20);
+                if (ctl_run_active() || any_pin() || tr_sol.n) fail("sol up-front", "%s drove the solenoid", line);
+            } else {
+                run_to_end(100);
+                if (!strstr(log_buf, "DONE;") || on_over) fail("sol up-front", "%s did not finish: %s", line, log_buf);
+                trace_bound(line, &tr_sol, CTL_SOL_MAX_MS, CTL_SOL_DUTY_PCT);
+            }
+            n++;
+        }
+    }
+
+    /* STIM: random holds over the maximum, random mean over the duty, AB base hold */
+    static const struct {
+        const char *stim, *run, *want;
+    } st[] = {
+        {"STIM RAND 400 600 50 101 7", "SOLRUN 500 80 1", HOLD},
+        {"STIM RAND 200 300 40 70 7", "SOLRUN 250 50 1", DUTY}, /* mean 110 / 500 = 22 % */
+        {"STIM AB 4 500 600 50 60 7", "SOLRUN 500 101 1", HOLD},
+        {"STIM AB 4 500 600 50 60 7", "SOLRUN 400 90 1", DUTY},  /* A block 22.5 % */
+        {"STIM AB 4 300 300 70 80 7", "SOLRUN 500 50 1", DUTY},  /* B blocks 25 % */
+    };
+    for (unsigned i = 0; i < sizeof st / sizeof *st; i++) {
+        reset_prod();
+        cmd(st[i].stim);
+        log_buf[0] = 0;
+        cmd(st[i].run);
+        if (!strstr(log_buf, st[i].want) || ctl_run_active()) fail("sol stim", "%s + %s -> %s", st[i].stim, st[i].run, log_buf);
+        n++;
+    }
+
+    /* runtime limiter: random holds with a mean inside the limit but single
+     * cycles at 25 % (hold 100 / iv 400): the credit delays those, the trace
+     * keeps the bound, every pulse still runs */
+    reset_prod();
+    cmd("STIM RAND 400 600 60 100 12345");
+    log_buf[0] = 0;
+    cmd("SOLRUN 500 80 300");
+    if (!strstr(log_buf, "RUN;")) fail("sol rand", "%s", log_buf);
+    run_to_end(700);
+    if (!strstr(log_buf, "DONE;") || tr_sol.n != 300 || on_over) fail("sol rand", "pulses %d", tr_sol.n);
+    trace_bound("sol rand", &tr_sol, CTL_SOL_MAX_MS, CTL_SOL_DUTY_PCT);
+    printf("sol: RAND 400-600 / 60-100 ms, 300 pulses, %lu delayed for credit\n", sol_waits());
+    n++;
+
+    /* the page's default measurement (owner decision: 1010 cycles for every
+     * run) at the jig setting 300 / 50 ms: 16.7 %, inside 20 %. The page
+     * narrows its random ranges for sensor runs until the shortest interval
+     * refills the longest pulse + 3 ms at 20 % (protocol.js stimRanges /
+     * solWaitFree): the default +-40 % becomes RAND 265-335 / 50 ms (mean
+     * interval 300 kept) and A/B uses the same B range with A = 300 / 50.
+     * A credit wait would stretch a random off gap, so none may happen: every
+     * seed, every mode, 1010 pulses, polled every 500 us and every 1.9 ms
+     * (each pulse up to 1.9 ms late off). The old +-40 % range (180-420 /
+     * 30-70) is run once for contrast: it does wait. */
+    {
+        static const char *const stims[] = {"STIM FIXED", "STIM RAND 265 335 50 50", "STIM AB 200 265 335 50 50",
+                                            "STIM ABX 200 265 335 50 50", "STIM RAND 270 330 49 51"};
+        static const uint32_t seeds[] = {2026, 1, 42, 777, 12345, 0x7fffffffu, 0xa5a5a5a5u, 0xdeadbeefu};
+        int runs = 0;
+        for (unsigned m = 0; m < sizeof stims / sizeof *stims; m++) {
+            for (unsigned k = 0; k < (m ? sizeof seeds / sizeof *seeds : 1u); k++) {
+                for (int late = 0; late < 2; late++) {
+                    char what[96], line[80];
+                    if (m) snprintf(line, sizeof line, "%s %lu", stims[m], (unsigned long)seeds[k]);
+                    else snprintf(line, sizeof line, "%s", stims[m]);
+                    snprintf(what, sizeof what, "sol 1010 %s%s", line, late ? " late" : "");
+                    reset_prod();
+                    cmd(line);
+                    log_buf[0] = 0;
+                    uint64_t t0 = now_t;
+                    cmd("SOLRUN 300 50 1010");
+                    if (!strstr(log_buf, "RUN;")) fail(what, "%s", log_buf);
+                    run_to_end(late ? 1900 : 500);
+                    uint64_t on_sum = 0;
+                    for (int q = 0; q < tr_sol.n; q++) on_sum += tr_sol.off[q] - tr_sol.on[q];
+                    double duty = tms(on_sum) / tms(now_t - t0) * 100.0;
+                    /* the 8 KiB log keeps only the start of 1010 RES lines: completion = all pulses, run over */
+                    if (ctl_run_active() || tr_sol.n != 1010 || on_over || duty > CTL_SOL_DUTY_PCT)
+                        fail(what, "pulses %d, duty %.2f %%, run=%d on_over=%d", tr_sol.n, duty, ctl_run_active(), on_over);
+                    if (sol_waits()) fail(what, "%lu pulses waited for credit", sol_waits());
+                    trace_bound(what, &tr_sol, CTL_SOL_MAX_MS, CTL_SOL_DUTY_PCT);
+                    if (k == 0 && !late)
+                        printf("sol: %s + SOLRUN 300 50 1010 in %.1f s, duty %.2f %%, 0 delayed for credit\n", line,
+                               tms(now_t - t0) / 1000.0, duty);
+                    runs++;
+                    n++;
+                }
+            }
+        }
+        printf("sol: %d runs x 1010 pulses (fixed, RAND, AB, ABX; %u seeds; polls 0.5 / 1.9 ms), 0 credit waits\n", runs,
+               (unsigned)(sizeof seeds / sizeof *seeds));
+        reset_prod();
+        cmd("STIM RAND 180 420 30 70 2026"); /* the un-narrowed +-40 % range */
+        cmd("SOLRUN 300 50 1010");
+        run_to_end(500);
+        if (tr_sol.n != 1010 || !sol_waits()) fail("sol 1010 old rand", "pulses %d waits %lu", tr_sol.n, sol_waits());
+        trace_bound("sol 1010 old rand", &tr_sol, CTL_SOL_MAX_MS, CTL_SOL_DUTY_PCT);
+        printf("sol: un-narrowed RAND 180-420 / 30-70 ms (seed 2026): %lu of 1010 delayed for credit (why the page narrows)\n",
+               sol_waits());
+        n++;
+    }
+
+    /* PR #32 review: no EM drive during the whole sensor run (initial
+     * delay, pulses, gaps); OFF always answers; after DONE EMOUT works
+     * again. SOLRUN while EM OUT is driven: em_on, until OFF or its 500 ms
+     * run is over. */
+    reset_prod();
+    log_buf[0] = 0;
+    cmd("SOLRUN 300 50 4");
+    cmd("EMOUT FWD"); /* initial delay */
+    int em_busy = 0;
+    for (int k = 0; k < 1400 && ctl_run_active(); k++) {
+        run_ms(1);
+        if (k % 37 == 0) {
+            log_buf[0] = 0;
+            cmd(k & 1 ? "EMOUT REV" : "EMOUT FWD");
+            if (!strstr(log_buf, "ERR;cmd=EMOUT;reason=busy|") || pin_em1 || pin_em2) fail("sol em busy", "k=%d %s", k, log_buf);
+            em_busy++;
+            log_buf[0] = 0;
+            cmd("EMOUT OFF");
+            if (!strstr(log_buf, "EMOUT;state=OFF|")) fail("sol em busy", "OFF refused: %s", log_buf);
+        }
+    }
+    if (ctl_run_active() || tr_em.n || em_busy < 20) fail("sol em busy", "run=%d em drives=%d", ctl_run_active(), tr_em.n);
+    log_buf[0] = 0;
+    cmd("EMOUT FWD");
+    if (strcmp(log_buf, "EMOUT;state=FWD|") || !pin_em1) fail("sol em after", "%s", log_buf);
+    log_buf[0] = 0;
+    cmd("SOLRUN 300 50 4");
+    if (strcmp(log_buf, "ERR;cmd=SOLRUN;reason=em_on|") || ctl_run_active()) fail("sol em_on", "%s", log_buf);
+    run_ms(510); /* EM OUT's run is over (cut by the guard) */
+    log_buf[0] = 0;
+    cmd("SOLRUN 300 50 4");
+    if (!strstr(log_buf, "RUN;mode=")) fail("sol em_on over", "%s", log_buf);
+    n++;
+
+    /* deficit recovery: exactly 20 % with late polls (every 1.9 ms, each
+     * pulse up to 1.9 ms longer than commanded): the overrun is paid from the
+     * credit, later pulses wait for it, the bound holds, nothing is skipped */
+    reset_prod();
+    cmd("SOLRUN 500 100 60");
+    run_to_end(1900);
+    if (!strstr(log_buf, "DONE;") || tr_sol.n != 60 || on_over) fail("sol late", "pulses %d", tr_sol.n);
+    if (!sol_waits()) fail("sol late", "no pulse waited for credit");
+    trace_bound("sol late", &tr_sol, CTL_SOL_MAX_MS, CTL_SOL_DUTY_PCT);
+    printf("sol: 500/100 ms polled every 1.9 ms, 60 pulses, %lu delayed for credit\n", sol_waits());
+    n++;
+
+    /* defence in depth: a run restarted every 50 ms (each restart's first
+     * pulse 10 ms in) would hold the coil ~80 %; the credit carries across
+     * runs and keeps the bound; back to back runs share one budget */
+    reset_prod();
+    for (int k = 0; k < 200; k++) {
+        cmd("SOLRUN 500 100 1");
+        run_ms(50);
+    }
+    feed("STOP\r\n");
+    loop_pass();
+    if (on_over || any_pin()) fail("sol restart", "on_over=%d", on_over);
+    trace_bound("sol restart", &tr_sol, CTL_SOL_MAX_MS, CTL_SOL_DUTY_PCT);
+    uint64_t on_sum = 0;
+    for (int k = 0; k < tr_sol.n; k++) on_sum += tr_sol.off[k] - tr_sol.on[k];
+    if (tr_sol.n < 10) fail("sol restart", "only %d pulses", tr_sol.n); /* the credit refills: runs still drive */
+    printf("sol: 200 restarts 50 ms apart -> %d pulses, %.1f ms on in 10 s (bound held)\n", tr_sol.n, tms(on_sum));
+    n++;
+
+    /* SOLLIM: tighter only, strict numbers, busy, DEFAULT, boot */
+    static const char *const bad[] = {"SOLLIM 101 20", "SOLLIM 100 21", "SOLLIM 0 10", "SOLLIM 10 0", "SOLLIM 50",
+                                      "SOLLIM 50 10 1", "SOLLIM -5 10", "SOLLIM 4294967346 10", "SOLLIM 0x10 10",
+                                      "SOLLIM default", "SOLLIM DEFAULT 1", "SOLLIM 50 10abc", "SOLLIM 99999999999999999999 5",
+                                      "SOLLIM HALL"};
+    reset_prod();
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        log_buf[0] = 0;
+        cmd(bad[i]);
+        ctl_safety(&sf);
+        if (!strstr(log_buf, "ERR;cmd=SOLLIM;reason=args;max_ms=100;duty_pct=20|") || sf.sol_max_ms != 100 ||
+            sf.sol_duty_pct != 20 || strcmp(sf.sol_lim, "default"))
+            fail("sollim args", "%s -> %s", bad[i], log_buf);
+        n++;
+    }
+    log_buf[0] = 0;
+    cmd("SOLLIM 100 20");
+    EXPECT("SOLLIM;profile=custom;max_ms=100;duty_pct=20|");
+    cmd("SOLLIM 50 10");
+    EXPECT("SOLLIM;profile=custom;max_ms=50;duty_pct=10|");
+    log_buf[0] = 0;
+    cmd("SOLRUN 500 60 1");
+    EXPECT("ERR;cmd=SOLRUN;reason=hold;max_ms=50;duty_pct=10|");
+    cmd("SOLRUN 400 50 1");
+    EXPECT("ERR;cmd=SOLRUN;reason=duty;max_ms=50;duty_pct=10|");
+    memset(&tr_sol, 0, sizeof tr_sol);
+    cmd("SOLRUN 500 50 40");
+    EXPECT("RUN;");
+    run_ms(30);
+    log_buf[0] = 0;
+    cmd("SOLLIM 20 5");
+    cmd("SOLLIM DEFAULT");
+    EXPECT("ERR;cmd=SOLLIM;reason=busy|ERR;cmd=SOLLIM;reason=busy|");
+    run_to_end(1900);
+    trace_bound("sollim custom", &tr_sol, 50, 10);
+    ctl_safety(&sf);
+    if (strcmp(sf.sol_lim, "custom") || sf.sol_max_ms != 50 || sf.sol_duty_pct != 10) fail("sollim", "changed while busy");
+    log_buf[0] = 0;
+    cmd("SOLLIM DEFAULT");
+    EXPECT("SOLLIM;profile=default;max_ms=100;duty_pct=20|");
+    cmd("SOLLIM 30 15");
+    ctl_reset(); /* boot */
+    ctl_safety(&sf);
+    if (strcmp(sf.sol_lim, "default") || sf.sol_max_ms != 100 || sf.sol_duty_pct != 20) fail("sollim", "not reset at boot");
+    n += 3;
+
+    /* overflow: a 64-bit clock far from zero, an idle gap past the 2^40
+     * clamp, the longest interval; UBSan watches the arithmetic */
+    reset_prod();
+    set_time((uint64_t)1 << 62);
+    cmd("SOLRUN 500 100 5");
+    run_to_end(100);
+    set_time(now_t + ((uint64_t)1 << 41));
+    loop_pass();
+    cmd("SOLRUN 60000 100 2");
+    run_to_end(5000);
+    if (tr_sol.n != 7 || on_over || !strstr(log_buf, "DONE;count=2")) fail("sol overflow", "pulses %d %s", tr_sol.n, log_buf);
+    trace_bound("sol overflow", &tr_sol, CTL_SOL_MAX_MS, CTL_SOL_DUTY_PCT);
+    n++;
+
+    /* EM OUT: a drive joins while its run lasts; a new one needs credit for a
+     * whole 500 ms run; wait_ms is exact to the ms; a host repeating EMOUT
+     * every 20 ms cannot hold the bridge on more than the bound */
+    reset_prod();
+    advance_ms(5000);
+    log_buf[0] = 0;
+    cmd("EMOUT FWD");
+    for (int k = 0; k < 24; k++) {
+        run_ms(20);
+        cmd(k & 1 ? "EMOUT REV" : "EMOUT FWD");
+    }
+    if (strstr(log_buf, "ERR;") || !pin_em2) fail("em join", "%s", log_buf); /* last: REV */
+    run_ms(100); /* the 500 ms guard ended it */
+    if (pin_em1 || pin_em2) fail("em join", "still on");
+    log_buf[0] = 0;
+    cmd("EMOUT FWD");
+    if (!strstr(log_buf, "ERR;cmd=EMOUT;reason=duty;wait_ms=") || !strstr(log_buf, ";duty_pct=20|") || pin_em1 || pin_em2)
+        fail("em duty", "%s", log_buf);
+    uint32_t w = wait_ms_of(log_buf);
+    /* on at 0, cut at 500.02 ms, asked at about 580 ms: (500.02 - 0.2 x 580) / 0.2 = 1920.1 */
+    if (w < 1915 || w > 1925) fail("em duty", "wait_ms=%u (about 1921 expected)", w);
+    advance_ms(w - 1);
+    log_buf[0] = 0;
+    cmd("EMOUT FWD");
+    if (!strstr(log_buf, "ERR;cmd=EMOUT;reason=duty;wait_ms=1;") || pin_em1) fail("em duty", "1 ms early: %s", log_buf);
+    advance_ms(1);
+    log_buf[0] = 0;
+    cmd("EMOUT FWD");
+    if (strcmp(log_buf, "EMOUT;state=FWD|") || !pin_em1) fail("em duty", "after wait_ms: %s", log_buf);
+    /* OFF after 100 ms: charged what it was on, a new drive after (500 - 80) / 0.2 */
+    run_ms(100);
+    cmd("EMOUT OFF");
+    log_buf[0] = 0;
+    cmd("EMOUT FWD");
+    w = wait_ms_of(log_buf);
+    if (w < 399 || w > 402 || pin_em1) fail("em off", "wait_ms=%u %s", w, log_buf);
+    cmd("EMOUT OFF"); /* OFF is never refused */
+    if (strstr(log_buf, "ERR;cmd=EMOUT;reason=duty;wait_ms=0")) fail("em off", "%s", log_buf);
+    /* the host keeps sending EMOUT FWD every 20 ms for 30 s */
+    reset_prod();
+    for (int k = 0; k < 1500; k++) {
+        cmd(k % 7 == 3 ? "EMOUT REV" : "EMOUT FWD");
+        run_ms(20);
+    }
+    if (on_over) fail("em repeat", "on past 500 ms");
+    trace_bound("em repeat", &tr_em, CTL_EM_MAX_MS, CTL_EM_DUTY_PCT);
+    uint64_t em_sum = 0; /* FWD <-> REV switches split a drive into segments */
+    for (int k = 0; k < tr_em.n; k++) em_sum += tr_em.off[k] - tr_em.on[k];
+    if (em_sum < ms_to_ticks(5000)) fail("em repeat", "only %.1f ms on: the credit should refill", tms(em_sum));
+    printf("sol: EMOUT every 20 ms for 30 s -> coil on %.1f ms (bound 500.02 + 20 %% x 30 s)\n", tms(em_sum));
+    n += 4;
+    return n;
+}
+
 /* ------------------------------------------------------------ fuzz: timing arguments (0.11.5)
  * Random CLOSE / OPEN / PULSE / CLICKRUN / SOLRUN / EMRUN / STIM / CLOSERLIM /
  * HEARTBEAT lines with hostile numbers (signs, 20 digits, 2^32, 2^63, hex,
@@ -2509,10 +2921,11 @@ static int fuzz_cases(void)
 {
     static const char *const cmds[] = {"CLOSE", "OPEN", "PULSE", "CLICKRUN", "SOLRUN", "EMRUN", "STIM RAND", "STIM AB",
                                        "CLOSERLIM", "HEARTBEAT", "STOP", "CLICKCH b1 gnd act", "CLOSERLIM HALL",
-                                       "CLOSERLIM SWITCH", "EMOUT FWD", "EMOUT OFF"};
+                                       "CLOSERLIM SWITCH", "EMOUT FWD", "EMOUT OFF", "SOLLIM", "SOLLIM DEFAULT",
+                                       "EMOUT REV"};
     int n = 0;
     for (int it = 0; it < 300; it++) {
-        reset();
+        reset_prod();
         cmd("CLICKCH b1 gnd act");
         for (int k = 0; k < 60; k++) {
             char line[CMDQ_LINE_MAX], a[4][32];
@@ -2529,6 +2942,10 @@ static int fuzz_cases(void)
                 uint32_t iv = (uint32_t)atol(strstr(r, "interval_ms=") + 12), du = (uint32_t)atol(strstr(r, "duration_ms=") + 12);
                 if (!iv || iv > CTL_MAX_INTERVAL_MS || !du || du >= iv || du > CTL_CLOSER_MAX_MS)
                     fail("fuzz", "accepted %s -> %s", line, r);
+                /* solenoid (0.11.6): fixed plans within the default limit (or a tighter SOLLIM) */
+                if (strstr(r, "actuator=solenoid") && strstr(r, "stim=fixed") &&
+                    (du > CTL_SOL_MAX_MS || (uint64_t)du * 100u > (uint64_t)CTL_SOL_DUTY_PCT * iv))
+                    fail("fuzz", "solenoid run over the limit: %s -> %s", line, r);
             }
             run_ms(1 + rnd(rnd(8) ? 50 : 900));
             if (closer_max_on > ms_to_ticks(CTL_CLOSER_MAX_MS) + ms_to_ticks(1) / 10u)
@@ -2540,6 +2957,8 @@ static int fuzz_cases(void)
         loop_pass();
         loop_pass();
         if (any_pin() || closer_state || ctl_run_active()) fail("fuzz", "outputs after STOP");
+        trace_bound("fuzz solenoid", &tr_sol, CTL_SOL_MAX_MS, CTL_SOL_DUTY_PCT);
+        trace_bound("fuzz em", &tr_em, CTL_EM_MAX_MS, CTL_EM_DUTY_PCT);
     }
     /* each line with a whole HALL session: bound by the HALL limits */
     for (int it = 0; it < 60; it++) {
@@ -2591,6 +3010,7 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "stim")) n += stim_cases();
     if (all || !strcmp(g, "closer")) n += closer_cases();
     if (all || !strcmp(g, "failsafe")) n += failsafe_cases();
+    if (all || !strcmp(g, "sol")) n += sol_cases();
     if (all || !strcmp(g, "fuzz")) n += fuzz_cases();
     if (all || !strcmp(g, "iwdg")) n += iwdg_cases();
     printf("test_ctl: %d cases passed (%s)\n", n, g);

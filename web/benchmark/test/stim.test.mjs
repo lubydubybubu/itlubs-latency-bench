@@ -146,8 +146,8 @@ test("plans: STIM right before CLICKRUN / SOLRUN, within the 4-line cmdq; errors
   assert.deepEqual(c.lines, ["DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "STIM RAND 60 140 24 56 0x00001234", "CLICKRUN 100 40 50"]);
   assert.equal(c.settings.stim.seed, "0x00001234");
   assert.ok(Math.abs(c.settings.cycleMs - 100.4995) < 1e-9);
-  const s = P.planSensor({ intervalMs: 300, durationMs: 150, count: 10, dutPoll: "frame", pollN: 4000, stim: { mode: "ab", ...P.stimRanges(300, 150, 30), block: 200 } });
-  assert.deepEqual(s.lines, ["DUTPOLL FRAME", "POLLRATE 4000", "STIM AB 200 210 390 105 195", "SOLRUN 300 150 10"]);
+  const s = P.planSensor({ intervalMs: 600, durationMs: 60, count: 10, dutPoll: "frame", pollN: 4000, stim: { mode: "ab", ...P.stimRanges(600, 60, 30), block: 200 } });
+  assert.deepEqual(s.lines, ["DUTPOLL FRAME", "POLLRATE 4000", "STIM AB 200 420 780 42 78", "SOLRUN 600 60 10"]);
   assert.ok(s.lines.length <= 4);
   assert.deepEqual(P.planClick({ target: "b1", wiring: "gnd", onset: "sense", intervalMs: 50, holdMs: 20, count: 1, stim: { mode: "fixed" } }).lines, ["CLICKCH b1 gnd sense", "STIM FIXED", "CLICKRUN 50 20 1"]);
   assert.deepEqual(P.planClick({ target: "b1", wiring: "gnd", onset: "sense", intervalMs: 50, holdMs: 20, count: 1, stim: null }).lines, ["CLICKCH b1 gnd sense", "CLICKRUN 50 20 1"], "firmware without STIM: nothing sent");

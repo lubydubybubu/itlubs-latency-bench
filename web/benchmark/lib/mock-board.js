@@ -28,6 +28,11 @@
  *     for hb_ms while a run or closure is active), port (detach() while active: DTR drop), usb (usbDrop()), dut
  *     (detachDut() during a run that had the DUT), guard (tripGuard() while active). Lines the host cannot take yet
  *     are held and sent first when it attaches again. STATE gets the 0.11.5 tail (closer_lim ... reset=).
+ *   Solenoid limits (fw 0.11.6+, src/ctl.c run_limits / SOLLIM): SOLRUN duration <= max_ms (100) and duration/interval
+ *     (RAND: the range mean, AB/ABX: both) <= duty_pct (20), else ERR;cmd=SOLRUN;reason=hold|duty;max_ms=;duty_pct=;
+ *     SOLLIM [DEFAULT|<max_ms 1..100> <duty_pct 1..20>] -> SOLLIM;profile=default|custom;max_ms=;duty_pct=  |
+ *     ERR;cmd=SOLLIM;reason=args|busy. STATE ends with ;sol_lim=;sol_max_ms=;sol_duty_pct=;sol_waits=. The firmware's
+ *     per-pulse credit wait is not modelled (the page only meets it through STATE sol_waits).
  * Virtual DUTs (opts.preset, PRESETS below): 1 kHz full speed, 4 / 8 kHz high speed and high-bandwidth 16 / 24 kHz
  * (2 or 3 transactions per microframe: reports in pairs / triples ~18 µs apart, latency U(0, 125 µs)).
  * opts.detect = a "benchmark-detecting" DUT: after DETECT_RUN cycles with the same whole-ms interval and hold it
@@ -205,13 +210,15 @@
       },
     };
   }
+  // include/ctl.h CTL_SOL_MAX_MS / CTL_SOL_DUTY_PCT (0.11.6)
+  const SOL_DEFAULT = { prof: "default", maxMs: 100, duty: 20 };
   const hex8 = (n) => `0x${(n >>> 0).toString(16).padStart(8, "0")}`;
 
   class MockBoard {
     constructor(opts = {}) {
       const preset = PRESETS[opts.preset] || {};
       this.o = {
-        fw: "0.11.5",
+        fw: "0.11.6",
         reset: "por", // STATE reset= (0.11.5+)
         linkFailsafe: true, // 0.11.5+: detach() while a run or closure is active = DTR drop -> FAILSAFE port
         seed: 1,
@@ -258,11 +265,27 @@
       this.cl = { prof: "switch", maxMs: 498, duty: 50, credit: 498 + CLOSER_SLACK_MS, t: this.sched.now(), on: false, cutAt: 0, waits: 0, rel: null };
       this.fs = { hbMs: HB_MS, hbT: this.sched.now(), count: 0, last: null, dutSeen: false };
       this.held = []; // fail-safe lines not yet taken by a host (sent first on attach)
+      this.sl = { ...SOL_DEFAULT, waits: 0 }; // 0.11.6 solenoid limits (src/ctl.c sl)
     }
 
     // ---- 0.11.5 closer limits
     hasCloser() {
       return this.fwPatch() >= 5;
+    }
+    hasSol() {
+      return this.fwPatch() >= 6;
+    }
+    sollimCmd(args) {
+      const c = this.sl;
+      const reply = () => this.emit(`SOLLIM;profile=${c.prof};max_ms=${c.maxMs};duty_pct=${c.duty}`);
+      if (!args.length) return reply();
+      const def = args.length === 1 && args[0] === "DEFAULT";
+      const mx = args.length === 2 ? argU32(args[0], SOL_DEFAULT.maxMs) : null, dt = args.length === 2 ? argU32(args[1], SOL_DEFAULT.duty) : null;
+      if (!def && !(mx && dt)) return this.emit(`ERR;cmd=SOLLIM;reason=args;max_ms=${SOL_DEFAULT.maxMs};duty_pct=${SOL_DEFAULT.duty}`);
+      if (this.run) return this.emit("ERR;cmd=SOLLIM;reason=busy");
+      if (def) Object.assign(c, SOL_DEFAULT);
+      else Object.assign(c, { prof: "custom", maxMs: mx, duty: dt });
+      reply();
     }
     clCap() {
       return this.cl.maxMs + CLOSER_SLACK_MS;
@@ -301,11 +324,11 @@
       this.clUpdate(t);
       this.cl.on = false;
     }
-    // ctl.c click_limits for the armed STIM: null ok, else "hold" | "duty"
-    clickLimits(iv, du) {
+    // ctl.c run_limits for the armed STIM: null ok, else "hold" | "duty" (the closer's or, lim given, the solenoid's)
+    clickLimits(iv, du, lim = this.cl) {
       const c = this.stim || { mode: "fixed" };
       const fixed = c.mode === "fixed", ab = c.mode === "ab" || c.mode === "abx";
-      const { maxMs, duty } = this.cl;
+      const { maxMs, duty } = lim;
       if ((fixed || ab) && du > maxMs) return "hold";
       if (!fixed && c.holdMax > maxMs) return "hold";
       if ((fixed || ab) && du * 100 > duty * iv) return "duty";
@@ -428,6 +451,7 @@
       const now = this.sched.now();
       this.cl = { prof: "switch", maxMs: 498, duty: 50, credit: 498 + CLOSER_SLACK_MS, t: now, on: false, cutAt: 0, waits: 0, rel: null };
       this.fs = { hbMs: HB_MS, hbT: now, count: 0, last: null, dutSeen: false };
+      this.sl = { ...SOL_DEFAULT, waits: 0 };
       this.boot = now;
     }
 
@@ -572,6 +596,7 @@
         const c = this.cl, f = this.fs;
         line += `;closer_lim=${c.prof};closer_max_ms=${c.maxMs};closer_duty_pct=${c.duty};closer_waits=${c.waits};hb_ms=${f.hbMs};failsafes=${f.count};failsafe=${f.last || "none"};reset=${this.o.reset}`;
       }
+      if (this.hasSol()) line += `;sol_lim=${this.sl.prof};sol_max_ms=${this.sl.maxMs};sol_duty_pct=${this.sl.duty};sol_waits=${this.sl.waits}`;
       return line;
     }
 
@@ -585,7 +610,11 @@
       if (cmd === "SOLRUN" || cmd === "EMRUN") {
         const iv = atol(a1), du = atol(a2), n = atol(a3);
         if (iv <= 0 || iv > 60000 || du <= 0 || du >= iv || du > MAX_ON_MS - GUARD_MARGIN_MS || n <= 0 || n > 100000) return this.emit(`ERR;cmd=${cmd};reason=args`);
-        if (!this.stimBaseOk(du)) return this.emit(`ERR;cmd=${cmd};reason=hold`);
+        const lim = this.hasSol() ? this.clickLimits(iv, du, this.sl) : null;
+        if (!this.stimBaseOk(du) || lim) {
+          if (!this.hasSol()) return this.emit(`ERR;cmd=${cmd};reason=hold`);
+          return this.emit(`ERR;cmd=${cmd};reason=${lim || "hold"};max_ms=${this.sl.maxMs};duty_pct=${this.sl.duty}`);
+        }
         return this.startSensor(iv, du, n);
       }
       if (cmd === "CLICKCH") {
@@ -611,6 +640,9 @@
       }
       if (cmd === "EMOUT") {
         if (!["FWD", "REV", "OFF"].includes(a1)) return this.emit("ERR;cmd=EMOUT;reason=args");
+        // 0.11.6: no EM drive during a sensor run (SOL and EM share TIM1); OFF always works.
+        // Not modelled: SOLRUN reason=em_on while EM OUT is driven (the page never sends EMOUT).
+        if (a1 !== "OFF" && this.hasSol() && this.run && this.run.kind === "sensor") return this.emit("ERR;cmd=EMOUT;reason=busy");
         return this.emit(`EMOUT;state=${a1}`);
       }
       if (cmd === "DUTPOLL") {
@@ -625,6 +657,7 @@
       }
       if (this.hasCloser() && (cmd === "CLOSE" || cmd === "OPEN" || cmd === "PULSE")) return this.closerCmd(cmd, line.split(" ").filter(Boolean).slice(1));
       if (cmd === "CLOSERLIM" && this.hasCloser()) return this.closerlimCmd(line.split(" ").filter(Boolean).slice(1));
+      if (cmd === "SOLLIM" && this.hasSol()) return this.sollimCmd(line.split(" ").filter(Boolean).slice(1));
       if (cmd === "HEARTBEAT" && this.hasCloser()) return this.heartbeatCmd(line.split(" ").filter(Boolean).slice(1));
       if (cmd === "CLOSE" || cmd === "OPEN") {
         if (a1) return this.emit(`ERR;cmd=${cmd};reason=args`);

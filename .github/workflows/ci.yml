@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential
-      - name: STOP ordering, on-time bounds, closer limits (per-closure max, rolling duty, HALL profile), fail-safe stops (heartbeat, USB/port, DUT detach, guard trip), timing-argument fuzz, guard on simulated H7 registers incl. the closer pin, HID descriptor parser, latency matcher, click/key matcher (one closer, wiring, chatter, boot/NKRO keys), main-loop drain, USB host capture on a simulated OTG_HS core incl. high-bandwidth and 8/16/24 kHz throughput, Windows-like and minimal enumeration sequences with STALL tolerance, POLLRATE capture and dump, STIM randomized/A-B stimulus timing, hardware RNG seed recovery (host, ASan+UBSan)
+      - name: STOP ordering, on-time bounds, closer limits (per-closure max, rolling duty, HALL profile), solenoid and EM OUT limits (per-pulse max, rolling duty, SOLLIM), fail-safe stops (heartbeat, USB/port, DUT detach, guard trip), timing-argument fuzz, guard on simulated H7 registers incl. the closer pin, HID descriptor parser, latency matcher, click/key matcher (one closer, wiring, chatter, boot/NKRO keys), main-loop drain, USB host capture on a simulated OTG_HS core incl. high-bandwidth and 8/16/24 kHz throughput, Windows-like and minimal enumeration sequences with STALL tolerance, POLLRATE capture and dump, STIM randomized/A-B stimulus timing, hardware RNG seed recovery (host, ASan+UBSan)
         run: make -C firmware/h743/test
   refdev:
     # Reference HID device on the v1.0 board (CH32V305RBT6): pinned xPack RISC-V GCC
@@ -84,7 +84,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: v0.9 page units (page flow - steps, progress/ETA, friendly errors, remembered settings, CSP-clean page; protocol parsing against the firmware's formats, run plans and send gate within the 500 ms guard and the 0.11.5 closer limits (duty, HALL, RAND/AB, suggestions), fail-safe messages, heartbeat worker fallback, stats, histogram, latency-derived 실 폴링레이트, polling-rate analysis, A/B block-pair statistic, CSV/JSON export, disabled DB adapter, virtual board)
+      - name: v0.9 page units (page flow - steps, progress/ETA, friendly errors, remembered settings, CSP-clean page; protocol parsing against the firmware's formats, run plans and send gate within the 500 ms guard, the 0.11.5 closer limits (duty, HALL, RAND/AB, suggestions) and the 0.11.6 solenoid limits, fail-safe messages, heartbeat worker fallback, stats, histogram, latency-derived 실 폴링레이트, polling-rate analysis, A/B block-pair statistic, CSV/JSON export, disabled DB adapter, virtual board)
         run: node --test web/benchmark/test/
       - name: legacy page logic (web/benchmark-legacy, unchanged; strict press/release pairing, onset basis, CLICKCH commit-on-confirm, DB Save refuses H743 results)
         run: node --test web/benchmark-legacy/test/

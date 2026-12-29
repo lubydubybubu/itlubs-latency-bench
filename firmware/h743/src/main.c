@@ -148,7 +148,7 @@
 #include "usbh.h"
 #include "iwdg.h"
 
-#define FW_VERSION "0.11.5"
+#define FW_VERSION "0.11.6"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 
@@ -393,6 +393,10 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
             .failsafes = sf.failsafes,
             .failsafe = sf.failsafe,
             .reset = reset_cause,
+            .sol_lim = sf.sol_lim,
+            .sol_max_ms = sf.sol_max_ms,
+            .sol_duty_pct = sf.sol_duty_pct,
+            .sol_waits = sf.sol_waits,
         };
         ctl_format_state(line, sizeof line, &st);
         out("%s", line);

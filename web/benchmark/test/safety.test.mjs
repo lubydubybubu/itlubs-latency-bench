@@ -271,7 +271,7 @@ test("virtual board: CLICKRUN hold / duty like click_limits, CLOSERLIM profiles 
   assert.match(send("PULSE 20"), /^ACT;on=1;/);
   clock.advance(30);
   send("STATUS");
-  assert.match(lines.at(-1), /;closer_lim=hall;closer_max_ms=20;closer_duty_pct=10;closer_waits=0;hb_ms=10000;failsafes=0;failsafe=none;reset=por$/);
+  assert.match(lines.at(-1), /;closer_lim=hall;closer_max_ms=20;closer_duty_pct=10;closer_waits=0;hb_ms=10000;failsafes=0;failsafe=none;reset=por;sol_lim=default;sol_max_ms=100;sol_duty_pct=20;sol_waits=0$/);
   assert.equal(b.run, null);
 });
 
@@ -379,7 +379,7 @@ test("virtual board: fail-safe stops (heartbeat, port, usb, dut, guard): ERR;cmd
     ["guard", (x) => x.tripGuard("pulse")],
   ]) {
     ({ b, clock, lines, send } = rig());
-    send("SOLRUN 100 40 1000");
+    send("SOLRUN 200 40 1000");
     clock.advance(300);
     act(b);
     if (why === "usb") b.attach((l) => lines.push(l));
@@ -403,7 +403,7 @@ test("virtual board: reboot sets the reset cause and the closer profile back to 
   const { b, send } = rig();
   send("CLOSERLIM HALL");
   b.reboot("iwdg");
-  assert.match(send("STATUS"), /;closer_lim=switch;closer_max_ms=498;closer_duty_pct=50;closer_waits=0;hb_ms=10000;failsafes=0;failsafe=none;reset=iwdg$/);
+  assert.match(send("STATUS"), /;closer_lim=switch;closer_max_ms=498;closer_duty_pct=50;closer_waits=0;hb_ms=10000;failsafes=0;failsafe=none;reset=iwdg;sol_lim=default;sol_max_ms=100;sol_duty_pct=20;sol_waits=0$/);
 });
 
 // The page and the board must agree: every click plan the page accepts, the virtual board (a mirror of click_limits)
@@ -448,4 +448,92 @@ test("parity: planClick accepts exactly what the board's click_limits accepts (S
     } else accepted++;
   }
   assert.ok(accepted > 200 && refused > 200, `${accepted} accepted, ${refused} refused`);
+});
+
+// ------------------------------------------------------------ solenoid limits (firmware 0.11.6)
+test("virtual board: SOLRUN hold / duty like run_limits, SOLLIM tighter only, busy, reboot back to default; 0.11.5 has none", () => {
+  let { b, send, clock } = rig();
+  assert.equal(send("SOLRUN 300 150 110"), "ERR;cmd=SOLRUN;reason=hold;max_ms=100;duty_pct=20");
+  assert.equal(send("EMRUN 499 100 1"), "ERR;cmd=EMRUN;reason=duty;max_ms=100;duty_pct=20");
+  assert.equal(send("SOLRUN 1000 499 1"), "ERR;cmd=SOLRUN;reason=args");
+  send("STIM RAND 200 300 40 70 7");
+  assert.equal(send("SOLRUN 250 50 1"), "ERR;cmd=SOLRUN;reason=duty;max_ms=100;duty_pct=20");
+  assert.equal(send("SOLLIM"), "SOLLIM;profile=default;max_ms=100;duty_pct=20");
+  for (const bad of ["SOLLIM 101 20", "SOLLIM 100 21", "SOLLIM 0 5", "SOLLIM 50", "SOLLIM default", "SOLLIM -1 5"])
+    assert.equal(send(bad), "ERR;cmd=SOLLIM;reason=args;max_ms=100;duty_pct=20", bad);
+  assert.equal(send("SOLLIM 50 10"), "SOLLIM;profile=custom;max_ms=50;duty_pct=10");
+  assert.equal(send("SOLRUN 500 60 1"), "ERR;cmd=SOLRUN;reason=hold;max_ms=50;duty_pct=10"); // RAND 40-70 still armed (refusals keep it)
+  send("STIM FIXED");
+  assert.equal(send("SOLRUN 500 60 1"), "ERR;cmd=SOLRUN;reason=hold;max_ms=50;duty_pct=10");
+  assert.match(send("SOLRUN 500 50 3"), /^RUN;mode=mouse-move-latch;/);
+  assert.equal(send("SOLLIM DEFAULT"), "ERR;cmd=SOLLIM;reason=busy");
+  // no EM drive during a sensor run (SOL and EM share TIM1); OFF is always answered
+  assert.equal(send("EMOUT FWD"), "ERR;cmd=EMOUT;reason=busy");
+  assert.equal(send("EMOUT REV"), "ERR;cmd=EMOUT;reason=busy");
+  assert.equal(send("EMOUT OFF"), "EMOUT;state=OFF");
+  clock.advance(2000);
+  assert.equal(send("EMOUT FWD"), "EMOUT;state=FWD");
+  send("EMOUT OFF");
+  assert.match(send("STATUS"), /;sol_lim=custom;sol_max_ms=50;sol_duty_pct=10;sol_waits=0$/);
+  b.reboot("pin");
+  assert.match(send("STATUS"), /;sol_lim=default;sol_max_ms=100;sol_duty_pct=20;sol_waits=0$/);
+  ({ send } = rig({ fw: "0.11.5" }));
+  assert.match(send("SOLRUN 300 150 1"), /^RUN;/, "0.11.5: no solenoid limit on the board (the page keeps it)");
+  assert.equal(send("SOLLIM"), "ERR;cmd=SOLLIM;reason=unknown");
+  assert.doesNotMatch(send("STATUS"), /sol_lim/);
+});
+
+// every sensor plan the page accepts the board accepts, every one it refuses for a solenoid reason the board refuses
+// with the same reason, and the suggested setting passes the board
+// The page is the board plus one rule of its own: random / A-B runs must be wait-free (solWaitFree), so it may refuse
+// (code "wait") what the board would accept; everything else is the board's run_limits exactly.
+test("parity: planSensor accepts only what the board's solenoid run_limits accepts, refuses with the board's reason or wait (default and SOLLIM 50 10, fixed / rand / ab)", () => {
+  let seed = 11;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32);
+  let accepted = 0, refused = 0, waitRefused = 0, narrowed = 0;
+  for (let k = 0; k < 1500; k++) {
+    const custom = rnd() < 0.3;
+    const lim = custom ? { profile: "custom", maxMs: 50, dutyPct: 10 } : P.SOLENOID;
+    const iv = 2 + Math.floor(rnd() * 1200);
+    const du = 1 + Math.floor(rnd() * Math.min(iv - 1, 200));
+    const mode = ["fixed", "rand", "ab"][Math.floor(rnd() * 3)];
+    const spread = 5 + Math.floor(rnd() * 86);
+    const stim = mode === "fixed" ? { mode } : { mode, ...P.stimRanges(iv, du, spread, lim), block: mode === "ab" ? 50 : null };
+    if (stim.narrowed) narrowed++;
+    const plan = P.planSensor({ intervalMs: iv, durationMs: du, count: 1, stim, stimSpread: spread, sol: lim });
+    if (plan.error && !plan.solError) continue;
+    const { b, send } = rig();
+    if (custom) send("SOLLIM 50 10");
+    const st = P.planStim(stim, iv, du);
+    if (st.line) send(st.line);
+    const reply = send(`SOLRUN ${iv} ${du} 1`);
+    b.close();
+    const what = `${custom ? "custom" : "default"} ${mode} ${iv}/${du} ±${spread}: page ${plan.error || "ok"} board ${reply}`;
+    if (plan.solError === "wait") {
+      assert.notEqual(mode, "fixed", what);
+      waitRefused++;
+      continue;
+    }
+    assert.equal(!plan.error, reply.startsWith("RUN;"), what);
+    if (!plan.error) {
+      if (mode !== "fixed") assert.ok(P.solWaitFree(stim.ivMin, stim.holdMax, lim.dutyPct), `wait-free ${what}`);
+      if (mode === "ab") assert.ok(P.solWaitFree(iv, du, lim.dutyPct), `A block wait-free ${what}`);
+      assert.equal(P.checkCommand(`SOLRUN ${iv} ${du} 1`, { sol: plan.settings.sol, stim: plan.settings.stim }), "", "send gate");
+      accepted++;
+      continue;
+    }
+    assert.equal(reply.split(";")[2], `reason=${plan.solError}`, `${mode} ${iv}/${du}`);
+    refused++;
+    for (const [h, i] of [[plan.suggest.holdMs, iv], [du, plan.suggest.intervalMs]]) {
+      if (!h || !i) continue;
+      const st2 = mode === "fixed" ? stim : { ...stim, ...P.stimRanges(i, h, spread, lim) };
+      const r2 = rig();
+      if (custom) r2.send("SOLLIM 50 10");
+      const l2 = P.planStim(st2, i, h).line;
+      if (l2) r2.send(l2);
+      assert.match(r2.send(`SOLRUN ${i} ${h} 1`), /^RUN;/, `suggested ${i}/${h} for ${mode} ${iv}/${du}`);
+      r2.b.close();
+    }
+  }
+  assert.ok(accepted > 100 && refused > 100 && narrowed > 50, `accepted ${accepted} refused ${refused} wait ${waitRefused} narrowed ${narrowed}`);
 });

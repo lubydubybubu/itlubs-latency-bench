@@ -9,6 +9,10 @@
 #                  (CLOSE/PULSE/CLICKRUN fixed/RAND/AB, SWITCH/HALL/custom), duty bound over
 #                  every window; failsafe: heartbeat, USB/port drop, DUT detach, guard trip
 #                  -> ERR;cmd=FAILSAFE + STOPPED; fuzz: hostile timing arguments; iwdg window
+#                  sol (0.11.6): solenoid per-pulse maximum and rolling duty (SOLRUN up front and before
+#                  every pulse, SOLLIM, credit recovery, 64-bit overflow), EMOUT duty; duty bound on the pin trace
+#                  (groups written before 0.11.6 and test_guard run the limiter at 498 ms / 100 %:
+#                  ctl_test_limits, host builds only)
 #   test_guard     src/guard.c + src/ctl.c + src/cmdq.c on simulated STM32H7
 #                  registers: TIM1 hardware cutoff, expiry latch, IRQ priorities,
 #                  fault vectors (closer open, every actuator pin low), the closer pin
@@ -56,7 +60,7 @@ test_ctl: test_ctl.c $(CTL_SRC) $(CTL_H)
 	$(CC) $(CFLAGS) -DCTL_TEST_HOOKS -I../include -o $@ test_ctl.c $(CTL_SRC)
 GUARD_SRC ?= ../src/guard.c
 test_guard: test_guard.c $(GUARD_SRC) $(CTL_SRC) fake/stm32h7xx_hal.h ../include/guard.h ../include/irq.h ../include/board.h $(CTL_H)
-	$(CC) $(CFLAGS) $(GUARD_CFLAGS) -Ifake -I../include -o $@ test_guard.c $(GUARD_SRC) $(CTL_SRC)
+	$(CC) $(CFLAGS) $(GUARD_CFLAGS) -DCTL_TEST_LIMITS -Ifake -I../include -o $@ test_guard.c $(GUARD_SRC) $(CTL_SRC)
 test_hidparse: test_hidparse.c ../src/hidparse.c ../include/hidparse.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_hidparse.c ../src/hidparse.c
 test_match: test_match.c ../src/match.c ../include/match.h

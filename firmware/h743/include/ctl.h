@@ -78,6 +78,37 @@ uint64_t port_closer(int on);
 #define CTL_HALL_MAX_MS 20u
 #define CTL_HALL_DUTY_PCT 10u
 #define CTL_CLOSER_CUT_SLACK_US 20u /* cutoff timer rounding (10 us tick) + ISR entry, budgeted per closure */
+
+/* ---- solenoid and EM OUT limits (0.11.6, ctl.c) ----
+ * The same limiter as the closer (commanded per-pulse maximum, physical
+ * on-time bounded by the guard cutoff armed before the pin goes on, signed
+ * rolling credit charged the physical on-time, never forgiven, holding at
+ * most one worst-case pulse), applied to:
+ *   solenoid (SOLRUN / EMRUN, SOL_IN): default 100 ms per pulse, 20 % duty.
+ *     TSN0101B 12 V / 1.2 A (about 10 ohm, 14.4 W while on); no duty rating
+ *     on the part. 20 %: <= 2.9 W mean in the coil, F3 RMS <= 1.18 A x
+ *     sqrt(0.2) = 0.53 A against its 1.23 A hold at 40 C. 100 ms: <= 1.5 J
+ *     per pulse (physical <= 102 ms); the 2 mm stroke takes a few ms.
+ *     Over any window W the coil is on <= 102.02 ms + 0.2 W (21 % over 10 s).
+ *     To be confirmed by the thermal test (hardware/sensor-jig/README.md 6.4).
+ *     SOLLIM <max_ms> <duty_pct> sets tighter values only; SOLLIM DEFAULT.
+ *     SOLRUN is refused up front (reason=hold|duty) when its plan (or the
+ *     armed STIM's mean) exceeds the limit; ctl_poll waits for credit before
+ *     every pulse anyway (STATE sol_waits).
+ *   EM OUT (EMOUT FWD/REV): the guard bounds one drive to 500 ms, but a host
+ *     repeating EMOUT after each cutoff could hold the bridge on ~100 %. A new
+ *     drive (EM off, or its 500 ms run over) needs credit for a whole 500 ms
+ *     run at 20 % duty (fixed): ERR;cmd=EMOUT;reason=duty;wait_ms=<n>. */
+#define CTL_SOL_MAX_MS 100u
+#define CTL_SOL_DUTY_PCT 20u
+#define CTL_EM_MAX_MS (CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS) /* commanded 498: cutoff 500 ms */
+#define CTL_EM_DUTY_PCT 20u
+#define CTL_CUT_SLACK_US CTL_CLOSER_CUT_SLACK_US
+#if defined(CTL_TEST_HOOKS) || defined(CTL_TEST_LIMITS)
+/* host tests only: limits without the "tighter only" rule (tests of the
+ * hardware guard need pulses the production limits refuse) */
+void ctl_test_limits(uint32_t sol_max_ms, uint32_t sol_duty_pct, uint32_t em_duty_pct);
+#endif
 /* Host heartbeat: while a run, a closure or EM OUT is active and no line
  * (any command, STATUS included) arrives for this long, ctl.c stops with
  * ERR;cmd=FAILSAFE;reason=heartbeat. HEARTBEAT <ms> sets it (2000..60000);
@@ -96,6 +127,8 @@ struct ctl_safety {
     unsigned long closer_max_ms, closer_duty_pct, closer_waits;
     unsigned long hb_ms, failsafes;
     const char *failsafe;      /* last FAILSAFE reason, none */
+    const char *sol_lim;       /* default | custom (0.11.6) */
+    unsigned long sol_max_ms, sol_duty_pct, sol_waits;
 };
 void ctl_safety(struct ctl_safety *s);
 /* 32-bit seed for a randomized run (STIM, stim.h): the STM32H7 hardware RNG;
@@ -145,6 +178,9 @@ struct ctl_state {
     unsigned long closer_max_ms, closer_duty_pct, closer_waits, hb_ms, failsafes;
     const char *failsafe;
     const char *reset;        /* por | pin | bor | sw | iwdg | wwdg | lpwr | other */
+    /* 0.11.6: solenoid limits */
+    const char *sol_lim;
+    unsigned long sol_max_ms, sol_duty_pct, sol_waits;
 };
 /* STATE;... into buf (n >= CTL_LINE_MAX + 1); returns its length */
 int ctl_format_state(char *buf, unsigned n, const struct ctl_state *s);

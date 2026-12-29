@@ -15,6 +15,9 @@
  *   - a channel switched on while TIM1 runs joins that run: nothing ever
  *     restarts, reloads or extends a running TIM1, so no output can stay
  *     high longer than CTL_MAX_ON_MS after the run started;
+ *   - except SOL_IN (0.11.6): it only ever starts a TIM1 run of its own
+ *     (its pulse cutoff); SOL_IN on while TIM1 runs is refused (trip), so
+ *     the per-pulse hardware cutoff never depends on another output's run;
  *   - TIM1 is stopped when its last channel is switched off.
  *
  * ISR-guarded: MARKER (PD8, GPIO; no timer channel on that pin), the closer
@@ -242,6 +245,16 @@ static void set_outputs(uint32_t want, uint32_t mask)
             goto done;
         }
         if (up & OUT_TIM1) {
+            if ((up & OUT_SOL) && (TIM1->CR1 & TIM_CR1_CEN)) {
+                /* 0.11.6: SOL_IN never joins a running TIM1 run. That run
+                 * (e.g. an EMOUT drive, up to CTL_MAX_ON_MS) was not sized
+                 * by this pulse's cutoff, so joining it would leave SOL
+                 * bounded only by the ISR-based TIM6. ctl.c never asks for
+                 * it (EMOUT is refused during a sensor run and a run starts
+                 * with every actuator off); if it ever does, fail safe. */
+                refuse(R_PULSE);
+                goto done;
+            }
             if (TIM1->CR1 & TIM_CR1_CEN) {
                 tim1_modes(next & OUT_TIM1); /* join: the run's end does not move */
             } else {

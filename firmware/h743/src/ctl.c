@@ -46,12 +46,13 @@ int ctl_format_state(char *buf, unsigned n, const struct ctl_state *s)
                     ";dut_hb=%s;dut_report_period_us=%s;dut_pid_odd=%lu;dut_q_max=%lu;usbh_isr_max_cyc=%lu;"
                     "usbh_isr_mean_cyc=%lu;rpt_max_cyc=%lu;rptlog_skipped=%lu;tx_refused=%lu"
                     ";closer_lim=%s;closer_max_ms=%lu;closer_duty_pct=%lu;closer_waits=%lu;hb_ms=%lu;failsafes=%lu;"
-                    "failsafe=%s;reset=%s",
+                    "failsafe=%s;reset=%s;sol_lim=%s;sol_max_ms=%lu;sol_duty_pct=%lu;sol_waits=%lu",
                     s->fw, s->tb_hz, s->ctl, s->run, s->drops, s->guard_latched, s->guard_crit_cyc, s->dut, s->vid,
                     s->pid, s->speed, s->binterval, s->period_us, s->lost, s->resync, s->hb, s->report_period_us,
                     s->pid_odd, s->q_max, s->isr_max_cyc, s->isr_mean_cyc, s->rpt_max_cyc, s->rptlog_skipped, s->tx_refused,
                     s->closer_lim ? s->closer_lim : "switch", s->closer_max_ms, s->closer_duty_pct, s->closer_waits,
-                    s->hb_ms, s->failsafes, s->failsafe ? s->failsafe : "none", s->reset ? s->reset : "other");
+                    s->hb_ms, s->failsafes, s->failsafe ? s->failsafe : "none", s->reset ? s->reset : "other",
+                    s->sol_lim ? s->sol_lim : "default", s->sol_max_ms, s->sol_duty_pct, s->sol_waits);
 }
 
 uint64_t ms_to_ticks(uint32_t ms) { return (uint64_t)ms * (TB_HZ / 1000u); }
@@ -208,6 +209,103 @@ static uint64_t closer_set(int on, uint64_t hold)
     return t;
 }
 
+/* ------------------------------------------------------------ solenoid / EM OUT limiter (ctl.h, 0.11.6)
+ * The closer limiter's rules for one more output each: credit in ticks x 100,
+ * signed, refilled at duty per elapsed tick, charged 100 per tick of physical
+ * on-time (from the on timestamp to the off timestamp or the worst-case end
+ * cut_at, whichever is first), capped at one worst-case pulse. A drive of
+ * `hold` starts only when credit >= its worst-case physical on-time
+ * (guard cutoff hold + margin, + cutoff slack), so over any window W the
+ * output is on at most dl_worst(max) + duty x W. */
+struct dlim {
+    uint32_t max_ms, duty;     /* active limits: commanded per-drive maximum, rolling duty % */
+    int64_t credit;            /* as of t; negative = debt */
+    uint64_t t;
+    int on;
+    uint64_t cut_at;           /* the current drive physically ends by then at the latest */
+    uint32_t trips0;           /* guard trips when it went on */
+    uint32_t waits;            /* drives delayed for credit */
+    uint8_t custom;            /* SOLLIM <max_ms> <duty_pct> */
+};
+static struct dlim sl, em;
+
+static uint64_t dl_hold(const struct dlim *l, uint64_t hold)
+{
+    uint64_t lim = ms_to_ticks(l->max_ms);
+    return hold < lim ? hold : lim;
+}
+
+static uint64_t dl_worst(const struct dlim *l, uint64_t hold)
+{
+    return us_to_ticks(guard_us(dl_hold(l, hold))) + us_to_ticks(CTL_CUT_SLACK_US);
+}
+
+static int64_t dl_cap(const struct dlim *l) { return (int64_t)dl_worst(l, ms_to_ticks(l->max_ms)) * 100; }
+
+static void dl_update(struct dlim *l, uint64_t now)
+{
+    if (now <= l->t) return;
+    uint64_t dt = now - l->t, on = 0;
+    if (l->on && l->cut_at > l->t) on = (now < l->cut_at ? now : l->cut_at) - l->t;
+    l->t = now;
+    if (dt > ((uint64_t)1 << 40)) dt = (uint64_t)1 << 40; /* ~1.5 h: far beyond any refill, no overflow */
+    if (on > dt) on = dt;
+    int64_t c = l->credit + (int64_t)(dt * l->duty) - (int64_t)(on * 100u);
+    l->credit = c > dl_cap(l) ? dl_cap(l) : c;
+}
+
+static int dl_ok(struct dlim *l, uint64_t now, uint64_t hold)
+{
+    dl_update(l, now);
+    return l->credit >= (int64_t)dl_worst(l, hold) * 100;
+}
+
+static uint32_t dl_wait_ms(const struct dlim *l, uint64_t hold)
+{
+    int64_t need = (int64_t)dl_worst(l, hold) * 100, per_ms = (int64_t)(ms_to_ticks(1) * l->duty);
+    return l->credit >= need ? 0 : (uint32_t)((need - l->credit + per_ms - 1) / per_ms);
+}
+
+/* the output went on at t for a drive of hold ticks (cutoff armed for it) */
+static void dl_on(struct dlim *l, uint64_t t, uint64_t hold)
+{
+    dl_update(l, t);
+    uint64_t cut = t + dl_worst(l, hold);
+    if (!l->on || cut < l->cut_at) l->cut_at = cut;
+    if (!l->on) l->trips0 = port_guard_trips();
+    l->on = 1;
+}
+
+static void dl_off(struct dlim *l, uint64_t t)
+{
+    dl_update(l, t);
+    l->on = 0;
+}
+
+static void dl_set(struct dlim *l, uint32_t max_ms, uint32_t duty)
+{
+    dl_update(l, tb_now());
+    l->max_ms = max_ms, l->duty = duty;
+    if (l->credit > dl_cap(l)) l->credit = dl_cap(l);
+}
+
+static void dl_reset(struct dlim *l, uint32_t max_ms, uint32_t duty)
+{
+    memset(l, 0, sizeof(*l));
+    l->max_ms = max_ms, l->duty = duty;
+    l->t = tb_now();
+    l->credit = dl_cap(l); /* boot: one full drive is allowed */
+}
+
+#if defined(CTL_TEST_HOOKS) || defined(CTL_TEST_LIMITS)
+void ctl_test_limits(uint32_t sol_max_ms, uint32_t sol_duty_pct, uint32_t em_duty_pct)
+{
+    dl_reset(&sl, sol_max_ms, sol_duty_pct);
+    dl_reset(&em, CTL_EM_MAX_MS, em_duty_pct);
+    sl.custom = 1;
+}
+#endif
+
 static void sol_drive(int on)
 {
     struct event e = {0};
@@ -226,6 +324,8 @@ static void sol_drive(int on)
     port_marker(on);
     if (!on) e.t = tb_now();
     port_irq_restore(s);
+    if (on) dl_on(&sl, e.t, run.duration); /* charged from before the pin went high */
+    else dl_off(&sl, e.t);                  /* to after it went low */
     run.sol_on = on;
     if (on) {
         run.t_cmd = e.t;
@@ -244,14 +344,26 @@ static void actuators_off(void)
     port_em(0, 0);
     port_marker(0);
     port_irq_restore(s);
+    uint64_t t = tb_now();
+    if (sl.on) dl_off(&sl, t);
+    if (em.on) dl_off(&em, t);
     if (run.sol_on) {
         struct event e = {0};
         e.kind = EV_SOL;
         e.ch = (uint8_t)(run.index > 255 ? 255 : run.index);
-        e.t = tb_now();
+        e.t = t;
         ev_push(&e);
     }
     run.sol_on = 0;
+}
+
+/* EM OUT still driven: its run is over once the cutoff time has passed or
+ * a guard trip forced every output off since it went on (then it is
+ * closed in the duty accounting here). */
+static int em_driven(uint64_t now)
+{
+    if (em.on && (now >= em.cut_at || port_guard_trips() != em.trips0)) dl_off(&em, now);
+    return em.on;
 }
 
 static uint64_t t_drive(void) { return run.have_sense ? run.t_sense : run.t_cmd; }
@@ -260,8 +372,10 @@ static uint64_t t_drive(void) { return run.have_sense ? run.t_sense : run.t_cmd;
  * off gap that follows it (interval - hold + phase). Done in 64-bit ticks.
  * The solenoid's commanded limits are enforced here whatever the plan says
  * (stim.c and the command checks already keep plans inside them): commanded
- * hold <= 498 ms, off gap >= CTL_MIN_OFF_US measured from the moment the pin
- * actually went low (sol_drive), so the commanded duty never exceeds 498/499.
+ * hold <= the solenoid limit (sl.max_ms, 100 ms by default; 0.11.5 allowed
+ * 498 ms), off gap >= CTL_MIN_OFF_US measured from the moment the pin
+ * actually went low (sol_drive); the rolling duty is enforced by the credit
+ * check before each pulse (ctl_poll).
  * The physical on time is bounded separately by the hardware pulse cutoff
  * (guard_us: hold + 2 ms, at most 500 ms): a poll that comes late can keep
  * the pin high past the commanded hold, never past that cutoff, and a pulse
@@ -271,8 +385,7 @@ static void cycle_plan(void)
     stim_next(&run.st, run.index, &run.cyc);
     uint64_t hold = us_to_ticks(run.cyc.hold_us);
     uint64_t span = us_to_ticks(run.cyc.iv_us) + us_to_ticks(run.cyc.phase_us);
-    if (run.kind == RUN_SENSOR && hold > ms_to_ticks(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS))
-        hold = ms_to_ticks(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS);
+    if (run.kind == RUN_SENSOR && hold > ms_to_ticks(sl.max_ms)) hold = ms_to_ticks(sl.max_ms); /* solenoid limit */
     if (run.kind == RUN_CLICK && hold > ms_to_ticks(cl.max_ms)) hold = ms_to_ticks(cl.max_ms); /* closer limit */
     run.duration = hold;
     run.gap = span > hold ? span - hold : 0;
@@ -519,16 +632,28 @@ void ctl_poll(uint64_t now)
         return;
     }
     if (!run.active || run.sol_on) return;
-    if (now < run.next_on) return;
-    if (run.waiting) sensor_result(); /* window timed out: flag 1, 2, 3 or 4 */
-    if (run.index >= run.count) {
-        run_done();
+    if (!run.planned) {
+        if (now < run.next_on) return;
+        if (run.waiting) sensor_result(); /* window timed out: flag 1, 2, 3 or 4 */
+        if (run.index >= run.count) {
+            run_done();
+            return;
+        }
+        if (run.index > 0 && now < run.off_done + run.gap) return;
+        run.index++;
+        run.have_sense = 0;
+        cycle_plan(); /* run.duration (guard cutoff, off edge) and the gap after it */
+        run.planned = 1;
+    }
+    /* solenoid rolling duty (0.11.6): wait until the credit covers this
+     * pulse's worst case (the SOLRUN checks keep the mean inside the limit,
+     * so this only stretches an off gap: late polls, long random holds) */
+    if (!dl_ok(&sl, now, run.duration)) {
+        if (!run.duty_wait) sl.waits++;
+        run.duty_wait = 1;
         return;
     }
-    if (run.index > 0 && now < run.off_done + run.gap) return;
-    run.index++;
-    run.have_sense = 0;
-    cycle_plan(); /* run.duration (guard cutoff, off edge) and the gap after it */
+    run.planned = run.duty_wait = 0;
     sol_drive(1);
     cycle_on(run.t_cmd);
     window_open(run.t_cmd, 0, 0);
@@ -686,6 +811,10 @@ void ctl_safety(struct ctl_safety *s)
     s->hb_ms = fs.hb_ms;
     s->failsafes = fs.count;
     s->failsafe = fs.last ? fs.last : "none";
+    s->sol_lim = sl.custom ? "custom" : "default";
+    s->sol_max_ms = sl.max_ms;
+    s->sol_duty_pct = sl.duty;
+    s->sol_waits = sl.waits;
 }
 
 /* Timing arguments: plain decimal digits only (no sign, no space, no
@@ -704,25 +833,33 @@ static int arg_u32(const char *a, uint32_t max, uint32_t *v)
     return 0;
 }
 
-/* Closer limits a click run (fixed, or the STIM armed for it) must fit:
+/* Closer (or solenoid) limits a run (fixed, or the STIM armed for it) must fit:
  * 0 ok, else the ERR reason. Per-closure: every hold <= max_ms. Duty: the
  * fixed pattern hold/interval, a random range its mean (hold_min + hold_max)
  * / (iv_min + iv_max) (uniform draws), AB/ABX both. */
-static const char *click_limits(uint32_t iv, uint32_t du)
+static const char *run_limits(uint32_t iv, uint32_t du, uint32_t max_ms, uint32_t duty)
 {
     const struct stim_cfg *c = &stim_armed;
     int fixed = c->mode == STIM_FIXED, a = c->mode == STIM_AB || c->mode == STIM_ABX;
-    if ((fixed || a) && du > cl.max_ms) return "hold";
-    if (!fixed && c->hold_max_ms > cl.max_ms) return "hold";
-    if ((fixed || a) && (uint64_t)du * 100u > (uint64_t)cl.duty * iv) return "duty";
-    if (!fixed && ((uint64_t)c->hold_min_ms + c->hold_max_ms) * 100u > (uint64_t)cl.duty * ((uint64_t)c->iv_min_ms + c->iv_max_ms))
+    if ((fixed || a) && du > max_ms) return "hold";
+    if (!fixed && c->hold_max_ms > max_ms) return "hold";
+    if ((fixed || a) && (uint64_t)du * 100u > (uint64_t)duty * iv) return "duty";
+    if (!fixed && ((uint64_t)c->hold_min_ms + c->hold_max_ms) * 100u > (uint64_t)duty * ((uint64_t)c->iv_min_ms + c->iv_max_ms))
         return "duty";
     return 0;
 }
 
+static const char *click_limits(uint32_t iv, uint32_t du) { return run_limits(iv, du, cl.max_ms, cl.duty); }
+
 static void closerlim_reply(void)
 {
     out("CLOSERLIM;profile=%s;max_ms=%lu;duty_pct=%lu", cl_name[cl.prof], (unsigned long)cl.max_ms, (unsigned long)cl.duty);
+}
+
+static void sollim_reply(void)
+{
+    out("SOLLIM;profile=%s;max_ms=%lu;duty_pct=%lu", sl.custom ? "custom" : "default", (unsigned long)sl.max_ms,
+        (unsigned long)sl.duty);
 }
 
 /* CLOSE | OPEN | PULSE <ms>: the closer by hand. CLOSE = PULSE <max_ms>
@@ -819,14 +956,18 @@ static void command(char *s)
     int targs = !arg_u32(a1, CTL_MAX_INTERVAL_MS, &iv) && !arg_u32(a2, CTL_MAX_INTERVAL_MS, &du) &&
                 !arg_u32(a3, 100000u, &n) && iv && du && n && du < iv && !a4;
     if (!strcmp(cmd, "SOLRUN") || !strcmp(cmd, "EMRUN")) {
+        const char *lim = targs ? run_limits(iv, du, sl.max_ms, sl.duty) : 0;
         if (!targs || du > CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS)
             out("ERR;cmd=%s;reason=args", cmd);
-        else if (!stim_base_ok((long)du))
-            out("ERR;cmd=%s;reason=hold", cmd);
+        else if (!stim_base_ok((long)du) || lim) /* solenoid limit (0.11.6): hold = per pulse, duty = mean */
+            out("ERR;cmd=%s;reason=%s;max_ms=%lu;duty_pct=%lu", cmd, lim ? lim : "hold", (unsigned long)sl.max_ms,
+                (unsigned long)sl.duty);
         else if (port_guard_latched())
             out("ERR;cmd=%s;reason=guard", cmd);
+        else if (em_driven(tb_now())) /* EM OUT and SOL share TIM1: EMOUT OFF first */
+            out("ERR;cmd=%s;reason=em_on", cmd);
         else
-            run_start(iv, du, n);
+            run_start(iv, du, n); /* still turns every actuator off first */
     } else if (!strcmp(cmd, "CLICKCH")) {
         /* CLICKCH <b<n>|k<usage>|off> [gnd|vcc|matrix] [sense|act] */
         struct click_cfg c;
@@ -880,11 +1021,33 @@ static void command(char *s)
             out("ERR;cmd=EMOUT;reason=guard");
             return;
         }
+        /* 0.11.6: no EM drive during a whole sensor run (initial delay and
+         * off gaps included): SOL_IN and EM IN1/IN2 share TIM1, and a SOL
+         * pulse must start a TIM1 run of its own (guard.c). OFF always works. */
+        if ((in1 || in2) && run.active && run.kind == RUN_SENSOR) {
+            out("ERR;cmd=EMOUT;reason=busy");
+            return;
+        }
+        /* EM OUT duty (0.11.6): a drive whose 500 ms run is over (cutoff
+         * time passed, or a guard trip since it went on) is finished; a new
+         * one needs credit for a whole run. A repeat while the run lasts only
+         * joins it (guard.c): nothing new to charge. */
+        uint64_t hold = ms_to_ticks(CTL_EM_MAX_MS), now = tb_now();
+        em_driven(now);
+        if ((in1 || in2) && !em.on && !dl_ok(&em, now, hold)) {
+            out("ERR;cmd=EMOUT;reason=duty;wait_ms=%lu;duty_pct=%lu", (unsigned long)dl_wait_ms(&em, hold),
+                (unsigned long)em.duty);
+            return;
+        }
         /* no commanded width: the hardware cutoff is the max-on limit */
         uint32_t s = port_irq_save();
-        if (in1 || in2) port_guard_pulse(CTL_MAX_ON_MS * 1000u);
+        uint64_t t = tb_now(); /* before the pins go high */
+        if (in1 || in2) port_guard_pulse(guard_us(hold));
         port_em(in1, in2);
+        if (!in1 && !in2) t = tb_now(); /* after they went low */
         port_irq_restore(s);
+        if (in1 || in2) dl_on(&em, t, hold);
+        else if (em.on) dl_off(&em, t);
         out("EMOUT;state=%s", a1);
     } else if (!strcmp(cmd, "CLOSE") || !strcmp(cmd, "OPEN") || !strcmp(cmd, "PULSE")) {
         closer_cmd(cmd, a1, a2);
@@ -902,6 +1065,19 @@ static void command(char *s)
             else if (hall) cl_set_limits(CL_HALL, CTL_HALL_MAX_MS, CTL_HALL_DUTY_PCT);
             else cl_set_limits(CL_CUSTOM, mx, dt);
             closerlim_reply();
+        }
+    } else if (!strcmp(cmd, "SOLLIM")) {
+        /* SOLLIM [DEFAULT | <max_ms> <duty_pct>]: solenoid limits (ctl.h), tighter than the default only */
+        uint32_t mx = 0, dt = 0;
+        int def = a1 && !strcmp(a1, "DEFAULT") && !a2;
+        int custom = a1 && a2 && !a3 && !arg_u32(a1, CTL_SOL_MAX_MS, &mx) && !arg_u32(a2, CTL_SOL_DUTY_PCT, &dt) && mx && dt;
+        if (!a1) sollim_reply();
+        else if (!def && !custom) out("ERR;cmd=SOLLIM;reason=args;max_ms=%u;duty_pct=%u", CTL_SOL_MAX_MS, CTL_SOL_DUTY_PCT);
+        else if (run.active || sl.on) out("ERR;cmd=SOLLIM;reason=busy");
+        else {
+            dl_set(&sl, def ? CTL_SOL_MAX_MS : mx, def ? CTL_SOL_DUTY_PCT : dt);
+            sl.custom = (uint8_t)!def;
+            sollim_reply();
         }
     } else if (!strcmp(cmd, "HEARTBEAT")) {
         /* HEARTBEAT [<ms>]: host silence that stops an active run (2000..60000) */
@@ -964,6 +1140,8 @@ void ctl_reset(void)
     fs.rx_seen = cmdq_rx_bytes();
     fs.hb_t = tb_now();
     cl_reset();
+    dl_reset(&sl, CTL_SOL_MAX_MS, CTL_SOL_DUTY_PCT);
+    dl_reset(&em, CTL_EM_MAX_MS, CTL_EM_DUTY_PCT);
     memset(&run, 0, sizeof(run));
     memset(&cfg, 0, sizeof(cfg));
     memset(&stim_armed, 0, sizeof(stim_armed));

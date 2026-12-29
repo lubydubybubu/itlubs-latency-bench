@@ -460,9 +460,15 @@ static void board_reset(void)
     cmdq_reset();
     guard_init();
     ctl_reset(); /* after guard_init, as in main.c (trip count baseline) */
+    /* these cases test the guard with pulses up to 498 ms and repeated EMOUT,
+     * which the 0.11.6 solenoid / EM OUT limits refuse: limiter at 498 ms /
+     * 100 % (never binds); prod_limits() restores the production limits */
+    ctl_test_limits(CTL_MAX_ON_MS - CTL_GUARD_MARGIN_MS, 100, 100);
     guard_audit();
     sync();
 }
+
+static void prod_limits(void) { ctl_reset(); }
 
 static void loop_pass(void)
 {
@@ -558,8 +564,118 @@ static int g_hw(void)
     if (lvl[P_SOL] || max_on[P_SOL] > lim || max_on[P_SOL] + TICK < lim)
         fail("hw SOLRUN", "SOL high for %.3f ms (cutoff %.3f)", tms(on_max(P_SOL)), tms(lim));
     check_common("hw SOLRUN", MS(1000)); /* MARKER is ISR-guarded: not cut without the ISR */
+
+    /* production limits (0.11.6): the longest accepted pulse is cut by TIM1
+     * at 100 + 2 ms with the main loop stuck */
+    board_reset();
+    prod_limits();
+    cmd("SOLRUN 300 150 1");
+    if (!count("ERR;cmd=SOLRUN;reason=hold;max_ms=100;duty_pct=20")) fail("hw SOLRUN prod", "150 ms accepted");
+    cmd("SOLRUN 500 100 1");
+    while (!lvl[P_SOL] && now < MS(100)) run_until(now + US(100), US(100));
+    if (!lvl[P_SOL]) fail("hw SOLRUN prod", "pulse not on");
+    isr_dead = 1;
+    advance_to(now + MS(600));
+    lim = MS(CTL_SOL_MAX_MS + CTL_GUARD_MARGIN_MS);
+    if (lvl[P_SOL] || max_on[P_SOL] > lim || max_on[P_SOL] + TICK < lim)
+        fail("hw SOLRUN prod", "SOL high for %.3f ms (cutoff %.3f)", tms(on_max(P_SOL)), tms(lim));
+    check_common("hw SOLRUN prod", MS(1000));
     printf("hw: TIM1 cuts IN1 at %.3f ms and SOL_IN at %.3f ms with no ISR and no main loop\n", tms(em_on),
            tms(max_on[P_SOL]));
+    return 0;
+}
+
+/* PR #32 review (0.11.6): EMOUT FWD sent in the initial delay of a sensor
+ * run let SOL_IN join EM OUT's 500 ms TIM1 run, so with the ISRs dead SOL
+ * stayed high 490 ms instead of <= 102 ms. Production limits, main loop
+ * stuck and ISRs dead once SOL is on; EMOUT sent in the initial delay, in
+ * each inter-pulse gap and mid-pulse. Then the guard itself: SOL_IN asked
+ * on while an EM run holds TIM1 is refused (trip), never joined. */
+static void mixed_check(const char *what)
+{
+    uint64_t lim = MS(CTL_SOL_MAX_MS + CTL_GUARD_MARGIN_MS);
+    if (lvl[P_SOL] || on_max(P_SOL) > lim)
+        fail(what, "SOL high for %.3f ms (cutoff %.3f), still high=%d", tms(on_max(P_SOL)), tms(lim), lvl[P_SOL]);
+    if (max_on[P_EM1] || max_on[P_EM2]) fail(what, "EM driven during the sensor run");
+    check_common(what, MS(1000));
+}
+
+static int g_mixed(void)
+{
+    char what[64];
+    int cases = 0;
+    /* the review's sequence: EMOUT FWD right after SOLRUN (initial delay) */
+    board_reset();
+    prod_limits();
+    cmd("SOLRUN 500 100 1");
+    cmd("EMOUT FWD");
+    if (!count("ERR;cmd=EMOUT;reason=busy") || count("EMOUT;state=FWD")) fail("mixed delay", "EMOUT accepted");
+    while (!lvl[P_SOL] && now < MS(100)) run_until(now + US(100), US(100));
+    if (!lvl[P_SOL]) fail("mixed delay", "pulse not on");
+    cmd("EMOUT REV"); /* mid-pulse */
+    isr_dead = 1;
+    advance_to(now + MS(600));
+    mixed_check("mixed delay");
+    cases++;
+    /* EMOUT in the k-th inter-pulse gap, then the main loop and ISRs die
+     * in the next pulse */
+    for (int k = 1; k <= 3; k++) {
+        snprintf(what, sizeof what, "mixed gap %d", k);
+        board_reset();
+        prod_limits();
+        cmd("SOLRUN 500 100 5");
+        for (int p = 0; p < k; p++) {
+            while (!lvl[P_SOL] && now < MS(3000)) run_until(now + US(100), US(100));
+            while (lvl[P_SOL] && now < MS(3000)) run_until(now + US(100), US(100));
+        }
+        run_until(now + MS(50), US(100)); /* well inside the gap */
+        if (lvl[P_SOL]) fail(what, "not in a gap");
+        cmd(k & 1 ? "EMOUT FWD" : "EMOUT REV");
+        if (!count("ERR;cmd=EMOUT;reason=busy") || count("EMOUT;state=")) fail(what, "EMOUT accepted in a gap");
+        cmd("EMOUT OFF"); /* always allowed */
+        if (!count("EMOUT;state=OFF")) fail(what, "EMOUT OFF refused");
+        while (!lvl[P_SOL] && now < MS(5000)) run_until(now + US(100), US(100));
+        if (!lvl[P_SOL]) fail(what, "next pulse not on");
+        isr_dead = 1;
+        advance_to(now + MS(600));
+        mixed_check(what);
+        cases++;
+    }
+    /* SOLRUN while EM OUT is on: refused; after EMOUT OFF it runs */
+    board_reset();
+    prod_limits();
+    cmd("EMOUT FWD");
+    cmd("SOLRUN 500 100 1");
+    settle();
+    if (!count("ERR;cmd=SOLRUN;reason=em_on") || count("RUN;mode=")) fail("mixed em on", "SOLRUN accepted with EM on");
+    if (!lvl[P_EM1]) fail("mixed em on", "refused SOLRUN changed EM");
+    cmd("EMOUT OFF");
+    cmd("SOLRUN 500 100 1");
+    if (!count("RUN;mode=")) fail("mixed em on", "SOLRUN refused after EMOUT OFF");
+    cases++;
+    /* ... and once EM OUT's 500 ms run is over, without an OFF */
+    board_reset();
+    prod_limits();
+    cmd("EMOUT FWD");
+    run_until(MS(520), US(500));
+    cmd("SOLRUN 500 100 1");
+    if (count("reason=em_on") || !count("RUN;mode=")) fail("mixed em over", "SOLRUN refused after the EM run ended");
+    cases++;
+    /* the guard alone: SOL_IN on while EM holds TIM1 never joins its run */
+    board_reset();
+    cmd("EMOUT FWD");
+    settle();
+    port_guard_pulse((CTL_SOL_MAX_MS + CTL_GUARD_MARGIN_MS) * 1000u);
+    port_sol(1);
+    settle();
+    if (lvl[P_SOL] || lvl[P_EM1] || !guard_latched()) fail("mixed guard", "SOL joined EM's TIM1 run (SOL=%d EM=%d)", lvl[P_SOL], lvl[P_EM1]);
+    isr_dead = 1;
+    advance_to(now + MS(900));
+    if (max_on[P_SOL]) fail("mixed guard", "SOL was high %.3f ms", tms(on_max(P_SOL)));
+    check_common("mixed guard", MS(1000));
+    cases++;
+    printf("mixed: %d EM/SOL interleavings, SOL never joins an EM run, cut by %u ms with ISRs dead\n", cases,
+           CTL_SOL_MAX_MS + CTL_GUARD_MARGIN_MS);
     return 0;
 }
 
@@ -992,6 +1108,7 @@ int main(int argc, char **argv)
     const char *g = argc > 1 ? argv[1] : "";
     int all = !*g, n = 0;
     if (all || !strcmp(g, "hw")) n += g_hw() == 0;
+    if (all || !strcmp(g, "mixed")) n += g_mixed() == 0;
     if (all || !strcmp(g, "masked")) n += g_masked() == 0;
     if (all || !strcmp(g, "repeat")) n += g_repeat() == 0;
     if (all || !strcmp(g, "solrun")) n += g_solrun() == 0;
