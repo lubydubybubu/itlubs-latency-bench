@@ -108,6 +108,8 @@ v0.9 보드 전용 페이지입니다(펌웨어 `firmware/h743` 0.11.x). 빌드 
 
 더 읽을 곳: 보드 설계 [hardware/README.md](hardware/README.md) · 회로 시뮬레이션 [hardware/sim/README.md](hardware/sim/README.md) · 펌웨어 [firmware/h743](firmware/h743), 기준 기기 [firmware/refdev](firmware/refdev) · 웹 페이지 [web/benchmark](web/benchmark)
 
+자석축 스위치 벤치(스트로크, 자성, 키압 곡선 측정)는 별도 저장소 [lubydubybubu/itlubs-switch-bench](https://github.com/lubydubybubu/itlubs-switch-bench)로 옮겼습니다.
+
 ## Contents
 
 ```
