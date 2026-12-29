@@ -190,6 +190,34 @@ jobs:
           retention-days: 3
           name: kicad-drc-report
           path: hardware/kicad/drc-*.rpt
+  switch-bench-sim:
+    # Hall switch magnet model for hardware/switch-bench (design study): analytic cross-check + range checks.
+    runs-on: [self-hosted, infra]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install magpylib numpy
+      - name: magnet model (on-axis analytic vs magpylib, sanity bounds, joint tilt inversion recovers synthetic truth, 1D clipping, TMAG timing)
+        working-directory: hardware/switch-bench/sim
+        run: python3 magnet_sim.py --check
+  switch-bench-cad:
+    # CadQuery model of the switch bench: dimensions in step with DESIGN.md / sim, keep-out distances, no overlaps.
+    runs-on: [self-hosted, infra]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cadquery-${{ runner.os }}-2.8
+      - run: pip install cadquery==2.8.0
+      - name: geometry checks (card at -5.0 mm and insertable from below, 2.0 mm magnet gap, pusher on axis, keep-out distances, all-pair overlaps in 31 poses incl. press/bottom/wobble/transitions, camera line of sight)
+        working-directory: hardware/switch-bench/cad
+        run: python3 rig.py --check
   sim:
     runs-on: [self-hosted, infra]
     steps:
