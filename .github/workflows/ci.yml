@@ -190,6 +190,22 @@ jobs:
           retention-days: 3
           name: kicad-drc-report
           path: hardware/kicad/drc-*.rpt
+  sensor-jig-cad:
+    # CadQuery model of the sensor (motion) latency jig: slide stops/coupling, fasteners, insertion paths, jaw sweep, no overlaps.
+    runs-on: [self-hosted, infra]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cadquery-${{ runner.os }}-2.8
+      - run: pip install cadquery==2.8.0
+      - name: geometry checks (surface 0.5 mm under the rest plane incl. tape, slide rigidly on the plunger, home bridge and end screw take both impacts, MGN7H 12x13 bar screws, fastener stacks, M6 nut drop-in path, lead screw retention, jaw pivot sweep 32 poses, 5 skated dummies - pad contact and skate support, H2D fit, all-pair overlaps in 11 poses)
+        working-directory: hardware/sensor-jig/cad
+        run: python3 jig.py --check
   sim:
     runs-on: [self-hosted, infra]
     steps:
