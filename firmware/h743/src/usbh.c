@@ -422,17 +422,31 @@ static struct {
 static uint8_t ctl_buf[1024] __attribute__((aligned(32)));
 static uint8_t dev_addr, mps0;
 
-/* a string descriptor the enumeration read (ctl_buf, got bytes): keep its UTF-16LE payload */
-static void desc_keep_str(uint8_t *dst, uint8_t *len, uint8_t *ok, uint16_t got)
+/* a string descriptor the enumeration read (ctl_buf, got bytes): its UTF-16LE payload length
+ * (whole code units, cut at USBH_STR_KEEP), -1 if it is not a string descriptor */
+static int desc_str_len(uint16_t got)
 {
-    if (got < 2 || ctl_buf[1] != 3) return;
+    if (got < 2 || ctl_buf[1] != 3) return -1;
     uint16_t n = ctl_buf[0] < got ? ctl_buf[0] : got;
     n = n >= 2 ? (uint16_t)(n - 2u) : 0u;
     n &= (uint16_t)~1u; /* whole code units */
-    if (n > USBH_STR_KEEP) n = USBH_STR_KEEP;
-    memcpy(dst, ctl_buf + 2, n);
-    *len = (uint8_t)n;
-    *ok = 1;
+    return n > USBH_STR_KEEP ? (int)USBH_STR_KEEP : (int)n;
+}
+/* the product string: kept as read */
+static void desc_keep_product(uint16_t got)
+{
+    int n = desc_str_len(got);
+    if (n < 0) return;
+    memcpy(desc.product, ctl_buf + 2, (unsigned)n);
+    desc.product_len = (uint8_t)n, desc.product_ok = 1;
+}
+/* the serial number string: never kept (0.11.10), only that it was read, its length and its hash */
+static void desc_note_serial(uint16_t got)
+{
+    int n = desc_str_len(got);
+    if (n < 0) return;
+    desc.serial_hash = usbh_str_hash(ctl_buf + 2, (unsigned)n);
+    desc.serial_len = (uint8_t)n, desc.serial_ok = 1;
 }
 
 struct opt_req {
@@ -1179,9 +1193,8 @@ void usbh_poll(uint64_t now)
             /* a device that points iProduct at its serial number string (same index) has no
              * product name: that string is the serial and is never kept as the product */
             else if (ix && ix == we.i_product && ix != we.i_serial && o->idx == 0x0409)
-                desc_keep_str(desc.product, &desc.product_len, &desc.product_ok, ct.got);
-            if (ix && ix == we.i_serial && o->idx == 0x0409)
-                desc_keep_str(desc.serial, &desc.serial_len, &desc.serial_ok, ct.got);
+                desc_keep_product(ct.got);
+            if (ix && ix == we.i_serial && o->idx == 0x0409) desc_note_serial(ct.got);
         }
         we.iopt++;
         opt_next(now);

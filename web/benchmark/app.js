@@ -477,7 +477,11 @@
   function onLine(t, line) {
     if (t !== app.t) return; // a closed transport
     if (line.startsWith("MCD;")) app.mcdLines++; // packed motion samples: counted, not logged (thousands per capture)
-    else logLine(line.trim());
+    else {
+      // DUT information lines are not logged as sent (summarized when the set ends); serial=<value> is masked anywhere
+      const shown = P.logText(line);
+      if (shown) logLine(shown);
+    }
     const m = P.parseLine(line);
     if (!m) return;
     if (m.type === "state") m.tok = app.statusQ.shift() || null; // the STATUS this line answers; none = unsolicited
@@ -548,7 +552,11 @@
       case "dutdesc":
       case "dutraw":
       case "dutinfo":
-        if (DI.feed(app.devInfo, m)) devInfoApply();
+        if (DI.feed(app.devInfo, m)) {
+          devInfoApply();
+          const s = app.devSummary;
+          logLine(`(기기 정보 수신: ${app.devInfo.lines + 1}줄${s && !s.complete ? ` · 불완전: ${s.problems.join(", ")}` : ""})`);
+        }
         break;
       case "dutrate":
         app.dut.rate = m;
@@ -2383,10 +2391,10 @@
     }
     const parts = [];
     for (const x of s.interfaces) parts.push(`인터페이스 ${x.if}: ${x.text || "해석할 항목 없음"} (리포트 디스크립터 ${x.len} B)`);
-    if (s.serial) parts.push("시리얼 번호 있음 (페이지에만 표시, 내보내지 않음)");
+    if (s.serialPresent) parts.push("시리얼 번호 있음 (값은 받지도 보이지도 내보내지도 않음)");
     if (s.wireless.guess) parts.push(`무선 수신기로 추정 (${s.wireless.why})`);
     if (s.manufacturerIndex) parts.push("제조사 문자열은 Windows처럼 읽지 않습니다: 직접 입력하세요");
-    if (!s.complete) parts.push("일부 줄이 빠졌습니다: ‘기기 정보 다시 받기’를 누르세요");
+    if (!s.complete) parts.push(`${s.problems.filter((x) => x !== "pending").map((x) => DI.PROBLEM_TEXT[x] || x).join(" · ") || DI.PROBLEM_TEXT.pending}: ‘기기 정보 다시 받기’를 누르세요`);
     $("devInfoNote").textContent = parts.join(" · ");
   }
   function devInfoFields() {

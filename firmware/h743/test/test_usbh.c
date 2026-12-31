@@ -1711,7 +1711,9 @@ static void devinfo_capture(void)
           "devinfo win: configuration descriptor %u/%u", ds->cfg_len, cfg_len);
     CHECK(ds->product_ok && ds->product_len == 6 && !memcmp(ds->product, "D" "\0" "U" "\0" "T" "\0", 6),
           "devinfo win: product %u", ds->product_len);
-    CHECK(ds->serial_ok && ds->serial_len == 6, "devinfo win: serial");
+    /* 0.11.10: the serial number is not kept, only its length and hash (every string here is "DUT") */
+    CHECK(ds->serial_ok && ds->serial_len == 6 && ds->serial_hash == usbh_str_hash((const uint8_t *)"D\0U\0T\0", 6),
+          "devinfo win: serial");
     CHECK(ds->langid == 0x0409, "devinfo win: langid %04x", ds->langid);
     CHECK(ds->rdesc_len[0] == sizeof rd_mouse && !memcmp(ds->rdesc[0], rd_mouse, sizeof rd_mouse),
           "devinfo win: report descriptor %u", ds->rdesc_len[0]);
@@ -1747,6 +1749,13 @@ static void devinfo_capture(void)
     CHECK(usbh_info()->state == USBH_RUN, "devinfo same index: state");
     CHECK(!ds->product_ok && !ds->product_len && ds->serial_ok && ds->serial_len == 6,
           "devinfo same index: product %d/%u, serial %d", ds->product_ok, ds->product_len, ds->serial_ok);
+    /* the serial text is nowhere in what usbh keeps for DUTINFO (0.11.10) */
+    {
+        const uint8_t *b = (const uint8_t *)ds;
+        int found = 0;
+        for (size_t i = 0; i + 6 <= sizeof *ds; i++) found |= !memcmp(b + i, "D\0U\0T\0", 6);
+        CHECK(!found, "devinfo same index: the serial text is kept");
+    }
     n_ok++;
 
     /* every optional request STALLs: strings not ok, the rest kept */

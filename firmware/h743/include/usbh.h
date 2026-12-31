@@ -40,10 +40,13 @@ struct usbh_info {
 
 /* Descriptors as the enumeration received them (0.11.9, DUTINFO): copies of
  * what the Windows-like (or MIN) sequence already read, nothing is requested
- * for them. Reset at attach and detach. Strings are the raw UTF-16LE payload
- * (after bLength/bDescriptorType) of the serial number and product string
- * descriptors; the manufacturer string is never read (Windows' hub driver
- * does not ask for it either, ENUMERATION.md), only its index is known. */
+ * for them. Reset at attach and detach. The product string is kept as its raw
+ * UTF-16LE payload (after bLength/bDescriptorType). The serial number string
+ * is never kept (0.11.10): only that it was read, its length and a hash of its
+ * payload (usbh_str_hash), so DUTINFO can tell a product string that repeats
+ * the serial without holding the serial itself. The manufacturer string is
+ * never read (Windows' hub driver does not ask for it either, ENUMERATION.md),
+ * only its index is known. */
 #define USBH_STR_KEEP 126u   /* string bytes kept (63 UTF-16 code units) */
 #define USBH_CFG_KEEP 512u   /* configuration descriptor bytes kept */
 #define USBH_RDESC_KEEP 1024u /* report descriptor bytes kept per interface (= the control buffer) */
@@ -53,14 +56,22 @@ struct usbh_desc {
     uint8_t cfg[USBH_CFG_KEEP];
     uint16_t cfg_len;                  /* bytes in cfg[] */
     uint16_t cfg_total;                /* wTotalLength (cfg_len < cfg_total: cut) */
-    uint8_t product[USBH_STR_KEEP], serial[USBH_STR_KEEP];
-    uint8_t product_len, serial_len;   /* bytes in product[] / serial[] */
+    uint8_t product[USBH_STR_KEEP];
+    uint32_t serial_hash;              /* usbh_str_hash of the serial payload (the bytes are not kept) */
+    uint8_t product_len, serial_len;   /* bytes in product[] / of the serial payload (cut at USBH_STR_KEEP) */
     uint8_t product_ok, serial_ok;     /* the string request succeeded (an empty string is ok with len 0) */
     uint16_t langid;                   /* first LANGID of string 0 (0 = not read / none) */
     uint8_t rdesc[HID_MAX_IFACES][USBH_RDESC_KEEP];
     uint16_t rdesc_len[HID_MAX_IFACES]; /* bytes received for usbh_info.ifc[i] (0 = none) */
 };
 const struct usbh_desc *usbh_desc(void);
+/* FNV-1a over a string payload: compares the product string with the serial without keeping the serial */
+static inline uint32_t usbh_str_hash(const uint8_t *s, unsigned n)
+{
+    uint32_t h = 2166136261u;
+    for (unsigned i = 0; i < n; i++) h = (h ^ s[i]) * 16777619u;
+    return h;
+}
 
 /* One captured IN report (ring filled by the OTG_HS ISR). */
 #define USBH_RPT_MAX 64 /* bytes kept per report; a longer (high-bandwidth) packet is read whole, len says how long */

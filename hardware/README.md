@@ -460,7 +460,7 @@ FS 1 kHz와 HS 8 kHz에서는 호스트가 (마이크로)프레임마다 IN을 �
 
 ## 4. 펌웨어와 웹
 
-### 4.1 펌웨어 골격 (`firmware/h743`, 0.11.9)
+### 4.1 펌웨어 골격 (`firmware/h743`, 0.11.10)
 
 STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = stm32cube`)로 작성했습니다. CI의 `h743` 잡이 `pio run`으로 빌드합니다.
 
@@ -469,7 +469,7 @@ STM32CubeH7 HAL과 ST USB 디바이스 라이브러리(PlatformIO `framework = s
 | 클럭 400 MHz, HSI48 → OTG_FS | 구현 |
 | TIM2 64비트 타임베이스, CH1/CH3 하드웨어 캡처(SENSE1, MOTION) | 구현 |
 | TIM2_CH2 슬라이드 시작 캡처(PA1, 보드 v1.1 J21, 0.11.8): 접점 채터·잡음 거르기(`slide.c`), `RES`의 `slide`/`slide_us`/`e2e_us`/`wake_us`(3.8) | 구현(실보드 검증 전, 3.8 끝) |
-| DUT 정보(0.11.9, `devinfo.c`): 열거가 이미 읽은 장치·구성·리포트 디스크립터와 제품/시리얼 문자열을 `DUTDESC`/`DUTRAW`/`DUTINFO` 줄로, 구성 직후 1회와 `DUTINFO` 명령 때, 측정·POLLRATE·MCAP 중에는 보내지 않음. DUT로 가는 요청은 그대로([docs/device-auto-info.md](../docs/device-auto-info.md)) | 구현(호스트 테스트) |
+| DUT 정보(0.11.9, `devinfo.c`; 0.11.10: 시리얼은 있음/없음만, 수집량 상한): 열거가 이미 읽은 장치·구성·리포트 디스크립터와 제품 문자열, 시리얼 유무를 `DUTDESC`/`DUTRAW`/`DUTINFO` 줄로, 구성 직후 1회와 `DUTINFO` 명령 때, 측정·POLLRATE·MCAP 중에는 보내지 않음. DUT로 가는 요청은 그대로([docs/device-auto-info.md](../docs/device-auto-info.md)) | 구현(호스트 테스트) |
 | SOL_SENSE (EXTI + TIM2 카운터) | 구현, TIM4 캡처로 이전 예정 |
 | CONTROL CDC 명령 파서와 출력 | 구현 |
 | 클로저(1채널) `CLOSE/OPEN/PULSE`, `MARKER` 미러 | 구현. 0.11.5부터 클로저 핀도 가드가 씀(ISR 차단, 아래) |

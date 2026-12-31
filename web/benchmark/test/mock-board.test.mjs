@@ -25,7 +25,7 @@ test("STATUS -> STATE in the firmware format", () => {
   const { lines, send } = rig();
   send("STATUS");
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^STATE;fw=itlubs-bench-0\.11\.9;tb_hz=200000000;ctl=\d+;run=0;drops=0;guard_latched=0;guard_crit_cyc=\d+;dut=configured;dut_vid=[0-9a-f]{4};dut_pid=[0-9a-f]{4};dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0;dut_hb=1;dut_report_period_us=1000;dut_pid_odd=\d+;dut_q_max=\d+;usbh_isr_max_cyc=\d+;usbh_isr_mean_cyc=\d+;rpt_max_cyc=\d+;rptlog_skipped=\d+;tx_refused=\d+;closer_lim=switch;closer_max_ms=498;closer_duty_pct=50;closer_waits=0;hb_ms=10000;failsafes=0;failsafe=none;reset=por;sol_lim=default;sol_max_ms=100;sol_duty_pct=20;sol_waits=0$/);
+  assert.match(lines[0], /^STATE;fw=itlubs-bench-0\.11\.10;tb_hz=200000000;ctl=\d+;run=0;drops=0;guard_latched=0;guard_crit_cyc=\d+;dut=configured;dut_vid=[0-9a-f]{4};dut_pid=[0-9a-f]{4};dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0;dut_hb=1;dut_report_period_us=1000;dut_pid_odd=\d+;dut_q_max=\d+;usbh_isr_max_cyc=\d+;usbh_isr_mean_cyc=\d+;rpt_max_cyc=\d+;rptlog_skipped=\d+;tx_refused=\d+;closer_lim=switch;closer_max_ms=498;closer_duty_pct=50;closer_waits=0;hb_ms=10000;failsafes=0;failsafe=none;reset=por;sol_lim=default;sol_max_ms=100;sol_duty_pct=20;sol_waits=0$/);
   const m = P.parseLine(lines[0]);
   assert.ok(P.checkFirmware(m.fw).ok);
   assert.deepEqual([m.closerLim, m.closerMaxMs, m.closerDutyPct, m.closerWaits, m.hbMs, m.failsafes, m.failsafe, m.reset], ["switch", 498, 50, 0, 10000, 0, "none", "por"]);

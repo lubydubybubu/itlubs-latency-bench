@@ -96,7 +96,7 @@
  *                                                  are allowed to), failed; port resets; attach to
  *                                                  configured in ms
  *   ENUM;mode=<win|min>;leds=<n>                   ENUM reply
- *   DUTDESC;vid=;pid=;bcd_usb=;bcd_dev=;...;product=<hex>;serial=<hex>   (0.11.9) device information,
+ *   DUTDESC;vid=;pid=;...;product=<hex>;serial=<present|none>  (0.11.9; 0.11.10: no serial text) device info,
  *   DUTRAW;kind=<dev|cfg|rdesc>;...;off=;hex=      raw descriptors and DUTINFO;state=done;lines=<n>:
  *                                                  once after DUTENUM when nothing measures, and on
  *                                                  DUTINFO (devinfo.h has the fields)
@@ -175,7 +175,7 @@
 #include "usbh.h"
 #include "iwdg.h"
 
-#define FW_VERSION "0.11.9"
+#define FW_VERSION "0.11.10"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 

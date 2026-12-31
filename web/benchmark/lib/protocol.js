@@ -42,6 +42,40 @@
   // DUT information lines (DUTDESC / DUTRAW / DUTINFO and the DUTINFO command, src/devinfo.c) arrived in 0.11.9: the
   // descriptors the enumeration already read (nothing extra is asked of the DUT). Older firmware: ERR;cmd=DUTINFO;reason=unknown.
   const DEVINFO_SINCE_PATCH = 9;
+  // 0.11.10: DUTDESC carries serial=present|none instead of the serial number's hex (it identifies one unit). The page
+  // never keeps the serial text from any firmware: scrubDutDesc below drops it as the line is parsed.
+  const SERIAL_PRESENCE_SINCE_PATCH = 10;
+
+  // DUTDESC fields with the serial number's text taken out, right where the line is parsed: serial = "present" | "none"
+  // (0.11.9 sent the UTF-16LE hex), and product = "none" when it repeats the serial (same text after the control
+  // characters, trailing NULs and spaces are dropped). Nothing past this function sees the serial.
+  function serialText(hex) {
+    if (typeof hex !== "string" || !hex || hex.length % 4 || !/^[0-9a-f]+$/i.test(hex)) return null;
+    let s = "";
+    for (let i = 0; i < hex.length; i += 4) {
+      const u = parseInt(hex.slice(i + 2, i + 4) + hex.slice(i, i + 2), 16);
+      if (u >= 0x20 && !(u >= 0x7f && u < 0xa0)) s += String.fromCharCode(u);
+    }
+    return s.trim();
+  }
+  // a board line as the page log shows it: the DUT information lines are summarized by the page (never logged as
+  // sent), and any serial=<value> is masked, whatever line carries it
+  function logText(line) {
+    const s = String(line).trim();
+    if (/^DUT(DESC|RAW|INFO)(;|$)/.test(s)) return "";
+    return s.replace(/(^|;)serial=[^;]*/gi, "$1serial=(가림)");
+  }
+  function scrubDutDesc(f) {
+    const out = Object.assign({}, f);
+    const ser = f.serial;
+    const has = ser !== undefined && ser !== "" && ser !== "none";
+    if (has && ser !== "present") {
+      const st = serialText(ser), pt = serialText(f.product);
+      if (f.product !== undefined && (String(f.product).toLowerCase() === String(ser).toLowerCase() || (st && pt !== null && pt === st))) out.product = "none";
+    }
+    out.serial = has ? "present" : "none";
+    return out;
+  }
 
   // Continuous-use measurement (owner decision on docs/firmware-behavior-notes.md F5): stimuli close enough together
   // that the device never reaches an inactivity timer, reported apart from the rest-then-press latency (the headline).
@@ -336,7 +370,31 @@
   }
 
   // Any board line -> { type, ... }. Unknown lines -> { type: "other" }.
+  // DUT information lines (DUTDESC / DUTRAW / DUTINFO) are checked as received, before any value is read or masked:
+  // longer than DUT_LINE_MAX characters -> reject "limit"; a key that appears twice or is not a plain lower-case
+  // name -> reject "format". A rejected line keeps no fields at all (lib/devinfo.js drops it and marks the set
+  // incomplete). Rule for duplicate keys: the whole line is refused, never the first or the last value.
+  const DUT_LINE_MAX = 1024;
+  function dutLine(raw) {
+    const type = raw.slice(0, raw.indexOf(";") < 0 ? raw.length : raw.indexOf(";")).toLowerCase();
+    if (raw.length > DUT_LINE_MAX) return { type, f: {}, reject: "limit" };
+    const parts = raw.split(";");
+    parts.shift();
+    const f = {};
+    for (const p of parts) {
+      const i = p.indexOf("=");
+      const k = i < 0 ? p : p.slice(0, i);
+      if (!/^[a-z][a-z0-9_]{0,15}$/.test(k) || Object.prototype.hasOwnProperty.call(f, k)) return { type, f: {}, reject: "format" };
+      f[k] = i < 0 ? "" : p.slice(i + 1);
+    }
+    // the serial number's text stops here (scrubDutDesc): only whether there is one goes on
+    return { type, f: type === "dutdesc" ? scrubDutDesc(f) : f };
+  }
+
   function parseLine(line) {
+    // DUT information: the length as received (only the line end taken off), before anything else
+    const raw = String(line).replace(/[\r\n]+$/, "");
+    if (/^DUT(DESC|RAW|INFO)(;|$)/.test(raw)) return dutLine(raw);
     const text = String(line).trim();
     if (!text) return null;
     if (text === "STOPPED") return { type: "stopped" };
@@ -418,11 +476,6 @@
         // period_us = report period polled for (svc_us / hb, may have decimals), svc_us = service interval,
         // hb = 1 | 2 | 3 | unsupported (0.11.2+; older firmware: period_us only)
         return { type: "dutif", fields: f, ifc: f.if || "", periodUs: num(f.period_us), svcUs: num(f.svc_us), hb: f.hb || "", mult: num(f.mult), mps: num(f.mps), binterval: num(f.binterval), polled: f.polled === "1" };
-      case "DUTDESC":
-      case "DUTRAW":
-      case "DUTINFO":
-        // DUT information (0.11.9+, firmware/h743/include/devinfo.h): fields as sent, lib/devinfo.js collects them
-        return { type: tag.toLowerCase(), f };
       case "DUTRATE":
         return { type: "dutrate", ifc: f.if || "", n: num(f.n), meanUs: num(f.mean_us), minUs: num(f.min_us), maxUs: num(f.max_us), periodUs: num(f.period_us), hb: f.hb || "", reportPeriodUs: num(f.report_period_us) };
       case "DUTPOLL":
@@ -978,5 +1031,5 @@
     slide: "슬라이드 시작 접점 (J21)",
   };
 
-  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, MCAP_SINCE_PATCH, hasMcap, SLIDE_SINCE_PATCH, hasSlide, DEVINFO_SINCE_PATCH, hasDevInfo, continuousFwError, CONTINUOUS, MEASURE_NAME, gapStatus, idleGapMs, continuousCheck, slideFields, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
+  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, MCAP_SINCE_PATCH, hasMcap, SLIDE_SINCE_PATCH, hasSlide, DEVINFO_SINCE_PATCH, hasDevInfo, SERIAL_PRESENCE_SINCE_PATCH, scrubDutDesc, logText, DUT_LINE_MAX, continuousFwError, CONTINUOUS, MEASURE_NAME, gapStatus, idleGapMs, continuousCheck, slideFields, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
 });

@@ -40,7 +40,7 @@
 |---|---|---|---|
 | VID / PID | 장치 디스크립터 | 예 | 이미 `DUT;state=configured`에 있었음 |
 | 제품 문자열 | iProduct 문자열 디스크립터(langid 0x0409) | 예 | Windows도 읽음. UTF-16LE 그대로 보내고 페이지가 디코드 |
-| 시리얼 문자열 | iSerialNumber | 예(페이지 표시만) | 개체 식별 정보라 **CSV/JSON에 넣지 않음**(있음/없음만 기록) |
+| 시리얼 문자열 | iSerialNumber | **있음/없음만** (0.11.10) | 개체 식별 정보라 보드가 값을 보내지 않음(`serial=present\|none`, 보드도 값은 저장하지 않고 길이와 해시만 둠). 0.11.9가 보낸 16진 값은 페이지가 파싱 단계에서 버려 화면·로그·CSV·JSON 어디에도 남지 않음. 제품 문자열이 시리얼과 같으면(같은 인덱스 또는 같은 글자) 제품명도 버림 |
 | 제조사 문자열 | iManufacturer | **아니오** | Windows 허브 드라이버가 읽지 않는 요청([ENUMERATION.md](../firmware/h743/ENUMERATION.md) "아직 Windows와 다른 점"). 읽으면 PC와 다른 호스트라는 신호가 생김. 인덱스 유무만 보냄. 사람이 입력 |
 | bcdDevice | 장치 디스크립터 | 예 | 제조사가 정하는 "릴리스 번호". 펌웨어 버전을 반영하는 기기가 많지만 규칙은 없음(BCD가 아닌 값도 흔함): **추정**으로 표시, 원값(4자리 16진수)과 BCD 해석을 함께 |
 | bcdUSB, 클래스, EP0 크기, bMaxPower, bmAttributes | 장치·구성 디스크립터 | 예(원문 + DUTDESC) | |
@@ -56,7 +56,10 @@
 - **펌웨어 0.11.9** (`src/devinfo.c`, `include/devinfo.h`, `src/usbh.c`):
   - `usbh.c`가 열거 중 받은 장치·구성·리포트 디스크립터와 제품/시리얼 문자열, 언어 ID를 `struct usbh_desc`에 **복사만** 합니다. 요청 순서는 바이트 단위로 그대로입니다(`test_usbh devinfo`가 0.11.8과 같은 SETUP 순서와 iManufacturer 요청이 없음을 확인).
   - DUT가 구성되면 한 번, 그리고 `DUTINFO` 명령으로 다시 보냅니다. 한 메인 루프에 한 줄, **CDC가 비어 있고 측정(런), POLLRATE, MCAP이 없을 때만** 보냅니다. 측정이 시작되면 남은 줄은 끝날 때까지 기다립니다. 측정 중 `DUTINFO`는 `ERR;cmd=DUTINFO;reason=busy`.
-  - 줄 형식: `DUTDESC;vid=;pid=;bcd_usb=;bcd_dev=;…;speed=;…;product=<UTF-16LE hex>;serial=<hex>`, `DUTRAW;kind=dev|cfg|rdesc;…;off=;hex=`(128바이트씩), `DUTINFO;state=done;lines=<n>`(빠진 줄 확인용).
+  - 줄 형식: `DUTDESC;vid=;pid=;bcd_usb=;bcd_dev=;…;speed=;…;product=<UTF-16LE hex>;serial=<present|none>`(0.11.10; 0.11.9는 시리얼 16진 값), `DUTRAW;kind=dev|cfg|rdesc;…;off=;hex=`(128바이트씩), `DUTINFO;state=done;lines=<n>`(빠진 줄 확인용).
+  - 상한(0.11.10, 페이지와 같음): 줄 1024자, 문자열 126바이트, `bInterfaceNumber` 0–31, 인터페이스 8개, 디스크립터당 1024바이트, 세트 10240바이트·128줄. 펌웨어는 이 안에서만 보내고(`devinfo.h`의 정적 검사), 페이지(`lib/devinfo.js` `LIMITS`)는 저장 전에 검사해 넘는 줄은 버리고 ‘불완전(상한 초과)’으로 표시합니다. 조립한 바이트 수가 `len=`과 다르거나 리포트 디스크립터가 항목(긴 항목 0xFE 포함) 중간에서 끝나면 ‘불완전(길이 불일치)’.
+  - 검사 순서(PR #44 리뷰): `DUTDESC`/`DUTRAW`/`DUTINFO` 줄은 **받은 원문 길이**를 어떤 가림·파싱보다 먼저 봅니다(`BenchProtocol.parseLine`). 1024자를 넘으면 줄을 통째로 버리고 ‘상한 초과’. **같은 키가 두 번 나오면 첫 값도 끝 값도 쓰지 않고 줄 전체를 거부**하며(키는 소문자 이름만), ‘불완전(형식 오류)’로 표시합니다. 값은 쓰기 전에 엄격히 검사합니다: `len`·`off`·`total`·`adv`·`if`·`lines`는 숫자만(앞자리 0·부호·공백·지수·16진 거부), `len` ≤ 1024(장치 디스크립터는 정확히 18), `off` < 1024, `if` 0–31, `total`·`adv` ≤ 65535. `DUTDESC` 값은 필드별 규칙(16진 4자리, 0–255/0–65535 십진, 속도 이름)에 맞지 않으면 버립니다. 잘못된 `len`은 ‘길이 불일치’, 그 밖의 값은 ‘형식 오류’.
+  - 페이지 로그에는 `DUTDESC`/`DUTRAW`/`DUTINFO` 원문을 쓰지 않고 `(기기 정보 수신: n줄)` 요약만 씁니다. 다른 줄의 `serial=` 값도 가립니다.
 - **웹** (`lib/devinfo.js`, `app.js`, `index.html`): ‘기기 정보’ 칸(제조사, 제품명, VID:PID, 펌웨어 bcdDevice, 선언 폴링, USB 속도)을 자동으로 채우고(배경색), 사용자가 고친 칸은 같은 기기(VID:PID)인 동안 덮어쓰지 않습니다. 페이지가 DUT가 이미 꽂힌 보드에 연결하면 `DUTINFO`를 보내 받습니다. CSV 메타데이터 `dut_manufacturer … dut_interfaces`(값과 출처 auto/user), JSON `dutInfo`(+ 디스크립터 원문). 측정 기기 이름(필수)은 자동으로 채우지 않습니다.
 - 사이트 DB 쓰기는 꺼져 있어 `buildPayload`는 바꾸지 않았고, 넣을 필드는 `tech-debt-tracker.md`에 적었습니다.
 

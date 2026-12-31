@@ -22,7 +22,7 @@ async function open(page, mockOptions = {}) {
   return errors;
 }
 
-async function connectMock(page, fw = "0.11.9") {
+async function connectMock(page, fw = "0.11.10") {
   await page.check("#useMock");
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
@@ -102,7 +102,7 @@ test("click/key mode: connect, run, stats, histogram, CSV and JSON export", asyn
   const csv = await download(page, "#exportCsv");
   expect(csv.name).toMatch(/^itlubs-h743_click_.+_virtual\.csv$/);
   expect(csv.text).toContain("# device_name,가상 유선 마우스");
-  expect(csv.text).toContain("# firmware,0.11.9");
+  expect(csv.text).toContain("# firmware,0.11.10");
   expect(csv.text).toContain("# virtual_board,yes");
   expect(csv.text).toContain("# hold_ms,15");
   expect(csv.text).toContain("# dut_manufacturer,가상 제조사");
@@ -240,6 +240,40 @@ test("sensor mode with every slide-start signal uncertain: the end-to-end card s
   await expect(page.locator('.stat-card[data-series="latency"]')).toHaveAttribute("data-headline", "motion_after_detect");
   expect(errors).toEqual([]);
 });
+
+for (const fw of ["0.11.10", "0.11.9"]) {
+  test(`기기 정보 on fw ${fw}: the serial number (and a product string that repeats it) is nowhere on the page, the log or the exports`, async ({ page }) => {
+    const snHex = "53004e003100"; // "SN1" as UTF-16LE: 0.11.9 sent it as the serial and, same index, as the product
+    const errors = await open(page, { fw, dutSerial: "SN1", dutProductIsSerial: true });
+    await connectMock(page, fw);
+    await expect(page.locator("#devVidPid")).toHaveValue("1209:7d00");
+    await expect(page.locator("#devInfoNote")).toContainText("시리얼 번호 있음");
+    await expect(page.locator("#devProduct")).toHaveValue("");
+    // the DUT information lines are summarized in the log, never shown as sent
+    await expect(page.locator("#log")).toContainText("(기기 정보 수신: ");
+    await expect(page.locator("#log")).not.toContainText("DUTDESC");
+    await page.fill("#deviceName", "시리얼 시험");
+    await page.fill("#clickInterval", "40");
+    await page.fill("#clickHold", "15");
+    await page.fill("#clickCount", "5");
+    await startAndFinish(page);
+    const csv = (await download(page, "#exportCsv")).text;
+    const json = (await download(page, "#exportJson")).text;
+    await page.click("#devInfoReload");
+    await expect(page.locator("#log")).toContainText("(기기 정보 수신: ");
+    const dom = await page.evaluate(() => {
+      const values = [...document.querySelectorAll("input, textarea, select")].map((e) => e.value).join("\n");
+      return [document.documentElement.outerHTML, document.documentElement.textContent, values, JSON.stringify(window.benchApp.log || [])].join("\n");
+    });
+    const log = await page.locator("#log").textContent();
+    for (const [where, text] of [["dom", dom], ["log", log], ["csv", csv], ["json", json]]) {
+      expect(text.toLowerCase().includes(snHex), `${where}: serial hex`).toBe(false);
+      expect(text.includes("SN1"), `${where}: serial text`).toBe(false);
+    }
+    expect(JSON.parse(json).dutInfo.auto.serialPresent).toBe(true);
+    expect(errors).toEqual([]);
+  });
+}
 
 test("limits: the page never sends a solenoid or hold time beyond the firmware guard", async ({ page }) => {
   await open(page);
@@ -402,7 +436,7 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("보드 연결됨");
   await expect(page.locator("#infoLink")).toHaveText("Web Serial · CONTROL CDC");
-  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.9 · 지원");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.10 · 지원");
   // the DUT was enumerated before the page connected: the page asks for DUTINFO and fills 기기 정보
   await expect(page.locator("#devProduct")).toHaveValue("Virtual Mouse");
   expect((await page.evaluate(() => window.__serial)).written).toContain("DUTINFO\r\n");
@@ -1146,7 +1180,7 @@ test("step flow and status bar follow connect, DUT, name, run and results; disab
   await page.fill("#deviceName", "");
   await connectMock(page);
   await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "ok");
-  await expect(page.locator("#chipFw")).toContainText("0.11.9");
+  await expect(page.locator("#chipFw")).toContainText("0.11.10");
   await expect(page.locator("#chipDut")).toHaveAttribute("data-kind", "ok");
   await expect(page.locator("#chipDut")).toContainText("1209:");
   await expect(page.locator("#chipGuard")).toContainText("정상");

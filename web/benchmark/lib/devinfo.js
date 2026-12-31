@@ -2,7 +2,7 @@
  *
  * After enumeration the board sends what it already read from the DUT (it asks the device for nothing extra, so
  * the DUT still sees a Windows-like host, firmware/h743/ENUMERATION.md):
- *   DUTDESC;vid=;pid=;bcd_usb=;bcd_dev=;...;speed=;...;product=<UTF-16LE hex|none>;serial=<hex|none>
+ *   DUTDESC;vid=;pid=;bcd_usb=;bcd_dev=;...;speed=;...;product=<UTF-16LE hex|none>;serial=<present|none>
  *   DUTRAW;kind=<dev|cfg|rdesc>;[if=;]len=;...;off=;hex=      raw descriptors in chunks
  *   DUTINFO;state=done;lines=<n>
  * Here: collect those lines, decode the strings, summarize each HID report descriptor (buttons, X/Y bits, wheel,
@@ -11,7 +11,9 @@
  * Names come from the device's own descriptor strings only. There is no VID:PID -> product table: no list with a
  * clear open license was found (docs/device-auto-info.md), so nothing is looked up. The manufacturer string is not
  * read by the board (Windows' hub driver does not read it either): the page leaves that field to the user.
- * The serial number is shown on the page but never exported (it identifies one unit).
+ * The serial number's text is never kept, shown, logged or exported (it identifies one unit): firmware 0.11.10 sends
+ * only serial=present|none, and for 0.11.9 (which sent the hex) the parser (BenchProtocol.scrubDutDesc) and scrubDesc
+ * here drop it. Every amount is bounded (LIMITS) before it is stored.
  * Pure functions; window.BenchDevInfo in the browser, module.exports under node. */
 (function (root, factory) {
   const api = factory();
@@ -20,55 +22,203 @@
 })(typeof self !== "undefined" ? self : this, function () {
   "use strict";
 
-  const MAX_RAW_HEX = 2 * 4096; // per descriptor: more than the firmware keeps (1024 bytes), bounds a broken stream
+  // Limits, checked before anything is stored (the firmware keeps under them, firmware/h743/include/devinfo.h): a set
+  // past one keeps what fit, the rest is dropped and the set is marked incomplete ("limit").
+  const LIMITS = {
+    lineChars: 1024, // one DUTDESC / DUTRAW line (the firmware's longest is 760)
+    strHex: 252, // product string: 126 bytes, as the firmware keeps
+    ifNumMax: 31, // bInterfaceNumber 0..31
+    ifaces: 8, // report descriptors per set
+    descBytes: 1024, // per descriptor
+    setBytes: 10240, // every descriptor of the set together
+    lines: 128, // lines per set
+  };
+  // Strict values: plain decimal (no sign, space, leading zero, exponent or hex) up to max, or null
+  const dec = (v, max) => (typeof v === "string" && /^(0|[1-9][0-9]{0,4})$/.test(v) && Number(v) <= max ? Number(v) : null);
+  const hex4 = (v) => typeof v === "string" && /^[0-9a-f]{4}$/i.test(v);
+  // the DUTDESC fields kept and the rule each value must meet (anything else is dropped, the set marked "format");
+  // the product has its own limit, the serial is only present / none
+  const DESC_RULES = {
+    vid: hex4,
+    pid: hex4,
+    bcd_usb: hex4,
+    bcd_dev: hex4,
+    langid: hex4,
+    speed: (v) => v === "high" || v === "full" || v === "low",
+    cfg_total: (v) => dec(v, 65535) !== null,
+  };
+  for (const k of ["class", "subclass", "protocol", "mps0", "ncfg", "i_mfr", "i_product", "i_serial", "cfg_attr", "max_power"]) DESC_RULES[k] = (v) => dec(v, 255) !== null;
 
   function collector() {
-    return { desc: null, raw: { dev: "", cfg: "", rdesc: {} }, rdescAdv: {}, cfgTotal: null, gaps: 0, done: false, lines: 0 };
+    return { desc: null, raw: { dev: "", cfg: "", rdesc: {} }, rdescAdv: {}, declared: { dev: null, cfg: null, rdesc: {} }, cfgTotal: null, gaps: 0, problems: [], done: false, lines: 0, bytes: 0 };
   }
 
   const isHex = (s) => typeof s === "string" && s.length % 2 === 0 && /^[0-9a-f]*$/i.test(s);
+  const problem = (col, p) => {
+    if (col.problems.indexOf(p) < 0) col.problems.push(p);
+  };
+  // characters of the line the fields came from (tag and separators included): a second check for fields fed here
+  // straight; lines from the board are measured as received, before any parsing, by BenchProtocol.parseLine
+  const lineChars = (m) => Object.keys(m.f).reduce((n, k) => n + k.length + String(m.f[k]).length + 2, m.type.length);
 
-  // one parsed board line ({ type: "dutdesc" | "dutraw" | "dutinfo", f: fields }) -> true when the set is complete
+  // DUTDESC fields as kept: known keys whose values meet DESC_RULES, the product within its limit and never equal to
+  // the serial, serial = present | none. The protocol parser already scrubbed the serial (P.scrubDutDesc); fields
+  // given here straight (tests, a saved line) get the same treatment.
+  function scrubDesc(col, f) {
+    const out = {};
+    for (const k of Object.keys(DESC_RULES)) {
+      if (f[k] === undefined) continue;
+      if (DESC_RULES[k](f[k])) out[k] = f[k].toLowerCase();
+      else problem(col, String(f[k]).length > 16 ? "limit" : "format");
+    }
+    const ser = f.serial;
+    const has = ser !== undefined && ser !== "" && ser !== "none";
+    let product = f.product === undefined ? "none" : String(f.product);
+    if (product !== "none" && product.length > LIMITS.strHex) {
+      problem(col, "limit");
+      product = "none";
+    } else if (product !== "none" && (!isHex(product) || product.length % 4)) {
+      problem(col, "format");
+      product = "none";
+    }
+    if (has && ser !== "present") {
+      const st = utf16(ser), pt = utf16(product);
+      if (product.toLowerCase() === String(ser).toLowerCase() || (st && pt !== null && pt === st)) product = "none";
+    }
+    out.product = product;
+    out.serial = has ? "present" : "none";
+    return out;
+  }
+
+  // one parsed board line ({ type: "dutdesc" | "dutraw" | "dutinfo", f: fields, reject? }) -> true when the set is
+  // complete. reject = "limit" (the line as received was longer than LIMITS.lineChars) or "format" (a key twice, or
+  // not a plain lower-case name): BenchProtocol.parseLine drops the whole line before reading any value, and the set
+  // is marked incomplete. Every value is checked before it is used or stored; a line with a bad value is dropped.
   function feed(col, m) {
-    if (!col || !m) return false;
+    if (!col || !m || !m.f) return false;
     if (m.type === "dutdesc") {
       // a new DUTDESC starts a new set (DUTINFO sent again, or another device)
       const fresh = collector();
       Object.assign(col, fresh);
-      col.desc = m.f;
       col.lines = 1;
+      if (m.reject) {
+        problem(col, m.reject);
+        col.desc = { product: "none", serial: "none" };
+        return false;
+      }
+      if (lineChars(m) > LIMITS.lineChars) problem(col, "limit");
+      col.desc = scrubDesc(col, m.f);
+      if (m.f.serial !== undefined) m.f.serial = col.desc.serial; // the parsed line keeps no serial text either
       return false;
     }
     if (!col.desc) return false; // chunks without their DUTDESC (page connected mid-stream): ignored
     if (m.type === "dutraw") {
       const f = m.f;
       col.lines++;
-      if (!isHex(f.hex)) {
-        col.gaps++;
+      if (m.reject) {
+        problem(col, m.reject);
         return false;
       }
-      const off = Number(f.off);
+      if (col.lines > LIMITS.lines || lineChars(m) > LIMITS.lineChars) {
+        problem(col, "limit");
+        return false;
+      }
+      if (!isHex(f.hex)) {
+        col.gaps++;
+        problem(col, "format");
+        return false;
+      }
+      // len: plain decimal up to LIMITS.descBytes (the device descriptor: exactly 18); anything else drops the line
+      const len = dec(f.len, LIMITS.descBytes);
+      if (len === null || (f.kind === "dev" && len !== 18)) {
+        col.gaps++;
+        problem(col, "length");
+        return false;
+      }
+      const off = dec(f.off, LIMITS.descBytes - 1);
+      if (off === null) {
+        col.gaps++;
+        problem(col, "order");
+        return false;
+      }
+      // the declared len must stay the same on every chunk of one descriptor
+      const declare = (prev) => {
+        if (prev !== null && prev !== undefined && prev !== len) {
+          col.gaps++;
+          problem(col, "length");
+        }
+        return prev !== null && prev !== undefined ? prev : len;
+      };
       const add = (have) => {
         // chunks arrive in order; one that does not continue the bytes so far marks the descriptor incomplete
-        if (!Number.isInteger(off) || off * 2 !== have.length || have.length + f.hex.length > MAX_RAW_HEX) {
+        if (off * 2 !== have.length) {
           col.gaps++;
+          problem(col, "order");
           return have;
         }
+        const bytes = f.hex.length / 2;
+        if (have.length / 2 + bytes > LIMITS.descBytes || col.bytes + bytes > LIMITS.setBytes) {
+          problem(col, "limit");
+          return have;
+        }
+        col.bytes += bytes;
         return have + f.hex.toLowerCase();
       };
-      if (f.kind === "dev") col.raw.dev = add(col.raw.dev);
-      else if (f.kind === "cfg") {
+      if (f.kind === "dev") {
+        col.declared.dev = declare(col.declared.dev);
+        col.raw.dev = add(col.raw.dev);
+      } else if (f.kind === "cfg") {
+        const total = f.total === undefined ? null : dec(f.total, 65535);
+        if (f.total !== undefined && total === null) {
+          problem(col, "format");
+          return false;
+        }
+        col.declared.cfg = declare(col.declared.cfg);
         col.raw.cfg = add(col.raw.cfg);
-        if (f.total !== undefined) col.cfgTotal = Number(f.total);
-      } else if (f.kind === "rdesc" && /^\d+$/.test(f.if || "")) {
-        col.raw.rdesc[f.if] = add(col.raw.rdesc[f.if] || "");
-        if (f.adv !== undefined) col.rdescAdv[f.if] = Number(f.adv);
+        if (total !== null) col.cfgTotal = total;
+      } else if (f.kind === "rdesc") {
+        // interface numbers: plain decimal 0..31, at most LIMITS.ifaces of them
+        const ifn = dec(f.if, LIMITS.ifNumMax);
+        const adv = f.adv === undefined ? null : dec(f.adv, 65535);
+        if (ifn === null) {
+          problem(col, /^[1-9][0-9]*$/.test(f.if || "") ? "limit" : "format");
+          return false;
+        }
+        if (f.adv !== undefined && adv === null) {
+          problem(col, "format");
+          return false;
+        }
+        const k = String(ifn);
+        if (col.raw.rdesc[k] === undefined && Object.keys(col.raw.rdesc).length >= LIMITS.ifaces) {
+          problem(col, "limit");
+          return false;
+        }
+        col.declared.rdesc[k] = declare(col.declared.rdesc[k]);
+        col.raw.rdesc[k] = add(col.raw.rdesc[k] || "");
+        if (adv !== null) col.rdescAdv[k] = adv;
+      } else {
+        problem(col, "format");
       }
       return false;
     }
-    if (m.type === "dutinfo" && m.f.state === "done") {
+    if (m.type === "dutinfo" && (m.reject || m.f.state === "done")) {
+      // a DUTINFO line that was dropped still ends the set (incomplete)
+      if (m.reject) problem(col, m.reject);
       // lines= counts the lines before DUTINFO: a missing line means an incomplete set
-      if (Number(m.f.lines) !== col.lines) col.gaps++;
+      else if (dec(m.f.lines, LIMITS.lines) !== col.lines) {
+        col.gaps++;
+        problem(col, "order");
+      }
+      // every descriptor must hold the bytes its len= declared
+      const check = (declared, hex) => {
+        if (declared !== null && declared !== undefined && declared * 2 !== hex.length) {
+          col.gaps++;
+          problem(col, "length");
+        }
+      };
+      check(col.declared.dev, col.raw.dev);
+      check(col.declared.cfg, col.raw.cfg);
+      for (const k of Object.keys(col.raw.rdesc)) check(col.declared.rdesc[k], col.raw.rdesc[k]);
       col.done = true;
       return true;
     }
@@ -120,7 +270,8 @@
       const p = bytes[i];
       if (p === 0xfe) {
         // long item: bDataSize, bLongItemTag, data
-        if (i + 2 >= bytes.length) return Object.assign(r, { ok: false, error: "truncated long item" });
+        // the whole item (3 header bytes + bDataSize) must be there
+        if (i + 2 >= bytes.length || i + 3 + bytes[i + 1] > bytes.length) return Object.assign(r, { ok: false, error: "truncated long item" });
         i += 3 + bytes[i + 1];
         continue;
       }
@@ -206,11 +357,10 @@
   function summary(col, dut = {}, declaredHz = null) {
     if (!col || !col.desc) return null;
     const d = col.desc;
-    const serial = utf16(d.serial);
-    // the serial number never becomes the product name: a product string equal to the serial (older firmware sent
-    // the serial as the product when both used one string index) is dropped
-    const p0 = utf16(d.product);
-    const product = p0 !== null && serial && p0 === serial ? null : p0;
+    // the serial number is only present / none here (scrubDesc): its text is never kept, and a product string that
+    // repeated it was already dropped
+    const serialPresent = d.serial === "present";
+    const product = utf16(d.product);
     const vid = (d.vid || "").toLowerCase(), pid = (d.pid || "").toLowerCase();
     const interfaces = Object.keys(col.raw.rdesc)
       .sort((a, b) => Number(a) - Number(b))
@@ -222,14 +372,21 @@
     const hz = typeof declaredHz === "function" ? declaredHz(dut) : null;
     const anyVendor = interfaces.some((x) => x.summary.vendor.length);
     const wireless = product && WIRELESS_RE.test(product) ? { guess: true, why: `제품 문자열 ‘${product}’` } : { guess: false, why: "" };
+    // incomplete: "limit" (past LIMITS, the rest dropped), "length" (bytes != declared len, an invalid len, or a report
+    // descriptor that ends inside an item), "format" (a key twice, a value that breaks its rule), "order" (a line
+    // missing or out of order), "pending" (no DUTINFO done yet)
+    const problems = col.problems.slice();
+    if (interfaces.some((x) => /^truncated/.test(x.summary.error)) && problems.indexOf("length") < 0) problems.push("length");
+    if (!col.done) problems.push("pending");
     return {
-      complete: col.done && !col.gaps,
+      complete: problems.length === 0,
+      problems,
       gaps: col.gaps,
       manufacturer: "",
       manufacturerIndex: Number(d.i_mfr) || 0,
       product: product || "",
       productRead: product !== null,
-      serial: serial || "",
+      serialPresent,
       vidPid: vid && pid ? `${vid}:${pid}` : "",
       bcdDevice: d.bcd_dev || "",
       bcdDeviceText: bcdText(d.bcd_dev),
@@ -238,7 +395,7 @@
       speed: d.speed || dut.speed || "",
       speedText: speedName(d.speed || dut.speed),
       declaredPollHz: hz === null || hz === undefined ? null : Math.round(hz * 1000) / 1000,
-      maxPowerMa: Number.isFinite(Number(d.max_power)) ? Number(d.max_power) * 2 : null,
+      maxPowerMa: d.max_power !== undefined ? Number(d.max_power) * 2 : null,
       interfaces,
       vendorCollections: anyVendor,
       wireless,
@@ -276,7 +433,7 @@
             speed: s.speed,
             declaredPollHz: s.declaredPollHz,
             maxPowerMa: s.maxPowerMa,
-            serialPresent: !!s.serial,
+            serialPresent: !!s.serialPresent,
             manufacturerString: s.manufacturerIndex ? "not read (Windows does not read it either)" : "none",
             wirelessGuess: s.wireless.guess,
             interfaces: s.interfaces.map((x) => ({ if: x.if, len: x.len, adv: x.adv, text: x.text, buttons: x.summary.buttons, xBits: x.summary.xBits, yBits: x.summary.yBits, vendor: x.summary.vendor })),
@@ -286,5 +443,8 @@
     };
   }
 
-  return { collector, feed, hexBytes, utf16, bcdText, parseReport, rdescText, summary, FIELDS, fieldValues, forSession, WIRELESS_RE };
+  // why a set is incomplete, for the page note
+  const PROBLEM_TEXT = { limit: "불완전(상한 초과): 받을 수 있는 양을 넘은 줄은 버렸습니다", length: "불완전(길이 불일치): 디스크립터 바이트 수가 선언과 다르거나 len이 잘못되었습니다", format: "불완전(형식 오류): 규칙에 맞지 않는 줄·값은 버렸습니다", order: "일부 줄이 빠졌습니다", pending: "아직 다 받지 못했습니다" };
+
+  return { LIMITS, PROBLEM_TEXT, collector, feed, hexBytes, utf16, bcdText, parseReport, rdescText, summary, FIELDS, fieldValues, forSession, WIRELESS_RE };
 });

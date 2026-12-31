@@ -20,7 +20,7 @@
  *     clamp, one-shot arming, STOP disarm and busy rule; the same splitmix64 / xorshift64* draws in the same order,
  *     so a seed replays the firmware's schedule. RES lines get ;stim=;blk=;iv_us=;hold_us=;phase_us=;dt_us=, RUN and
  *     DONE the stim / seed fields. Older fw: ERR;cmd=STIM;reason=unknown and no suffixes.
- *   DUTINFO (fw 0.11.9+) -> DUTDESC / DUTRAW... / DUTINFO;state=done (also sent after attachDut) | ERR;cmd=DUTINFO;reason=args|nodut|busy
+ *   DUTINFO (fw 0.11.9+; 0.11.10: serial=present|none) -> DUTDESC / DUTRAW... / DUTINFO;state=done (also sent after attachDut) | ERR;cmd=DUTINFO;reason=args|nodut|busy
  *   DUTPOLL FRAME|BINTERVAL, RPTLOG ON|OFF, EMOUT, CLOSE, OPEN, PULSE, STOP -> STOPPED, unknown -> ERR;cmd=X;reason=unknown
  *   Closer limits and fail-safe stops (fw 0.11.5+, src/ctl.c, hardware/README.md 4.1):
  *     CLOSERLIM [SWITCH|HALL|<max_ms> <duty_pct>] -> CLOSERLIM;profile=;max_ms=;duty_pct=  | ERR;cmd=CLOSERLIM;reason=args|busy
@@ -263,7 +263,7 @@
     constructor(opts = {}) {
       const preset = PRESETS[opts.preset] || {};
       this.o = {
-        fw: "0.11.9",
+        fw: "0.11.10",
         reset: "por", // STATE reset= (0.11.5+)
         linkFailsafe: true, // 0.11.5+: detach() while a run or closure is active = DTR drop -> FAILSAFE port
         seed: 1,
@@ -277,6 +277,9 @@
         dutMps: 8,
         dutProduct: "Virtual Mouse", // fw 0.11.9+ DUTDESC product string (iProduct); "" = the device has none
         dutBcd: "0105", // DUTDESC bcd_dev (4 hex digits)
+        dutSerial: "", // the device's serial number string (iSerialNumber 3); "" = none. fw 0.11.10+ sends serial=present,
+        // fw 0.11.9 sent its UTF-16LE hex (what the page must never keep)
+        dutProductIsSerial: false, // iProduct = iSerialNumber: 0.11.9 firmware without the PR #43 fix sent the serial as the product
         detect: false, // benchmark-detecting DUT (see DETECT_RUN)
         motionSync: false, // sensor runs: MOTION edge phase-locked to the report (see the header)
         slide: true, // fw 0.11.8+: the jig's slide-start contact is wired to J21 (EV;src=slide, RES slide fields); false = slide=none; "ambiguous" = slide=ambiguous on every row (contact signal uncertain)
@@ -657,10 +660,20 @@
     devinfoLines() {
       const hex = (a) => a.map((b) => b.toString(16).padStart(2, "0")).join("");
       const le16 = (h) => [parseInt(h.slice(2), 16), parseInt(h.slice(0, 2), 16)];
-      const prod = [];
-      for (const ch of this.o.dutProduct) prod.push(ch.charCodeAt(0) & 255, ch.charCodeAt(0) >> 8);
+      const u16 = (t) => {
+        const a = [];
+        for (const ch of t) a.push(ch.charCodeAt(0) & 255, ch.charCodeAt(0) >> 8);
+        return a;
+      };
+      const ser = this.o.dutSerial;
+      const prodText = this.o.dutProductIsSerial && ser ? ser : this.o.dutProduct;
+      const prod = u16(prodText);
+      const iSer = ser ? 3 : 0;
+      const iProd = this.o.dutProductIsSerial && ser ? 3 : prodText ? 2 : 0;
+      const serField = !ser ? "none" : this.fwPatch() >= 10 ? "present" : hex(u16(ser));
+      const prodField = !prodText || (this.fwPatch() >= 10 && this.o.dutProductIsSerial && ser) ? "none" : hex(prod);
       const hs = this.o.dutSpeed === "high";
-      const dev = [18, 1, 0x00, 0x02, 0, 0, 0, 64].concat(le16(this.o.dutVid), le16(this.o.dutPid), le16(this.o.dutBcd), [1, this.o.dutProduct ? 2 : 0, 0, 1]);
+      const dev = [18, 1, 0x00, 0x02, 0, 0, 0, 64].concat(le16(this.o.dutVid), le16(this.o.dutPid), le16(this.o.dutBcd), [1, iProd, iSer, 1]);
       const mouse = [0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xc0, 0xc0, 0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x08, 0x09, 0x01, 0xb1, 0x02, 0xc0];
       const kbd = [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0];
       const ifs = [{ n: this.mouseIf(), rd: mouse, bi: this.o.dutBinterval, mps: this.o.dutMps }];
@@ -670,7 +683,7 @@
       for (const f of ifs) cfg = cfg.concat([9, 4, f.n, 0, 1, 3, 0, 0, 0], [9, 0x21, 0x11, 0x01, 0, 1, 0x22, f.rd.length, 0], [7, 5, 0x81 + f.n, 3, f.mps & 255, f.mps >> 8, f.bi]);
       cfg = [9, 2, (cfg.length + 9) & 255, (cfg.length + 9) >> 8, ifs.length, 1, 0, 0xa0, 50].concat(cfg);
       const lines = [
-        `DUTDESC;vid=${this.o.dutVid};pid=${this.o.dutPid};bcd_usb=0200;bcd_dev=${this.o.dutBcd};class=0;subclass=0;protocol=0;mps0=64;ncfg=1;i_mfr=1;i_product=${this.o.dutProduct ? 2 : 0};i_serial=0;speed=${this.o.dutSpeed};cfg_attr=160;max_power=50;cfg_total=${cfg.length};langid=0409;product=${this.o.dutProduct ? hex(prod) : "none"};serial=none`,
+        `DUTDESC;vid=${this.o.dutVid};pid=${this.o.dutPid};bcd_usb=0200;bcd_dev=${this.o.dutBcd};class=0;subclass=0;protocol=0;mps0=64;ncfg=1;i_mfr=1;i_product=${iProd};i_serial=${iSer};speed=${this.o.dutSpeed};cfg_attr=160;max_power=50;cfg_total=${cfg.length};langid=0409;product=${prodField};serial=${serField}`,
         `DUTRAW;kind=dev;len=18;off=0;hex=${hex(dev)}`,
       ];
       const chunks = (head, a) => {

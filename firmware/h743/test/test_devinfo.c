@@ -18,12 +18,13 @@ static int n;
         }                                                                              \
     } while (0)
 
-static char sent[64][DEVINFO_LINE_MAX + 1];
+static char sent[DEVINFO_LINES_MAX + 4][DEVINFO_LINE_MAX + 1];
 static int nsent;
 static void send(const char *l)
 {
-    CHECK(nsent < 64);
+    CHECK(nsent < (int)(DEVINFO_LINES_MAX + 4));
     CHECK(strlen(l) <= DEVINFO_LINE_MAX);
+    CHECK(!strstr(l, ";serial=") || strstr(l, ";serial=present") || strstr(l, ";serial=none")); /* never the text */
     strcpy(sent[nsent++], l);
 }
 
@@ -105,34 +106,64 @@ int main(void)
     ds.dev_ok = 0;
     CHECK(!devinfo_line(&in, &ds, 0, buf, sizeof buf));
 
-    /* 4: longest line: 63-code-unit product and serial strings, wide fields, still fits out() */
+    /* 4: longest line: 63-code-unit product string, wide fields, still fits out(); the serial
+     * number only as present (0.11.10: its text never goes out) */
     n = 4;
     setup();
     ds.product_len = ds.serial_len = USBH_STR_KEEP;
-    ds.serial_ok = 1;
+    ds.serial_ok = 1, ds.serial_hash = 0x12345678u;
     memset(ds.product, 0xFF, USBH_STR_KEEP);
-    memset(ds.serial, 0xEE, USBH_STR_KEEP);
     ds.cfg_total = 65535;
     ds.dev[4] = ds.dev[5] = ds.dev[6] = ds.dev[7] = ds.dev[14] = ds.dev[15] = ds.dev[16] = ds.dev[17] = 255;
     CHECK(devinfo_line(&in, &ds, 0, buf, sizeof buf));
     CHECK(strlen(buf) < DEVINFO_LINE_MAX);
-    CHECK(strstr(buf, ";serial=eeee") && strlen(strstr(buf, ";serial=") + 8) == 2 * USBH_STR_KEEP);
+    CHECK(strstr(buf, ";product=ffff") && strlen(strstr(buf, ";product=") + 9) == 2 * USBH_STR_KEEP + 15);
+    CHECK(!strcmp(strstr(buf, ";serial="), ";serial=present"));
     /* an empty product string is "" (read, empty), not none */
     ds.product_len = 0;
     devinfo_line(&in, &ds, 0, buf, sizeof buf);
-    CHECK(strstr(buf, ";product=;serial="));
+    CHECK(strstr(buf, ";product=;serial=present"));
 
     /* 4b: the product string repeats the serial number (another index, same text): product=none,
      * the serial number never goes out as the product name (PR #43 review) */
     n = 41;
     setup();
-    memcpy(ds.serial, ds.product, ds.product_len);
+    ds.serial_hash = usbh_str_hash(ds.product, ds.product_len);
     ds.serial_len = ds.product_len, ds.serial_ok = 1;
     devinfo_line(&in, &ds, 0, buf, sizeof buf);
-    CHECK(strstr(buf, ";product=none;serial=4d006f00750073006500"));
-    ds.serial[0] = 'N'; /* different text: the product stays */
+    CHECK(!strcmp(strstr(buf, ";product="), ";product=none;serial=present"));
+    {
+        static const uint8_t other[] = {'N', 0, 'o', 0, 'u', 0, 's', 0, 'e', 0}; /* different text: the product stays */
+        ds.serial_hash = usbh_str_hash(other, sizeof other);
+    }
     devinfo_line(&in, &ds, 0, buf, sizeof buf);
-    CHECK(strstr(buf, ";product=4d006f00750073006500;serial=4e00"));
+    CHECK(!strcmp(strstr(buf, ";product="), ";product=4d006f00750073006500;serial=present"));
+    ds.serial_len = 8; /* same hash, another length: another string, the product stays */
+    ds.serial_hash = usbh_str_hash(ds.product, ds.product_len);
+    devinfo_line(&in, &ds, 0, buf, sizeof buf);
+    CHECK(strstr(buf, ";product=4d006f00750073006500;serial=present"));
+
+    /* 42: limits shared with the page: bInterfaceNumber past DEVINFO_IF_NUM_MAX is not sent,
+     * the set stays under DEVINFO_LINES_MAX lines */
+    n = 42;
+    setup();
+    in.ifc[1].d.number = 32;
+    nsent = 0;
+    devinfo_arm(&d);
+    while (devinfo_poll(&d, &in, &ds, 1, send)) {
+    }
+    CHECK(nsent == 7 && !strcmp(sent[6], "DUTINFO;state=done;lines=6"));
+    for (int i = 0; i < nsent; i++) CHECK(!strstr(sent[i], "if=32"));
+    setup();
+    in.nif = HID_MAX_IFACES;
+    ds.cfg_len = USBH_CFG_KEEP;
+    for (int i = 0; i < HID_MAX_IFACES; i++)
+        in.ifc[i].d.number = (uint8_t)i, in.ifc[i].d.rdesc_len = USBH_RDESC_KEEP, ds.rdesc_len[i] = USBH_RDESC_KEEP;
+    nsent = 0;
+    devinfo_arm(&d);
+    while (devinfo_poll(&d, &in, &ds, 1, send)) {
+    }
+    CHECK((unsigned)nsent == DEVINFO_LINES_MAX);
 
     /* 5: no report descriptors, no configuration copy: DUTDESC, dev, done */
     n = 5;
