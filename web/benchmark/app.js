@@ -784,6 +784,9 @@
     const n = (id) => Number($(id).value);
     const stim = formStim();
     if (stim && stim.error) return { error: stim.error };
+    // continuous use needs the measured gap_us (firmware 0.11.8+): refused before anything is sent
+    const contFw = $("measureMode").value === "continuous" ? P.continuousFwError(app.board.fw) : "";
+    if (contFw) return { error: contFw, contFwError: true };
     if (app.mode === "sensor")
       return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value, pollN: sensorPollN(), stim, stimSpread: Number($("stimSpread").value), sol: solFor(), measure: $("measureMode").value });
     let target = $("clickTarget").value;
@@ -1550,6 +1553,7 @@
     const on = !!app.t;
     $("infoLink").textContent = on ? (app.t.kind === "mock" ? "가상 보드 (시험용, 실측 아님)" : "Web Serial · CONTROL CDC") : "—";
     $("infoFw").textContent = b.fwCheck ? `${b.fw || "없음"} · ${b.fwCheck.ok ? "지원" : "지원 안 함"}` : "—";
+    renderMeasure(); // the continuous-use firmware warning follows the connected board
     $("infoTb").textContent = b.tbHz ? `${(b.tbHz / 1e6).toFixed(0)} MHz (TIM2, 64비트)` : "—";
     renderSafetyInfo(on);
     $("infoGuard").textContent = !on ? "—" : b.guardLatched ? `래치됨 · 측정 막음${app.guardTrips.length ? ` (${app.guardTrips.join(", ")})` : ""}` : `정상 · 최대 ${P.LIMITS.maxOnMs} ms${app.guardTrips.length ? ` · 작동 이력 ${app.guardTrips.join(", ")}` : ""}`;
@@ -1788,7 +1792,9 @@
       const r = X.abResult(s);
       badge.dataset.verdict = card.dataset.verdict = r.verdict;
       badge.textContent = r.text + (r.reasonText && r.verdict === "insufficient" ? ` (${r.reasonText})` : "");
-      const pairs = Math.min(...Object.values(r.series).map((t) => t.pairs), Infinity);
+      // a loop, not Math.min(...list): no spread arguments in served files (test/sync-rules.test.mjs)
+      let pairs = Infinity;
+      for (const t of Object.values(r.series)) if (t.pairs < pairs) pairs = t.pairs;
       sub.textContent = {
         suspect: "고정 패턴(A) 블록에서만 기기가 더 빠르거나 흔들림이 작습니다: 반복되는 벤치마크 패턴을 알아채고 모드를 바꾸는 것으로 의심됩니다. seed를 바꿔 한 번 더 확인하세요.",
         differs: "A/B에 차이는 있지만 A가 더 느리거나 넓습니다(패턴 감지 방향 아님). 온도·드리프트·배선을 확인하세요.",
@@ -2274,8 +2280,13 @@
   }
   function renderMeasure() {
     const C = P.CONTINUOUS;
-    $("measureHint").textContent =
-      $("measureMode").value === "continuous"
+    const cont = $("measureMode").value === "continuous";
+    // firmware before 0.11.8 sends no gap_us: warned here as soon as it is chosen (or the board connects), refused at start
+    const fwError = cont ? P.continuousFwError(app.board.fw) : "";
+    $("measureHint").dataset.warn = String(!!fwError);
+    $("measureHint").textContent = fwError ? `${fwError} ` : "";
+    $("measureHint").textContent +=
+      cont
         ? `연속 사용: 입력 사이 쉬는 시간을 모두 ${C.maxGapMs} ms 미만으로 두어(분석된 펌웨어의 가장 짧은 무활동 문턱 약 50 ms, docs/firmware-behavior-notes.md F5) 기기가 깨어 있는 동안의 지연을 잽니다. 클릭 ${C.click.intervalMs}/${C.click.holdMs} ms, 센서 ${C.sensor.intervalMs}/${C.sensor.durationMs} ms, 무작위 ±${C.spreadPct} %로 채웁니다. 결과는 대표값(휴지 후 입력)과 따로 보고하고, 처음 ${C.warmup}회는 예열로 뺍니다. 횟수는 그대로 1010회입니다.`
         : "휴지 후 입력: 자극 사이에 기기를 잠깐 쉬게 한 뒤 첫 입력의 지연입니다. 결과의 대표값입니다.";
   }
@@ -2488,6 +2499,7 @@
     setPhase("idle");
   }
 
+  app.render = render; // the e2e max-size test renders an injected 200,000-row session
   window.benchApp = app; // for the e2e test and the console
   init();
 })();

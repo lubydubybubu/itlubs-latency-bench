@@ -127,3 +127,138 @@ test("sync rules: the patterns match the rejected lines and not their fixes", ()
   assert.doesNotMatch("String.fromCharCode(0xfeff) + y", /\\[ux]/);
   assert.match("a\\x41", /\\[ux]/);
 });
+
+// ------------------------------------------------------------ no spread arguments in calls
+// f(...list) passes every element as a separate argument; past the engine's argument-count limit it throws RangeError.
+// Two site reviews blocked a deploy on it: Math.min(...v) over motion samples (PR #36) and Math.max(...gaps) over a
+// 100,000-click continuous run (itlubs-web PR #68 on 26eda68). Served code therefore never spreads into a call or
+// `new`, bounded or not: write a loop (or concat for short lists). Array literals [...a], object spreads {...o},
+// rest parameters (...args) => and destructuring [a, ...rest] = are fine. Nothing is allowlisted; if a case is ever
+// truly bounded and a loop is worse, add it to ALLOWED as "file:line text" with a comment saying what bounds it.
+const ALLOWED = new Set([]);
+
+// blank out comments, strings, template-literal text and regex literals (same length, newlines kept), so the bracket
+// scan below sees code only
+function codeOnly(src) {
+  const out = src.split("");
+  const blank = (a, b) => {
+    for (let k = a; k < b; k++) if (out[k] !== "\n") out[k] = " ";
+  };
+  const tmpl = []; // brace depth at each open ${ of a template literal
+  let depth = 0, i = 0, prev = ""; // prev: last significant code char, for regex-vs-division
+  const regexOk = () => prev === "" || /[(,=:[!&|?{};+\-*%<>~^]/.test(prev) || /\b(return|typeof|case|in|of|void|delete|throw)$/.test(src.slice(Math.max(0, i - 7), i).trimEnd());
+  const templateText = () => {
+    // at i: just after ` or after the } closing a ${ }; runs to the closing ` or the next ${
+    const s = i;
+    while (i < src.length) {
+      if (src[i] === "\\") i += 2;
+      else if (src[i] === "`") { blank(s, i); i++; prev = "`"; return; }
+      else if (src[i] === "$" && src[i + 1] === "{") { blank(s, i); i += 2; tmpl.push(depth); depth++; prev = "{"; return; }
+      else i++;
+    }
+    blank(s, i);
+  };
+  while (i < src.length) {
+    const c = src[i], n = src[i + 1];
+    if (c === "/" && n === "/") { const e = src.indexOf("\n", i); const end = e < 0 ? src.length : e; blank(i, end); i = end; }
+    else if (c === "/" && n === "*") { const e = src.indexOf("*/", i + 2); const end = e < 0 ? src.length : e + 2; blank(i, end); i = end; }
+    else if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < src.length && src[j] !== c && src[j] !== "\n") j += src[j] === "\\" ? 2 : 1;
+      blank(i + 1, j); i = j + 1; prev = c;
+    } else if (c === "`") { i++; templateText(); }
+    else if (c === "/" && regexOk()) {
+      let j = i + 1, cls = false;
+      while (j < src.length && src[j] !== "\n" && (cls || src[j] !== "/")) {
+        if (src[j] === "\\") j++;
+        else if (src[j] === "[") cls = true;
+        else if (src[j] === "]") cls = false;
+        j++;
+      }
+      blank(i + 1, j); i = j + 1; prev = "/";
+    } else {
+      if (c === "{") depth++;
+      else if (c === "}") {
+        depth--;
+        if (tmpl.length && tmpl[tmpl.length - 1] === depth) { tmpl.pop(); out[i] = " "; i++; templateText(); continue; }
+      }
+      if (!/\s/.test(c)) prev = c;
+      i++;
+    }
+  }
+  return out.join("");
+}
+
+// every "..." whose innermost open bracket is the "(" of a call or new (not of a parameter list or a grouping)
+function spreadArgs(src) {
+  const code = codeOnly(src);
+  const lines = src.split("\n");
+  const lineOf = (k) => code.slice(0, k).split("\n").length;
+  const out = [];
+  for (const m of code.matchAll(/\.\.\./g)) {
+    let k = m.index - 1, need = 0, open = -1;
+    for (; k >= 0; k--) {
+      const c = code[k];
+      if (c === ")" || c === "]" || c === "}") need++;
+      else if (c === "(" || c === "[" || c === "{") {
+        if (need === 0) { open = k; break; }
+        need--;
+      }
+    }
+    if (open < 0 || code[open] !== "(") continue; // [...a], {...o}
+    // the matching ")" — a parameter list if "=>" or "{" (function body) follows
+    let d = 0, close = -1;
+    for (let j = open; j < code.length; j++) {
+      if (code[j] === "(") d++;
+      else if (code[j] === ")" && --d === 0) { close = j; break; }
+    }
+    const after = code.slice(close + 1).trimStart();
+    if (after.startsWith("=>") || after.startsWith("{")) continue;
+    const before = code.slice(0, open).trimEnd();
+    // a call: f(  obj.f(  f()(  a[i](  new X(  — not a grouping ( after an operator, comma, keyword or line start
+    if (!/[\w$)\]]$/.test(before) || /\b(return|typeof|case|in|of|void|delete|throw|await|yield|if|while|for|switch|catch|function)$/.test(before)) continue;
+    const ln = lineOf(m.index);
+    out.push(`${ln}: ${lines[ln - 1].trim().slice(0, 120)}`);
+  }
+  return out;
+}
+
+test("no spread arguments: served .js never spreads into a call (f(...list) throws RangeError on long lists)", () => {
+  const bad = [];
+  for (const f of files.filter((f) => f.endsWith(".js"))) for (const h of spreadArgs(read(f))) if (!ALLOWED.has(`${f}:${h}`)) bad.push(`${f}:${h}`);
+  assert.deepEqual(bad, [], `spread arguments (use a loop; see the comment above ALLOWED):\n${bad.join("\n")}`);
+});
+
+test("no spread arguments: the scan catches the rejected lines and passes what is fine", () => {
+  const caught = [
+    "const m = gaps.length ? Math.max(...gaps) : null;", // itlubs-web PR #68
+    "const lo = Math.min(...v);", // PR #36
+    "out.push(...stimMeta(session));",
+    "ticks.push(...chunks.get(i));",
+    "const s = String.fromCharCode(...bytes);",
+    "const d = new Date(...parts);",
+    "f(a, ...rest);",
+    "obj.m(1)(...xs);",
+    "a[0](...xs);",
+    "const x = Math.max(\n  ...gaps\n);",
+    "const t = `${Math.max(...gaps)} us`;",
+  ];
+  for (const s of caught) assert.equal(spreadArgs(s).length, 1, s);
+  const fine = [
+    "const a = [...gaps];",
+    "const o = { ...base, x: 1 };",
+    "const f = (...args) => args.length;",
+    "function g(a, ...rest) { return rest; }",
+    "const [cmd, ...args] = s.split(' ');",
+    "const n = [x, ...ys].length;",
+    "f([...a]);",
+    "f({ ...o });",
+    "// Math.max(...gaps) in a comment",
+    "const s = 'Math.max(...gaps)';",
+    "const t = `Math.max(...gaps)`;",
+    "const r = /\\(\\.\\.\\./;",
+    "return (...a) => a;",
+    "const s = '...'; f(x);",
+  ];
+  for (const s of fine) assert.deepEqual(spreadArgs(s), [], s);
+});

@@ -21,9 +21,12 @@
  * e2e and wake, metadata e2e_* / wake_* / e2e_minus_latency_*.
  * Measurement mode (session.settings.measure): "rest" (rest-then-press, the headline) or "continuous" (short intervals
  * that keep the device awake, Protocol.CONTINUOUS): measure_mode, and continuous runs leave their first
- * CONTINUOUS.warmup rows out of every statistic (measure_warmup_rows), and every row whose measured idle gap
+ * CONTINUOUS.warmup cycles out of every statistic, and every row whose measured idle gap
  * (gap_us, columns gap_us / gap_check) was >= CONTINUOUS.maxGapMs or not measured (continuous_* metadata); the A/B
- * groups and verdict use the same rows; the file name carries _continuous.
+ * groups and verdict use the same rows; the file name carries _continuous. measure_warmup_rows keeps its name but
+ * counts cycles (row index <= N, rows of index N+1 on count): a click cycle is two raw rows (press + release), so the
+ * click warm-up of 10 clicks is 20 raw rows, a sensor cycle one row; measure_warmup_unit says so and
+ * measure_warmup_raw_rows is the number of raw rows of this session it left out.
  * Wireless DUT (session.wireless, marked by the user): the 실 폴링레이트 is shown without any comparison to the advertised /
  * declared (host) polling rate: no eff_poll_bound_hz, no <s>_eff_poll_warn; wireless = yes.
  *
@@ -61,6 +64,13 @@
   }
   const row = (cells) => cells.map(cell).join(",");
 
+  // out.push(...list) without the spread: a spread passes every element as a call argument, and a long list throws
+  // RangeError (the argument-count limit); test/sync-rules.test.mjs forbids spread arguments in served files
+  function append(out, list) {
+    for (let i = 0; i < list.length; i++) out.push(list[i]);
+    return out;
+  }
+
   function metadata(session) {
     const s = session.settings || {};
     const d = session.dut || {};
@@ -91,11 +101,11 @@
       ["end", session.end || ""],
       ["latency", s.mode === "sensor" ? "first HID motion report - MOTION edge (us)" : "first HID report with the target changed - onset (us)"],
     );
-    out.push(...stimMeta(session));
-    out.push(...effPollingMeta(session));
-    out.push(...pollingMeta(session.polling));
-    out.push(...measureMeta(session));
-    if (s.mode === "sensor") out.push(...slideMeta(session));
+    append(out, stimMeta(session));
+    append(out, effPollingMeta(session));
+    append(out, pollingMeta(session.polling));
+    append(out, measureMeta(session));
+    if (s.mode === "sensor") append(out, slideMeta(session));
     if (s.mode !== "sensor")
       out.push(["closer_offset_note", "SENSE edge detection delay ~0.67 us (simulation, range 0.22-5.48 us) NOT subtracted; needs calibration on hardware"]);
     // firmware 0.11.5: the closer limits the run was checked against, and a fail-safe stop that ended it (appended:
@@ -112,19 +122,46 @@
   // continuous-use session, with a measured idle gap below the threshold (Protocol.gapStatus: measured, not planned).
   // Raw rows (CSV / JSON samples) and block indices are never changed.
   const rowCounts = (session, x) => !(x.index <= warmupRows(session)) && (!isContinuous(session) || Protocol.gapStatus(x) === "ok");
-  // continuous session: rows past the warm-up whose measured gap was over the threshold or not measured
+  // continuous session: rows past the warm-up whose measured gap was over the threshold or not measured. One loop,
+  // no intermediate arrays and no Math.max(...gaps): a maximum continuous run (100,000 clicks = 200,000 rows) must not
+  // hit the argument-count limit. maxGapUs is the largest measured (finite) gap, null when no row has one.
   function gapCheck(session) {
     if (!isContinuous(session)) return null;
-    const rows = (session.samples || []).filter((x) => !(x.index <= warmupRows(session)));
-    const over = rows.filter((x) => Protocol.gapStatus(x) === "over");
-    const unverified = rows.filter((x) => Protocol.gapStatus(x) === "unverified");
-    const gaps = rows.map((x) => x.gapUs).filter((g) => Number.isFinite(g));
-    return { rows: rows.length, used: rows.length - over.length - unverified.length, over: over.length, unverified: unverified.length, maxGapUs: gaps.length ? Math.max(...gaps) : null, qualified: rows.length > 0 && !over.length && !unverified.length };
+    const samples = session.samples || [];
+    const warm = warmupRows(session);
+    let rows = 0, over = 0, unverified = 0, maxGapUs = null;
+    for (let i = 0; i < samples.length; i++) {
+      const x = samples[i];
+      if (x.index <= warm) continue;
+      rows++;
+      const st = Protocol.gapStatus(x);
+      if (st === "over") over++;
+      else if (st === "unverified") unverified++;
+      if (Number.isFinite(x.gapUs) && (maxGapUs === null || x.gapUs > maxGapUs)) maxGapUs = x.gapUs;
+    }
+    return { rows, used: rows - over - unverified, over, unverified, maxGapUs, qualified: rows > 0 && !over && !unverified };
+  }
+  // measure_warmup_rows counts cycles (the row index), not raw rows: say which, and how many raw rows that was
+  function warmupUnit(session) {
+    const n = Protocol.CONTINUOUS.warmup;
+    if (!isContinuous(session)) return "none (rest-then-press: no warm-up)";
+    return (session.settings || {}).mode === "sensor"
+      ? `cycles (row index <= ${n}); one raw row per solenoid cycle, so ${n} cycles = ${n} raw rows`
+      : `clicks (row index <= ${n}); each click is two raw rows (press + release), so ${n} clicks = ${2 * n} raw rows`;
+  }
+  function warmupRawRows(session) {
+    const samples = session.samples || [];
+    const warm = warmupRows(session);
+    let n = 0;
+    for (let i = 0; i < samples.length; i++) if (samples[i].index <= warm) n++;
+    return n;
   }
   function measureMeta(session) {
     const out = [
       ["measure_mode", isContinuous(session) ? "continuous (연속 사용: separate from the rest-then-press headline)" : "rest (휴지 후 입력: headline)"],
       ["measure_warmup_rows", warmupRows(session)],
+      ["measure_warmup_unit", warmupUnit(session)],
+      ["measure_warmup_raw_rows", warmupRawRows(session)],
       ["wireless", session.wireless ? "yes" : "no"],
     ];
     if (isContinuous(session)) {

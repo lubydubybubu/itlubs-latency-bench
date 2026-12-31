@@ -1006,7 +1006,7 @@
           if (bytes.length + b.length > 528) break;
           if (i === first) tFirst = prevT + dt;
           prevT += dt;
-          bytes.push(...b);
+          for (let k = 0; k < b.length; k++) bytes.push(b[k]);
           prevBtn = s.buttons;
         }
         lines.push(`MCD;s=${lines.length};i=${first};n=${i - first};t=${tFirst};b=${base64(bytes)}`);

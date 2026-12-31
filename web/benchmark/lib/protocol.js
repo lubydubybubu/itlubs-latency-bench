@@ -241,6 +241,14 @@
     const fw = parseFw(raw);
     return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= SLIDE_SINCE_PATCH;
   }
+  // Continuous use is checked per row on the measured idle gap (gap_us), which the firmware sends from 0.11.8 (with
+  // the slide start). On older firmware every row would be "unverified" and leave the statistics, so the page
+  // refuses to start a continuous run there. "" = allowed (or no board yet: Start is blocked for other reasons then).
+  function continuousFwError(raw) {
+    if (!raw || hasSlide(raw)) return "";
+    const fw = parseFw(raw);
+    return `연속 사용 측정에는 펌웨어 ${FW_SUPPORTED.major}.${FW_SUPPORTED.minor}.${SLIDE_SINCE_PATCH} 이상이 필요합니다 (지금 ${fw ? fw.version : raw}). ${FW_SUPPORTED.major}.${FW_SUPPORTED.minor}.${SLIDE_SINCE_PATCH}부터 보드가 입력 사이 실제 쉬는 시간(gap_us)을 재서 보내며, 그 값 없이는 연속 사용 조건(${CONTINUOUS.maxGapMs} ms 미만)을 확인할 수 없습니다. 펌웨어를 올리거나 ‘측정 방식’을 휴지 후 입력으로 두세요.`;
+  }
   function hasMcap(raw) {
     const fw = parseFw(raw);
     return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= MCAP_SINCE_PATCH;
@@ -575,9 +583,9 @@
     const notes = [...sc.notes];
     if (p.stim && p.stim.narrowed && st.stim && st.stim.mode !== "fixed")
       notes.push(`솔레노이드 크레딧 대기가 없도록 무작위 범위를 좁혔습니다: 간격 ${st.stim.ivMin}–${st.stim.ivMax} ms, 구동 ${st.stim.holdMin === st.stim.holdMax ? `${st.stim.holdMin} ms 고정` : `${st.stim.holdMin}–${st.stim.holdMax} ms`} (평균 간격·구동은 그대로, 듀티 한계 ${sol.dutyPct} %에서 가장 짧은 간격이 가장 긴 구동 + ${SOL_WAIT_MARGIN_MS} ms를 채움).`);
-    notes.push(...timingNotes("sensor", intervalMs, durationMs, st.stim));
-    if (cont) notes.push(...cont.notes);
-    return { lines, notes, settings: { mode: "sensor", intervalMs, durationMs, count, dutPoll: dutPoll || "", pollN: pollN || 0, stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs), sol, measure: cont ? "continuous" : "rest" } };
+    // concat, not push(...list): no spread arguments in served files (test/sync-rules.test.mjs)
+    const allNotes = notes.concat(timingNotes("sensor", intervalMs, durationMs, st.stim), cont ? cont.notes : []);
+    return { lines, notes: allNotes, settings: { mode: "sensor", intervalMs, durationMs, count, dutPoll: dutPoll || "", pollN: pollN || 0, stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs), sol, measure: cont ? "continuous" : "rest" } };
   }
 
   // Random ranges from the run's own interval / hold and a spread (%): interval and hold each
@@ -957,5 +965,5 @@
     slide: "슬라이드 시작 접점 (J21)",
   };
 
-  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, MCAP_SINCE_PATCH, hasMcap, SLIDE_SINCE_PATCH, hasSlide, CONTINUOUS, MEASURE_NAME, gapStatus, idleGapMs, continuousCheck, slideFields, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
+  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, MCAP_SINCE_PATCH, hasMcap, SLIDE_SINCE_PATCH, hasSlide, continuousFwError, CONTINUOUS, MEASURE_NAME, gapStatus, idleGapMs, continuousCheck, slideFields, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
 });

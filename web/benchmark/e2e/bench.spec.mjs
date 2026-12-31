@@ -946,6 +946,70 @@ test("continuous-use mode: a delayed cycle (measured gap over 50 ms) is flagged 
   expect(errors).toEqual([]);
 });
 
+test("continuous-use mode on a 0.11.7 board (no gap_us): warned in Korean, start refused, nothing sent", async ({ page }) => {
+  const errors = await open(page, { fw: "0.11.7" });
+  await connectMock(page, "0.11.7");
+  await page.fill("#deviceName", "가상 연속 사용 (옛 펌웨어)");
+  await page.selectOption("#measureMode", "continuous");
+  const hint = page.locator("#measureHint");
+  await expect(hint).toHaveAttribute("data-warn", "true");
+  await expect(hint).toContainText("연속 사용 측정에는 펌웨어 0.11.8 이상이 필요합니다 (지금 0.11.7)");
+  const before = await page.evaluate(() => window.benchApp.t.board.sent.length);
+  await page.click("#startBtn");
+  await expect(page.locator('#alerts .alert.error[data-key="run"]')).toContainText("연속 사용 측정에는 펌웨어 0.11.8 이상이 필요합니다");
+  const sent = await page.evaluate((n) => window.benchApp.t.board.sent.slice(n), before);
+  expect(sent.filter((l) => /^(CLICKCH|CLICKRUN|SOLRUN|STIM)/.test(l))).toEqual([]);
+  // rest-then-press still runs on the same board
+  await page.selectOption("#measureMode", "rest");
+  await expect(hint).toHaveAttribute("data-warn", "false");
+  await page.fill("#clickCount", "5");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  expect(errors).toEqual([]);
+});
+
+test("max size: a 100,000-click continuous session (200,000 rows) renders and exports without an error", async ({ page }) => {
+  test.setTimeout(180_000);
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 연속 사용 (최대 크기)");
+  await page.selectOption("#measureMode", "continuous");
+  await page.fill("#clickCount", "12");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  // the finished run grown to the page's maximum (LIMITS.click.maxCount clicks), then the result screen drawn again
+  await page.evaluate(() => {
+    const app = window.benchApp;
+    const s = app.session;
+    const [press, release] = [s.samples.find((x) => x.edge === "press"), s.samples.find((x) => x.edge === "release")];
+    const n = 100000;
+    const rows = new Array(2 * n);
+    for (let i = 1; i <= n; i++) {
+      const lat = 300 + ((i * 37) % 1000);
+      rows[2 * i - 2] = Object.assign({}, press, { index: i, latencyUs: lat, gapUs: i === 500 ? 61000 : 25000 + (i % 7) * 1000 });
+      rows[2 * i - 1] = Object.assign({}, release, { index: i, latencyUs: lat - 100, gapUs: 20000 });
+    }
+    s.samples = rows;
+    s.settings.count = n;
+    s.lastIndex = n;
+    app.render();
+  });
+  const check = page.locator("#contCheck");
+  await expect(check).toBeVisible();
+  await expect(check).toHaveAttribute("data-cont", "flagged");
+  await expect(check).toContainText("50 ms 이상 1행");
+  await expect(check).toContainText("실제 쉬는 시간 최대 61.0 ms");
+  await expect(check).toContainText("199979/199980행 사용");
+  await expect(page.locator("#progressText")).toContainText("결과 200000줄");
+  const csv = await download(page, "#exportCsv");
+  expect(csvBody(csv.text).length).toBe(200001);
+  expect(csv.text).toContain("# continuous_gap_max_us,61000\r\n");
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.samples.length).toBe(200000);
+  expect(json.meta.measure_warmup_raw_rows).toBe(20);
+  expect(errors).toEqual([]);
+});
+
 test("wireless DUT: prefilled from 기기 설정, no 위상 고정 warning or bound, standard-settings fill", async ({ page }) => {
   const errors = await open(page, { flagRate: 0, motionSync: true });
   await connectMock(page);

@@ -120,7 +120,9 @@
         const ticks = [];
         for (const i of [...chunks.keys()].sort((a, b) => a - b)) {
           if (i !== ticks.length) break;
-          ticks.push(...chunks.get(i));
+          // a loop, not ticks.push(...chunk): no spread arguments over data (argument-count limit)
+          const chunk = chunks.get(i);
+          for (let k = 0; k < chunk.length; k++) ticks.push(chunk[k]);
         }
         const n = done ? done.n : ticks.length;
         return { ticks: ticks.slice(0, n), n, want: done ? done.want : null, skipped: done ? done.skipped : 0, ifc: done ? done.ifc : "", tbHz: done ? done.tbHz : null, complete: !!done && ticks.length === n };

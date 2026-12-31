@@ -342,3 +342,15 @@ test("timing notes: long rests (>= 1 s) and short presses (< 20 ms)", () => {
   const sp = P.planSensor({ intervalMs: 1500, durationMs: 50, count: 10, stim: { mode: "fixed" } });
   assert.ok(sp.lines && sp.notes.some((n) => /쉬는 시간/.test(n)));
 });
+
+test("continuous use needs firmware 0.11.8+ (measured gap_us): Korean refusal before, nothing on 0.11.8 or with no board", () => {
+  for (const fw of ["itlubs-bench-0.11.8", "0.11.8", "itlubs-bench-0.11.9"]) assert.equal(P.continuousFwError(fw), "", fw);
+  assert.equal(P.continuousFwError(""), "");
+  assert.equal(P.continuousFwError(null), "");
+  for (const fw of ["itlubs-bench-0.11.7", "itlubs-bench-0.11.0"]) {
+    const m = P.continuousFwError(fw);
+    assert.match(m, /연속 사용 측정에는 펌웨어 0\.11\.8 이상이 필요합니다/, fw);
+    assert.match(m, new RegExp(`지금 ${fw.slice("itlubs-bench-".length).replace(/\./g, "\\.")}`));
+    assert.match(m, /gap_us/);
+  }
+});
