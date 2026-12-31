@@ -24,8 +24,8 @@ include/, src/         portable logic (no hardware access): descriptors, reports
                        EP0 request handler, console parser. The host tests link these unchanged.
 hw/                    CH32V305 glue: clocks (system.c), TIM1 capture/compare (stim.c),
                        USBHS device (usbd.c), USART1 console (uart.c), main loop (main.c)
-vendor/wch/            minimal WCH EVT headers, start-up code and linker script (WCH notice,
-                       provenance and the one change in vendor/wch/README.md)
+chip/                  this project's own CH32V305 register header, start-up code and linker
+                       script (GPL-3.0-only; provenance in chip/README.md). No vendored WCH code.
 test/                  host tests (make -C firmware/refdev/test), ASan + UBSan
 ```
 
@@ -39,7 +39,7 @@ make -C firmware/refdev/test                                     # host tests (g
 
 Any `riscv-none-elf-` (xPack) or WCH MounRiver GCC works: `make CROSS=<prefix>`. The firmware
 uses no floating point and is built `rv32imac` / `ilp32`. CI runs both (`refdev`,
-`refdev-host-test` in `.github/workflows/ci.yml`) on the self-hosted runner; the bench machine uses
+`refdev-host-test` in `.github/workflows/ci.yml`) on GitHub-hosted runners; a local build uses
 the same script.
 
 ## Flashing

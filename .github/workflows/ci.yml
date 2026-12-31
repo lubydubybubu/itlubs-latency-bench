@@ -1,8 +1,8 @@
 name: ci
-# Linux jobs run on the owner's self-hosted runner (`infra` label, container
-# owner's machine); nothing here uses GitHub-hosted minutes. One run per PR push
+# All jobs run on GitHub-hosted runners (ubuntu-latest). Tools come from official actions or
+# from container images (apt runs as the container's root, no sudo). One run per PR push
 # (pull_request), one per merge (push to main); docs-only changes skip build/test. The secret
-# scan is in secrets.yml, which has no paths filter.
+# scan is in secrets.yml, which has no paths filter. No pull_request_target anywhere.
 on:
   push:
     branches: [main]
@@ -17,13 +17,17 @@ permissions:
   contents: read
 jobs:
   firmware:
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
     strategy:
       matrix:
         patch: [itlubs-1.1.3, xlat-v1.4.0-web-trigger]
     steps:
+      - name: toolchain (gcc-arm-none-eabi, cmake, make, git)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi cmake make git ca-certificates
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi cmake make
       - name: apply ${{ matrix.patch }} on xlat v1.4.0 and build
         run: |
           git clone --branch v1.4.0 --depth 1 https://github.com/teamfinalmouse/xlat.git upstream
@@ -33,7 +37,7 @@ jobs:
           make -j"$(nproc)"
           arm-none-eabi-size xlat.elf
   h743:
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -48,16 +52,17 @@ jobs:
         working-directory: firmware/h743
         run: pio run
   h743-host-test:
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential
+      # gcc, make and the sanitizer runtimes are preinstalled on ubuntu-latest
       - name: STOP ordering, on-time bounds, closer limits (per-closure max, rolling duty, HALL profile), solenoid and EM OUT limits (per-pulse max, rolling duty, SOLLIM), fail-safe stops (heartbeat, USB/port, DUT detach, guard trip), timing-argument fuzz, guard on simulated H7 registers incl. the closer pin, HID descriptor parser, latency matcher, click/key matcher (one closer, wiring, chatter, boot/NKRO keys), main-loop drain, USB host capture on a simulated OTG_HS core incl. high-bandwidth and 8/16/24 kHz throughput, Windows-like and minimal enumeration sequences with STALL tolerance, POLLRATE capture and dump, MCAP motion stream (packing, 1-24 kHz exact, stalled host drops counted, retries), runs refused while MCAP is busy, STIM randomized/A-B stimulus timing, hardware RNG seed recovery (host, ASan+UBSan)
         run: make -C firmware/h743/test
   refdev:
     # Reference HID device on the v1.0 board (CH32V305RBT6): pinned xPack RISC-V GCC
-    # (SHA-256 checked by the script, cached), WCH EVT headers vendored in firmware/refdev/vendor/wch.
-    runs-on: [self-hosted, infra]
+    # (SHA-256 checked by the script, cached); register header, start-up and linker script are the
+    # project's own (firmware/refdev/chip).
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -71,14 +76,14 @@ jobs:
           riscv-none-elf-gcc --version | head -1
           make -C firmware/refdev
   refdev-host-test:
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential
+      # gcc, make and the sanitizer runtimes are preinstalled on ubuntu-latest
       - name: descriptors and reports through the H743 HID parser (all 4 modes, legal high-bandwidth sizes), vendor field layout, stimulus->report engine on a simulated controller (every edge once per interface, edge->arm/ack, delay, stream/event, replacement, overflow, capture/overflow race), cheat detector A/B, ENUM WIN/MIN sequences through the EP0 handler and the enumeration check, console commands (host, ASan+UBSan)
         run: make -C firmware/refdev/test
   web-test:
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -89,19 +94,19 @@ jobs:
       - name: legacy page logic (web/benchmark-legacy, unchanged; strict press/release pairing, onset basis, CLICKCH commit-on-confirm, DB Save refuses H743 results)
         run: node --test web/benchmark-legacy/test/
   web-e2e:
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
+    # Playwright's own image: browsers and their system libraries preinstalled, same version as
+    # web/package-lock.json (@playwright/test 1.66.0); keep the two in step
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.0-noble
+    env:
+      HOME: /root
     defaults:
       run:
         working-directory: web
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
       - name: v0.9 page end to end on the virtual board (click/key and sensor - connect, run, stats, 실 폴링레이트, export; guard and closer limits, 클로저 모드 HALL, FAILSAFE heartbeat/port/dut/guard, hidden-tab heartbeat, STOP, firmware check, Web Serial path, 모션 플롯 tab)
         run: SCREENSHOT_DIR=screenshots-ci npx playwright test
       - uses: actions/upload-artifact@v4
@@ -119,9 +124,8 @@ jobs:
     # Cross-builds the Windows-only WinForms bridge on Linux (EnableWindowsTargeting); the
     # tests target net9.0 and only cover the platform-independent request policy, so no
     # Windows runner is needed.
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
     env:
-      DOTNET_INSTALL_DIR: /home/runner/.dotnet
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
     steps:
@@ -132,16 +136,16 @@ jobs:
       - run: dotnet build bridge/RabbitBridge.csproj -c Release -p:EnableWindowsTargeting=true
       - run: dotnet test bridge-tests/RabbitBridge.Tests.csproj -c Release
   kicad-erc:
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
+    # official KiCad 9 image (kicad-cli, symbol/footprint libraries, Python with pcbnew)
+    container:
+      image: kicad/kicad:9.0
+      options: --user root
+    env:
+      HOME: /root
     steps:
       - uses: actions/checkout@v4
-      - name: install KiCad 9
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends software-properties-common gpg-agent
-          sudo add-apt-repository -y ppa:kicad/kicad-9.0-releases
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends kicad kicad-symbols kicad-footprints
-          kicad-cli version
+      - run: kicad-cli version
       - name: ERC (fails on errors)
         working-directory: hardware/kicad
         run: |
@@ -157,16 +161,19 @@ jobs:
           name: kicad-erc-report
           path: hardware/kicad/erc-*.rpt
   kicad-drc:
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
+    container:
+      image: kicad/kicad:9.0
+      options: --user root
+    env:
+      HOME: /root
     steps:
-      - uses: actions/checkout@v4
-      - name: install KiCad 9
+      - name: CJK font for silkscreen text (the board has Korean labels)
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends software-properties-common gpg-agent
-          sudo add-apt-repository -y ppa:kicad/kicad-9.0-releases
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends kicad kicad-footprints fonts-noto-cjk
-          kicad-cli version
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fonts-noto-cjk
+      - uses: actions/checkout@v4
+      - run: kicad-cli version
       - name: DRC (fails on errors or unconnected items)
         working-directory: hardware/kicad
         run: |
@@ -192,7 +199,7 @@ jobs:
           path: hardware/kicad/drc-*.rpt
   sensor-jig-cad:
     # CadQuery model of the sensor (motion) latency jig: slide stops/coupling, fasteners, insertion paths, jaw sweep, no overlaps.
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -207,10 +214,14 @@ jobs:
         working-directory: hardware/sensor-jig/cad
         run: python3 jig.py --check
   sim:
-    runs-on: [self-hosted, infra]
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
     steps:
+      - name: ngspice, Python, NumPy
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ngspice python3 python3-numpy ca-certificates git
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ngspice python3-numpy
       - name: ngspice corner sweeps (closer, MOTION, solenoid, 12 V rail, scope buffer), generic models only
         working-directory: hardware/sim
         run: |

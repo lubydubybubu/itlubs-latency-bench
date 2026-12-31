@@ -1,7 +1,7 @@
 #!/bin/sh
 # Download the pinned xPack riscv-none-elf-gcc (Linux x64) into $DEST (default
 # ~/.cache/xpack-riscv), check its SHA-256 and print the bin directory.
-# Used by CI (.github/workflows/ci.yml, job refdev) and on the bench machine:
+# Used by CI (.github/workflows/ci.yml, job refdev) and for local builds:
 #   export PATH="$(firmware/refdev/tools/get-toolchain.sh):$PATH"
 #   make -C firmware/refdev
 set -eu

@@ -4,7 +4,7 @@
  * handles captures before the update, so a capture is always resolved
  * against a consistent "now" (tclock.h). */
 #include "app.h"
-#include "ch32v30x.h"
+#include "ch32v305.h"
 #include "tclock.h"
 
 static volatile uint32_t ovf;

@@ -4,7 +4,8 @@
  * Check both dividers against the CH32FV2x_V3x reference manual (RCC_CFGR2)
  * at bring-up (hardware/README.md 2.9.5 step 1); 24 / 3 = 8 MHz with CKREF
  * 8 MHz is the other legal USBHS choice. */
-#include "ch32v30x.h"
+#include "ch32v305.h"
+#include "clock.h"
 
 uint32_t SystemCoreClock = 8000000u;
 volatile uint8_t ref_clock_ok;
@@ -24,7 +25,7 @@ void SystemInit(void)
      * one priority so they never preempt each other (engine.h). */
     __asm volatile("csrw 0x804, %0" ::"r"(0));
 
-    /* reset state, as WCH's SystemInit does */
+    /* back to the RCC reset state (reference manual reset values) */
     RCC->CTLR |= 0x00000001u;
     RCC->CFGR0 &= 0xF0FF0000u;
     RCC->CTLR &= 0xFEF6FFFFu;

@@ -5,7 +5,8 @@
 #include <string.h>
 
 #include "app.h"
-#include "ch32v30x.h"
+#include "ch32v305.h"
+#include "clock.h"
 #include "cmd.h"
 #include "enumcheck.h"
 #include "led.h"

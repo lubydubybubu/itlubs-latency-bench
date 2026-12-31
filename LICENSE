@@ -1,6 +1,23 @@
-MIT License (applies to web/ and bridge/; firmware/ is GPL-3.0, see firmware/COPYING)
+itlubs-latency-bench — licensing by folder
 
-Copyright (c) 2026 lUbY
+This repository is not under one license. Each part is licensed as below; a LICENSE (or
+COPYING) file in a folder applies to that folder. Where a single file says otherwise in its
+header, the file header wins.
+
+| Part | Path | License | Text |
+|---|---|---|---|
+| Own software: web pages, Windows bridge and its tests, hardware helper scripts, CI | `web/`, `bridge/`, `bridge-tests/`, `hardware/**/*.py`, `hardware/**/*.sh`, `.github/` | MIT | below; also `web/LICENSE`, `bridge/LICENSE`, `bridge-tests/LICENSE` |
+| Firmware (XLAT patches, derived from XLAT; H743 bench firmware; CH32V305 reference device) | `firmware/` | GPL-3.0-only | `firmware/COPYING` (XLAT © Finalmouse and contributors; the rest © lubydubybubu); third-party notices in `firmware/THIRD_PARTY.md` |
+| Hardware designs: KiCad schematics, PCB, footprints, fabrication outputs, CAD models, simulation netlists and models | `hardware/` (except the scripts above) | CERN-OHL-P-2.0 | `hardware/LICENSE` |
+| Documentation | `docs/`, and every `*.md` file outside `firmware/` | CC-BY-4.0 | `docs/LICENSE` |
+
+Copyright (c) 2026-2027 lubydubybubu, unless a file or folder notice names another holder.
+
+The text below is the MIT license that applies to the "Own software" row.
+
+MIT License
+
+Copyright (c) 2026-2027 lubydubybubu
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

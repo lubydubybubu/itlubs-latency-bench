@@ -13,8 +13,8 @@ B = build
 # never touch FP state (rv32imac, soft-float ABI).
 ARCH = -march=rv32imac_zicsr_zifencei -mabi=ilp32 -msmall-data-limit=8 -mno-save-restore
 CFLAGS = $(ARCH) -std=gnu11 -Os -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections -fno-common \
-         -Iinclude -Ihw -Ivendor/wch
-LDFLAGS = $(ARCH) -nostartfiles -T vendor/wch/Link.ld -Wl,--gc-sections -Wl,-Map=$(B)/refdev.map \
+         -Iinclude -Ihw -Ichip
+LDFLAGS = $(ARCH) -nostartfiles -T chip/ch32v305rb.ld -Wl,--gc-sections -Wl,-Map=$(B)/refdev.map \
           --specs=nano.specs --specs=nosys.specs -Wl,--no-warn-rwx-segments
 
 SRC = src/report.c src/desc.c src/cheat.c src/setuplog.c src/enumcheck.c src/engine.c src/usbctl.c src/cmd.c \
@@ -24,15 +24,15 @@ OBJ = $(SRC:%.c=$(B)/%.o) $(B)/startup.o
 all: $(B)/refdev.bin $(B)/refdev.hex
 	$(SIZE) $(B)/refdev.elf
 
-$(B)/%.o: %.c $(wildcard include/*.h hw/*.h) Makefile
+$(B)/%.o: %.c $(wildcard include/*.h hw/*.h chip/*.h) Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(B)/startup.o: vendor/wch/startup_ch32v30x_D8C.S
+$(B)/startup.o: chip/startup.S
 	@mkdir -p $(B)
 	$(CC) $(ARCH) -c -o $@ $<
 
-$(B)/refdev.elf: $(OBJ) vendor/wch/Link.ld
+$(B)/refdev.elf: $(OBJ) chip/ch32v305rb.ld
 	$(CC) $(LDFLAGS) -o $@ $(OBJ)
 
 $(B)/refdev.bin: $(B)/refdev.elf

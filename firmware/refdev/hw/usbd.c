@@ -1,5 +1,6 @@
 /* USBHS device controller (internal 480 Mbit/s PHY, PB6/PB7). Register use
- * follows WCH's EVT USBHS HID examples (openwch/ch32v307 CompositeKM):
+ * follows the USBHS chapter of the CH32FV2x_V3x reference manual and the
+ * sequence WCH's USBHS HID examples use (no WCH code is included):
  * USBHS_UC_INT_BUSY makes the controller NAK every token while an interrupt
  * flag is pending, single buffer per IN endpoint, manual DATA0/DATA1 toggle
  * after each completed IN.
@@ -28,7 +29,7 @@
 #include <string.h>
 
 #include "app.h"
-#include "ch32v30x.h"
+#include "ch32v305.h"
 #include "tclock.h"
 
 static __attribute__((aligned(4))) uint8_t ep0_buf[64];

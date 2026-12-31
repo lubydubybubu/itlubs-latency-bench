@@ -51,7 +51,7 @@ flowchart LR
 
 **디버그.** 오실로스코프 단자에 신호 하나(스위치 노드, MOTION, 솔레노이드, MARKER)를 내보낼 수 있고, `J17` 헤더에 점퍼 하나를 끼워 고릅니다. **실제 측정 때는 J17 점퍼를 빼 둡니다.** 스코프 트리거는 `MARKER` 헤더(보드 명령을 따라가는 펄스)를 씁니다.
 
-**결과.** 웹 페이지가 결과 줄(`RES`)을 받아 통계(개수, 최소, 평균, 중앙값, p95, p99, 최대, 표준편차), 히스토그램, 샘플 표를 보여 주고 CSV·JSON으로 저장합니다. itlubs.com 벤치마크 DB 저장(`/api/admin/benchmarks`)은 사이트 API에 이 보드용 필드가 아직 없어 **지금은 연결하지 않았고 CSV·JSON으로만 저장**합니다([아래](#h743-results-and-the-site-db)).
+**결과.** 웹 페이지가 결과 줄(`RES`)을 받아 통계(개수, 최소, 평균, 중앙값, p95, p99, 최대, 표준편차), 히스토그램, 샘플 표를 보여 주고 CSV·JSON으로 저장합니다. itlubs.com 벤치마크 DB 저장(사이트 관리자 API)은 사이트 API에 이 보드용 필드가 아직 없어 **지금은 연결하지 않았고 CSV·JSON으로만 저장**합니다([아래](#h743-results-and-the-site-db)).
 
 **정확도(시뮬레이션).** 스위치 닫힘(누름) 감지 지연은 0.22–5.48 µs입니다. 시뮬레이션 기준값 0.67 µs를 빼고 보면 −0.45 / +4.81 µs 폭이고, 최악은 기기 쪽 100 nF 디바운스 커패시터가 있을 때입니다. 0.67 µs는 시뮬레이션 수치라 펌웨어가 빼지 않으며(결과는 시각 차이 그대로), 실보드에서 보정한 뒤에만 뺄 수 있습니다. MOTION 입력 지연 폭은 0.25 µs 이내입니다. 실보드 확인은 아직 하지 않았습니다.
 
@@ -125,7 +125,7 @@ firmware/patches/           patches against teamfinalmouse/xlat v1.4.0 (GPL-3.0)
 firmware/jlink/             J-Link Commander scripts (backup / flash / verify)
 firmware/h743/              itlubs-bench v0.9 board firmware skeleton (STM32H743, PlatformIO)
 firmware/refdev/            v1.0 board reference HID device (CH32V305, USB HS, known latency): Makefile, host tests,
-                            minimal WCH EVT headers under their own notice (vendor/wch)
+                            own CH32V305 register header / start-up / linker script (chip/)
 hardware/                   itlubs-bench v0.9 board: design notes (Korean) and KiCad 9 schematic
 ```
 
@@ -149,7 +149,7 @@ flowchart LR
   M2[Keyboard under test] --> R[TAB Rabbit]
   R -- serial 921600 --> B[RabbitBridge.exe<br/>127.0.0.1:53941]
   B -- local HTTP --> W
-  W -- POST /api/admin/benchmarks --> S[(itlubs.com<br/>benchmark DB)]
+  W -- site admin API --> S[(itlubs.com<br/>benchmark DB)]
   S --> D[web/database]
 ```
 
@@ -188,11 +188,11 @@ The bridge listens only on `127.0.0.1:53941` (`/health`, `/status`, `/start`, `/
 
 ## Web pages
 
-`web/benchmark` is the v0.9 board page (above); it makes no site API call. `web/benchmark-legacy` and `web/database` are copies of what runs on itlubs.com. They call the site's own APIs (`/api/admin/benchmarks`, `/api/benchmarks`) and expect an authenticated admin session for saving; the server side lives in the site repository and is not included. Opened standalone they still work as a measurement UI over Web Serial (Chromium-based browsers).
+`web/benchmark` is the v0.9 board page (above); it makes no site API call. `web/benchmark-legacy` and `web/database` are copies of what runs on itlubs.com. They call the site's own APIs (an admin save endpoint and a public list endpoint) and expect an authenticated admin session for saving; the server side lives in the site repository and is not included. Opened standalone they still work as a measurement UI over Web Serial (Chromium-based browsers).
 
 ### H743 results and the site DB
 
-Site DB upload is **not connected** for results from the itlubs-bench H743 board (H743 결과는 아직 사이트 DB 저장을 지원하지 않음, CSV·JSON으로 저장). The site API (`POST /api/admin/benchmarks`, owned by the itlubs-web repository) has fields for XLAT / TAB Rabbit results only; posted as-is, H743 rows would lose their target, edge and onset basis and a timeout (flag) would land as an unmarked zero. In `web/benchmark` the upload lives in one isolated adapter, `lib/upload.js`: `enabled = false`, `upload()` always rejects, and the file contains no network call (a unit test checks this); `buildPayload()` sketches the fields below. The **사이트 DB 저장** button stays disabled. The legacy page (`web/benchmark-legacy`) keeps its own guard (button disabled, `saveBenchmark` refuses H743 samples). Use **CSV / JSON 저장** for H743 runs until the API supports them.
+Site DB upload is **not connected** for results from the itlubs-bench H743 board (H743 결과는 아직 사이트 DB 저장을 지원하지 않음, CSV·JSON으로 저장). The site's admin save API (owned by the site's own repository) has fields for XLAT / TAB Rabbit results only; posted as-is, H743 rows would lose their target, edge and onset basis and a timeout (flag) would land as an unmarked zero. In `web/benchmark` the upload lives in one isolated adapter, `lib/upload.js`: `enabled = false`, `upload()` always rejects, and the file contains no network call (a unit test checks this); `buildPayload()` sketches the fields below. The **사이트 DB 저장** button stays disabled. The legacy page (`web/benchmark-legacy`) keeps its own guard (button disabled, `saveBenchmark` refuses H743 samples). Use **CSV / JSON 저장** for H743 runs until the API supports them.
 
 Proposal for the site team — fields an H743 result would need (nothing here is implemented on the site side):
 
@@ -219,5 +219,11 @@ Built by LUBY for the itlubs.com gear reviews: measurement method and requiremen
 
 ## License
 
-- `firmware/` — GPL-3.0-only (derivative of XLAT, see `firmware/COPYING`). XLAT © Finalmouse / contributors. Exception: `firmware/refdev/vendor/wch/` (WCH CH32V30x headers and start-up code, WCH's notice, see its README).
-- Everything else (`web/`, `bridge/`) — MIT, see `LICENSE`.
+| Part | Path | License |
+|---|---|---|
+| Own software (web pages, bridge, bridge tests, hardware helper scripts, CI) | `web/`, `bridge/`, `bridge-tests/`, `hardware/**/*.py`, `hardware/**/*.sh`, `.github/` | MIT (`LICENSE`, `web/LICENSE`, `bridge/LICENSE`, `bridge-tests/LICENSE`) |
+| Firmware (XLAT patches, H743 firmware, CH32V305 reference device) | `firmware/` | GPL-3.0-only (`firmware/COPYING`); XLAT © Finalmouse / contributors, see `firmware/README.md`; third-party notices (ST HAL template, BSD-3-Clause) in `firmware/THIRD_PARTY.md` |
+| Hardware designs (KiCad, fabrication outputs, CAD, SPICE netlists/models) | `hardware/` except the scripts | CERN-OHL-P-2.0 (`hardware/LICENSE`) |
+| Documentation | `docs/` and every `*.md` outside `firmware/` | CC BY 4.0 (`docs/LICENSE`) |
+
+Copyright © 2026-2027 lubydubybubu unless a file or folder names another holder. `firmware/refdev/` contains no WCH code: its register header, start-up code and linker script are this project's own (`firmware/refdev/chip/README.md`).

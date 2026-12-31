@@ -18,3 +18,14 @@ drc-*.rpt
 .pio/
 # Freerouting writes its own log next to the working directory
 hardware/kicad/logs/
+# Build outputs anywhere (objects, images, listings, host test binaries)
+*.o
+*.a
+*.so
+*.hex
+*.map
+*.out
+*.dSYM/
+firmware/*/test/test_*
+!firmware/*/test/test_*.c
+!firmware/*/test/test_*.h

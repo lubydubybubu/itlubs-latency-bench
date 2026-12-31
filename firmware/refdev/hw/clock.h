@@ -1,5 +1,5 @@
-/* Clock setup for the v1.0 board (HSE 24 MHz, Y3). Replaces WCH's
- * system_ch32v30x.c, which assumes an 8 MHz crystal. */
+/* Clock setup for the v1.0 board (HSE 24 MHz, Y3): hw/system.c. SystemInit is called by
+ * chip/startup.S before main. */
 #pragma once
 #include <stdint.h>
 

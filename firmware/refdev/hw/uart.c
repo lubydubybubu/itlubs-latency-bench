@@ -2,7 +2,8 @@
  * clock fell back to HSI 8 MHz, include/uartcfg.h). RX by interrupt into
  * a ring, TX queued and drained from the main loop (never blocks an ISR). */
 #include "app.h"
-#include "ch32v30x.h"
+#include "ch32v305.h"
+#include "clock.h"
 #include "uartcfg.h"
 
 #define TXQ 4096u

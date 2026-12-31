@@ -44,7 +44,7 @@ hardware/
                              + power_budget.py (+3V3/+5V 전력 예산, AMS1117 여유)
                              + usb_impedance.py (USB 쌍 2D 유한차분 임피던스, numpy + scipy, 6.9)
 firmware/h743/               STM32CubeH7 HAL + ST USB 디바이스 라이브러리, PlatformIO (pio run)
-firmware/refdev/             기준 기기 펌웨어 0.1.0 (CH32V305, Makefile + xPack RISC-V GCC, 호스트 테스트, WCH EVT 헤더 최소 동봉)
+firmware/refdev/             기준 기기 펌웨어 0.1.0 (CH32V305, Makefile + xPack RISC-V GCC, 호스트 테스트, 레지스터 헤더·시작 코드·링커 스크립트 자체 작성)
 web/benchmark/               v0.9/v1.x 보드 전용 측정 페이지 (4.2)
 web/benchmark-legacy/        기존 측정 페이지 + H743 프로토콜 어댑터 (레거시, 동작 그대로 옮김)
 ```
@@ -1038,7 +1038,7 @@ v1.0의 실크 경고 20개(`silk_edge_clearance` 18: 판 가장자리 커넥터
 ```
 python3 tools/gen_schematic.py    # 회로도 (뺀 부품은 removed()로 번호 유지)
 python3 tools/build_pcb.py        # 회로도 넷리스트 → 부품 배치, 판 84 x 85 (Y0 = -13), 넷 클래스, 스택업
-python3 tools/route_pcb.py --workdir /tmp/fr --freerouting ~/tools/freerouting-1.9.0.jar
+python3 tools/route_pcb.py --workdir /tmp/fr --freerouting <path>/freerouting-1.9.0.jar
                                   # USB 쌍/고전류/디커플링 스크립트 배선, ULPI는 ulpi_v08.json 복사
                                   # → Freerouting (배치 직후의 보드에서 한 번만: 두 번 돌리면 비아가 겹침)
 python3 tools/repair_route.py     # Freerouting이 남긴 미연결을 A* 미로 배선으로 마무리
