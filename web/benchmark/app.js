@@ -964,6 +964,7 @@
       app.session = {
         page: PAGE,
         deviceName: name,
+        deviceSettings: $("deviceSettings").value.trim(),
         mock: app.t.kind === "mock",
         startedAt: new Date().toISOString(),
         finishedAt: "",
@@ -1619,7 +1620,7 @@
   // 실 폴링레이트: 1e6 / (√12 · σ) from this series' valid latencies. The card leads with three numbers (평균, 표준편차,
   // 실 폴링레이트); the formula line stays visible, the p1–p99 cross-check, the caveat and the full table sit behind
   // an expander (its open state survives the re-render on every result line).
-  const EFF_NOTE = "지연 표준편차로 추정한 값이며, 스위치 디바운스·센서 프레임 등 다른 흔들림이 섞이면 실제보다 낮게 나옴.";
+  const EFF_NOTE = "지연 표준편차로 추정한 값이며, 스위치 디바운스·센서 프레임 등 다른 흔들림이 섞이면 실제보다 낮게 나옴. 시작 엣지가 리포트 주기에 맞물리면(모션 싱크 등) 높게 나오므로, 호스트 폴링레이트의 1.3배(표본이 적으면 더 큰 배수)를 넘으면 경고합니다.";
   const openDetails = new Set();
   function keyTile(label, value, cls = "", attrs = {}) {
     const d = document.createElement("div");
@@ -1678,12 +1679,13 @@
       keys.append(keyTile(`평균${pl}`, st.count ? `${fmt(st.mean, 1)} µs` : "—", "", { "data-key": "mean" }), keyTile(`표준편차${pl}`, st.count > 1 ? `${fmt(st.std, 1)} µs` : "—", "", { "data-key": "std" }));
       const more = moreBox(`stats-${sr.key}`, "상세 통계 (최소·중앙값·p95·p99·최대)");
       if (sr.eff) {
-        const e = S.effectivePolling(sr.effValues || sr.values);
+        const bound = placeholder ? null : PR.hostPollHz(s.dut || {}, (s.settings || {}).dutPoll || (s.dut || {}).poll || "");
+        const e = S.effectivePolling(sr.effValues || sr.values, undefined, { maxHz: bound });
         const few = e.count < S.EFF_MIN_COUNT;
         const eff = document.createElement("div");
         eff.className = "eff";
         eff.dataset.eff = "block";
-        keys.appendChild(keyTile("실 폴링레이트", placeholder ? "—" : e.ok ? `${fmt(e.hz, 1)} Hz` : few ? "표본 부족" : "—", "eff-key", { "data-eff": "hz", class: "v eff-hz" }));
+        keys.appendChild(keyTile("실 폴링레이트", placeholder ? "—" : e.ok ? `${fmt(e.hz, 1)} Hz${e.over ? " (위상 고정 의심)" : ""}` : few ? "표본 부족" : "—", "eff-key", { "data-eff": "hz", class: "v eff-hz" }));
         eff.appendChild(keys);
         const detail = document.createElement("div");
         detail.className = "eff-detail";
@@ -1705,6 +1707,15 @@
         note.dataset.eff = "note";
         note.textContent = [EFF_NOTE, ...effNotes(s)].join(" ");
         const caveat = placeholder ? [] : effNotes(s);
+        if (e.ok && e.over) {
+          // the host never polls faster than e.maxHz, so U(0, T) cannot give this σ: the onset is timed to the reports
+          const w = document.createElement("div");
+          w.className = "eff-range";
+          w.dataset.eff = "over";
+          w.dataset.warn = "true";
+          w.textContent = `경고: ${fmt(e.hz, 0)} Hz는 호스트 폴링레이트 ${fmt(e.maxHz, e.maxHz % 1 ? 1 : 0)} Hz의 ${fmt(e.overFactor, 2)}배(표본 ${e.count}개 기준 max(1.3, 1 + 4/√n))를 넘습니다. 보드는 그보다 자주 폴링하지 않으므로, 지연이 리포트 주기에 고르게 퍼지지 않았다는 뜻입니다(시작 엣지가 리포트에 맞물림: 모션 싱크·프레임 싱크, 리포트 틱에 맞춰 센서를 읽는 펌웨어 등). 이 값은 폴링레이트로 쓰지 마세요 (docs/firmware-behavior-notes.md).`;
+          eff.insertBefore(w, detail.nextSibling);
+        }
         if (caveat.length) {
           const c = document.createElement("div");
           c.className = "eff-range";
@@ -2036,7 +2047,12 @@
     try {
       const name = localStorage.getItem("itlubs-bench.deviceName");
       if (name) $("deviceName").value = name;
+      const dset = localStorage.getItem("itlubs-bench.deviceSettings");
+      if (dset) $("deviceSettings").value = dset;
     } catch (_) { /* storage blocked */ }
+    $("deviceSettings").addEventListener("change", () => {
+      try { localStorage.setItem("itlubs-bench.deviceSettings", $("deviceSettings").value.trim()); } catch (_) { /* storage blocked */ }
+    });
     $("deviceName").addEventListener("change", () => {
       try { localStorage.setItem("itlubs-bench.deviceName", $("deviceName").value.trim()); } catch (_) { /* storage blocked */ }
     });

@@ -273,3 +273,19 @@ test("solenoid limits: the send gate checks SOLRUN against the run's limits (ctx
   // the page never sends SOLLIM or EMOUT
   for (const bad of ["SOLLIM", "SOLLIM 50 10", "SOLLIM DEFAULT", "EMOUT FWD", "EMOUT OFF"]) assert.notEqual(P.checkCommand(bad), "", bad);
 });
+
+// docs/firmware-behavior-notes.md (F4, F6): rests of a second or more can put wireless mice into lower-activity
+// states before every sample; presses shorter than a debounce window can be missed. Notes only, never errors.
+test("timing notes: long rests (>= 1 s) and short presses (< 20 ms)", () => {
+  assert.deepEqual(P.timingNotes("click", 100, 40, null), []);
+  assert.deepEqual(P.timingNotes("sensor", 300, 50, { mode: "rand", ivMin: 180, ivMax: 420, holdMin: 30, holdMax: 70 }), []);
+  assert.match(P.timingNotes("sensor", 1100, 50, { mode: "fixed" })[0], /쉬는 시간이 최대 약 1050 ms/);
+  assert.match(P.timingNotes("sensor", 800, 50, { mode: "rand", ivMin: 480, ivMax: 1120, holdMin: 30, holdMax: 70 })[0], /약 1091 ms/);
+  assert.match(P.timingNotes("click", 100, 10, null)[0], /가장 짧은 누름 10 ms/);
+  assert.equal(P.timingNotes("sensor", 100, 10, null).length, 0, "short drives are not a debounce question");
+  assert.match(P.timingNotes("click", 100, 40, { mode: "ab", ivMin: 60, ivMax: 140, holdMin: 12, holdMax: 56, block: 200 })[0], /가장 짧은 누름 12 ms/);
+  const plan = P.planClick({ target: "b1", wiring: "gnd", onset: "sense", intervalMs: 2000, holdMs: 40, count: 10, stim: { mode: "fixed" } });
+  assert.ok(plan.lines && plan.notes.some((n) => /쉬는 시간/.test(n)), "planClick carries the note and still plans the run");
+  const sp = P.planSensor({ intervalMs: 1500, durationMs: 50, count: 10, stim: { mode: "fixed" } });
+  assert.ok(sp.lines && sp.notes.some((n) => /쉬는 시간/.test(n)));
+});

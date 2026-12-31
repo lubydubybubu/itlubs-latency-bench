@@ -265,6 +265,7 @@ code { font-size: 12px; }
 .hall-help li { margin: 4px 0; }
 .hall-help p { margin: 6px 0; }
 dd[data-warn="true"] { color: var(--warn); font-weight: 600; }
+.eff-range[data-warn="true"] { color: var(--warn); font-weight: 600; }
 @media (max-width: 640px) {
   .closer-row { grid-template-columns: 1fr; }
 }

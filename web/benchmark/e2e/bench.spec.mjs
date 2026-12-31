@@ -739,7 +739,7 @@ test("a fresh stand-alone measurement wins on screen over a sensor run's; the sa
   expect(errors).toEqual([]);
 });
 
-const EFF_NOTE = "지연 표준편차로 추정한 값이며, 스위치 디바운스·센서 프레임 등 다른 흔들림이 섞이면 실제보다 낮게 나옴.";
+const EFF_NOTE = "지연 표준편차로 추정한 값이며, 스위치 디바운스·센서 프레임 등 다른 흔들림이 섞이면 실제보다 낮게 나옴. 시작 엣지가 리포트 주기에 맞물리면(모션 싱크 등) 높게 나오므로, 호스트 폴링레이트의 1.3배(표본이 적으면 더 큰 배수)를 넘으면 경고합니다.";
 const koHz = (v) => `${v.toLocaleString("ko-KR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} Hz`;
 
 test("실 폴링레이트 from the click/key latencies (1 kHz virtual mouse): press and release cards, CSV and JSON", async ({ page }) => {
@@ -810,6 +810,56 @@ test("실 폴링레이트 from the sensor latencies (8 kHz virtual mouse); too f
   await expect(page.locator("#progressText")).toContainText("10 / 10 회", { timeout: 15_000 });
   await expect(card.locator('[data-eff="hz"]')).toHaveText("표본 부족");
   await expect(card.locator('[data-eff="detail"]')).toHaveText("유효 표본 10개 (30개 이상 필요)");
+  expect(errors).toEqual([]);
+});
+
+// docs/firmware-behavior-notes.md F1: a MOTION edge timed to the report (motion sync) makes the latency nearly constant;
+// the 실 폴링레이트 then reads far above the 1 kHz host polling, which the page and the exports flag
+test("motion-sync DUT: 실 폴링레이트 above the host polling rate is flagged (위상 고정 의심), with the device settings exported", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0, motionSync: true });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 모션 싱크");
+  await page.fill("#deviceSettings", "폴링 1000 Hz, 모션 싱크 켬");
+  await page.click("#tabSensor");
+  await page.uncheck("#solPollrate");
+  await page.fill("#solInterval", "40");
+  await page.fill("#solDuration", "5");
+  await page.fill("#solCount", "60");
+  await expect(page.locator("#solCheck")).not.toContainText("쉬는 시간");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const card = page.locator('.stat-card[data-series="latency"]');
+  await expect(card.locator('[data-eff="hz"]')).toHaveText(/Hz \(위상 고정 의심\)$/);
+  await expect(card.locator('[data-eff="over"]')).toContainText("호스트 폴링레이트 1,000 Hz");
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.stats.latency.effPolling.over).toBe(true);
+  expect(json.meta.eff_poll_bound_hz).toBe(1000);
+  expect(json.meta.latency_eff_poll_warn).toMatch(/phase-locked/);
+  expect(json.meta.device_settings).toBe("폴링 1000 Hz, 모션 싱크 켬");
+  // a rest of a second or more between drives gets the idle note (notes only: the run is still allowed)
+  await page.fill("#solInterval", "1500");
+  await expect(page.locator("#solCheck")).toContainText("쉬는 시간이 최대 약");
+  await expect(page.locator("#solCheck")).toHaveAttribute("data-warn", "false");
+  expect(errors).toEqual([]);
+});
+
+test("ordinary DUT: no 위상 고정 warning on the 실 폴링레이트", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0 });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 보통 마우스");
+  await page.click("#tabSensor");
+  await page.uncheck("#solPollrate");
+  await page.fill("#solInterval", "40");
+  await page.fill("#solDuration", "5");
+  await page.fill("#solCount", "60");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const card = page.locator('.stat-card[data-series="latency"]');
+  await expect(card.locator('[data-eff="hz"]')).toHaveText(/ Hz$/);
+  await expect(card.locator('[data-eff="over"]')).toHaveCount(0);
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.stats.latency.effPolling.over).toBe(false);
+  expect(json.meta.latency_eff_poll_warn).toBeUndefined();
   expect(errors).toEqual([]);
 });
 

@@ -37,6 +37,9 @@
  * (2 or 3 transactions per microframe: reports in pairs / triples ~18 µs apart, latency U(0, 125 µs)).
  * opts.detect = a "benchmark-detecting" DUT: after DETECT_RUN cycles with the same whole-ms interval and hold it
  * answers faster and tighter (as if it switched to a faster mode); randomized cycles never trigger it.
+ * opts.motionSync = a DUT whose MOTION edge is timed to its own report (motion sync / frame sync): sensor runs then see
+ * a near-constant MOTION -> report wait (40 ± 15 µs) instead of U(0, period), so the 실 폴링레이트 reads far above
+ * the polling rate (the page flags it: docs/firmware-behavior-notes.md). Click runs are unchanged.
  * The latencies are made up (seeded PRNG): this is a protocol double, not a model of any real mouse.
  *
  * scheduler: { now() ms, setTimeout(fn, ms), clearTimeout(id) }; the browser uses real timers, the unit
@@ -231,6 +234,7 @@
         dutHb: 1, // transactions per service interval (high-bandwidth: 2 or 3); "unsupported" also allowed
         dutMps: 8,
         detect: false, // benchmark-detecting DUT (see DETECT_RUN)
+        motionSync: false, // sensor runs: MOTION edge phase-locked to the report (see the header)
         flagRate: 0.04, // share of windows that time out (flag 2)
         replyDelayMs: {}, // tests: { CLICKCH: 800 } delivers lines with that tag late (already sent, STOP cannot recall them)
         dropReplies: [], // tests: ["RUN"] loses lines with that tag on the way (the board still does the work)
@@ -995,7 +999,7 @@
         const mechUs = Math.min(iv * 1000 * 0.6, 4000 + this.uniform(0, 3000));
         const motionUs = cmdUs + driveUs + mechUs;
         const timeout = this.rng() < this.o.flagRate || !this.dutReady();
-        const lat = this.reportDelayUs(0, cy.fast);
+        const lat = this.o.motionSync ? 180 + 25 + this.uniform(0, 30) : this.reportDelayUs(0, cy.fast);
         const reportUs = motionUs + lat;
         this.at(T, () => {
           if (this.run !== r) return;

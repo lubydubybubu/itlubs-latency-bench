@@ -2,7 +2,7 @@
  * module.exports under node.
  *
  * session = {
- *   page, deviceName, mock, startedAt, finishedAt, end ("done" | "stopped" | "incomplete"),
+ *   page, deviceName, deviceSettings (free text: polling, DPI, modes, debounce...), mock, startedAt, finishedAt, end ("done" | "stopped" | "incomplete"),
  *   board: { fw, tbHz }, dut: { state, vid, pid, speed, binterval, periodUs, poll },
  *   settings: planClick / planSensor settings, samples: [parseRes samples + basis],
  *   polling: BenchPollrate.summary() or null (measured polling rate: from this sensor run's POLLRATE capture or
@@ -12,7 +12,9 @@
  * CSV: "# key,value" metadata lines, then one header row and one row per RES line, in arrival order.
  * A flagged row (flag != 0) has an empty latency_us: the firmware's 0 there is a placeholder, not a value.
  * Per latency series (press / release, sensor latency) the metadata and JSON stats also carry the latency-derived
- * 실 폴링레이트 (BenchStats.effectivePolling): <series>_mean_us, _std_us, _t_eff_us, _eff_poll_hz, _eff_poll_range_hz.
+ * 실 폴링레이트 (BenchStats.effectivePolling): <series>_mean_us, _std_us, _t_eff_us, _eff_poll_hz, _eff_poll_range_hz;
+ * eff_poll_bound_hz = the host polling rate (BenchPollrate.hostPollHz), and <series>_eff_poll_warn when the value is
+ * above max(1.3, 1 + 4 / sqrt(n)) x that bound (onset phase-locked to the reports: docs/firmware-behavior-notes.md).
  *
  * Firmware 0.11.5: click runs add closer_profile / closer_max_ms / closer_duty_pct (the limits checked before the run),
  * every session failsafe (ERR;cmd=FAILSAFE reason that ended it, "" otherwise), both after the older keys.
@@ -26,12 +28,12 @@
 (function (root, factory) {
   const deps =
     typeof module === "object" && module.exports
-      ? { stats: require("./stats.js"), protocol: require("./protocol.js"), ab: require("./abtest.js") }
-      : { stats: root.BenchStats, protocol: root.BenchProtocol, ab: root.BenchAB };
-  const api = factory(deps.stats, deps.protocol, deps.ab);
+      ? { stats: require("./stats.js"), protocol: require("./protocol.js"), ab: require("./abtest.js"), pollrate: require("./pollrate.js") }
+      : { stats: root.BenchStats, protocol: root.BenchProtocol, ab: root.BenchAB, pollrate: root.BenchPollrate };
+  const api = factory(deps.stats, deps.protocol, deps.ab, deps.pollrate);
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.BenchExport = api;
-})(typeof self !== "undefined" ? self : this, function (Stats, Protocol, AB) {
+})(typeof self !== "undefined" ? self : this, function (Stats, Protocol, AB, PR) {
   "use strict";
 
   const COLUMNS = ["index", "edge", "latency_us", "flag", "flag_text", "basis", "onset", "onset_us", "motion_us", "total_us", "drive", "drive_us", "target", "stim", "blk", "iv_us", "hold_us", "phase_us", "dt_us"];
@@ -52,6 +54,7 @@
     const out = [
       ["format", "itlubs-bench-h743-samples/1"],
       ["device_name", session.deviceName || ""],
+      ["device_settings", session.deviceSettings || ""],
       ["board", "itlubs-bench v0.9 (STM32H743)"],
       ["firmware", b.fw || ""],
       ["tb_hz", b.tbHz ?? ""],
@@ -114,7 +117,7 @@
     const out = {};
     for (const [k, list] of Object.entries(abRows(session))) {
       const ok = list.filter((x) => x.flag === 0);
-      const grp = (st) => Stats.effectivePolling(ok.filter((x) => x.stim === st).map((x) => x.latency));
+      const grp = (st) => Stats.effectivePolling(ok.filter((x) => x.stim === st).map((x) => x.latency), undefined, { maxHz: effBoundHz(session) });
       out[k] = { a: grp("fixed"), b: grp("rand") };
     }
     return out;
@@ -208,17 +211,22 @@
 
   // series that carry a 실 폴링레이트 (latency-derived): click -> press, release; sensor -> latency (not motion)
   const EFF_SERIES = { click: ["press", "release"], sensor: ["latency"] };
+  // the host polling rate of the run: the latency-derived 실 폴링레이트 cannot honestly exceed it (Stats.effectivePolling `over`)
+  function effBoundHz(session) {
+    return PR.hostPollHz(session.dut || {}, (session.settings || {}).dutPoll || (session.dut || {}).poll || "");
+  }
   function effPolling(session) {
     const series = seriesOf(session, { effective: true });
     const keys = EFF_SERIES[(session.settings || {}).mode === "sensor" ? "sensor" : "click"];
-    return Object.fromEntries(keys.map((k) => [k, Stats.effectivePolling(series[k] || [])]));
+    const maxHz = effBoundHz(session);
+    return Object.fromEntries(keys.map((k) => [k, Stats.effectivePolling(series[k] || [], undefined, { maxHz })]));
   }
 
   // per series: count / mean / std of all valid rows (the same numbers as JSON stats.<s>: AB runs pool A + B), then
   // T_eff = sqrt(12) * std, eff_poll_hz = 1e6 / T_eff, range cross-check 1e6 * 0.98 / (p99 - p1) of the 실 폴링레이트
   // rows (AB: B only, with their own count / mean / std in <s>_eff_poll_*); AB runs add <s>_a_* and <s>_b_* per block type
   function effPollingMeta(session) {
-    const out = [["eff_poll_method", "latency-derived: T_eff = sqrt(12) * std(latency), hz = 1e6 / T_eff; range = 1e6 * 0.98 / (p99 - p1); valid (flag 0) samples only, min 30; reads low if other jitter mixes in"]];
+    const out = [["eff_poll_method", "latency-derived: T_eff = sqrt(12) * std(latency), hz = 1e6 / T_eff; range = 1e6 * 0.98 / (p99 - p1); valid (flag 0) samples only, min 30; reads low if other jitter mixes in, high if the onset is phase-locked to the reports (motion sync etc.: <s>_eff_poll_warn above max(1.3, 1 + 4 / sqrt(n)) x eff_poll_bound_hz)"]];
     const mode = stimMode(session);
     out.push(["eff_poll_rows", mode === "ab" || mode === "abx" ? "B (randomized) blocks only" : mode === "rand" ? "all (randomized stimulus)" : "all (fixed interval: onsets may phase-lock to USB polling, can read high)"]);
     if (Number((session.dut || {}).hb) > 1) out.push(["eff_poll_hb_note", "high-bandwidth DUT: all reports of a microframe go out together, so the latency-derived rate caps at the 125 us service (~8 kHz)"]);
@@ -226,6 +234,9 @@
     out.push(["stats_rows", ab ? "all valid rows, A + B pooled (A / B split: <s>_a_*, <s>_b_*)" : "all valid rows"]);
     const all = seriesOf(session);
     const groups = abGroups(session);
+    const bound = effBoundHz(session);
+    out.push(["eff_poll_bound_hz", r3(bound)]);
+    const OVER = (e) => `above ${Math.round(e.overFactor * 100) / 100} x the host polling rate (max(1.3, 1 + 4 / sqrt(n))): the latency is not spread over the report period (onset phase-locked to the reports, e.g. motion sync / frame sync); the value reads high, do not use it as the polling rate`;
     const effNote = (e) => (e.count < Stats.EFF_MIN_COUNT ? `insufficient samples (${e.count} < ${Stats.EFF_MIN_COUNT})` : "zero latency spread");
     for (const [k, e] of Object.entries(effPolling(session))) {
       const st = Stats.summarize(all[k] || []);
@@ -233,6 +244,7 @@
       if (ab) out.push([`${k}_eff_poll_count`, e.count], [`${k}_eff_poll_mean_us`, r3(e.meanUs)], [`${k}_eff_poll_std_us`, r3(e.stdUs)]);
       out.push([`${k}_t_eff_us`, r3(e.tEffUs)], [`${k}_eff_poll_hz`, r3(e.hz)], [`${k}_eff_poll_range_hz`, r3(e.rangeHz)]);
       if (!e.ok) out.push([`${k}_eff_poll_note`, effNote(e)]);
+      if (e.over) out.push([`${k}_eff_poll_warn`, OVER(e)]);
       const g = groups[k];
       if (g)
         for (const [p, x] of [["a", g.a], ["b", g.b]]) {
@@ -245,6 +257,7 @@
             [`${k}_${p}_eff_poll_range_hz`, r3(x.rangeHz)],
           );
           if (!x.ok) out.push([`${k}_${p}_eff_poll_note`, effNote(x)]);
+          if (x.over) out.push([`${k}_${p}_eff_poll_warn`, OVER(x)]);
         }
     }
     return out;

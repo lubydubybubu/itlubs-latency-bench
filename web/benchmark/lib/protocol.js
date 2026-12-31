@@ -419,9 +419,33 @@
     lines.push(`CLICKRUN ${intervalMs} ${holdMs} ${count}`);
     return {
       lines,
-      notes: cc.notes,
+      notes: [...cc.notes, ...timingNotes("click", intervalMs, holdMs, st.stim)],
       settings: { mode: "click", target, wiring, onset, intervalMs, holdMs, count, dutPoll: dutPoll || "", stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs), closer },
     };
+  }
+
+  // Stimulus timing worth a note (docs/firmware-behavior-notes.md), not errors: -> string[]
+  //  - the longest rest between two drives reaches IDLE_NOTE_MS: analyzed wireless-mouse firmware has inactivity timers
+  //    around 1-2 s (or less) that move the device to lower-activity / lower-power states, so every sample would then
+  //    include a wake-up;
+  //  - click runs: the shortest press is under SHORT_HOLD_MS, i.e. possibly inside the device's debounce / input
+  //    qualification window (missed presses, release latency tied to the debounce).
+  // mode "click" | "sensor"; stim: planStim's stim (null / fixed: the fixed interval and hold).
+  const IDLE_NOTE_MS = 1000;
+  const SHORT_HOLD_MS = 20;
+  function timingNotes(mode, intervalMs, holdMs, stim) {
+    const phaseMs = LIMITS.stim.phaseMaxUs / 1000;
+    const m = stim ? stim.mode : "fixed";
+    const fixedRest = intervalMs - holdMs + (m === "ab" ? phaseMs : 0);
+    const randRest = m === "fixed" ? 0 : stim.ivMax - stim.holdMin + phaseMs;
+    const rest = m === "rand" ? randRest : Math.max(fixedRest, randRest);
+    const minHold = m === "rand" ? stim.holdMin : m === "fixed" ? holdMs : Math.min(holdMs, stim.holdMin);
+    const out = [];
+    if (rest >= IDLE_NOTE_MS)
+      out.push(`자극 사이 쉬는 시간이 최대 약 ${Math.round(rest)} ms입니다. 분석된 무선 마우스 펌웨어에는 입력이 없으면 1–2초 안팎(또는 더 짧게)에서 저활동·저전력 단계로 내려가는 타이머가 있어, 쉬는 시간이 1초를 넘으면 매 회 깨어나는 시간이 지연에 들어갈 수 있습니다(결과는 '오래 쉰 뒤' 지연). 평소 사용 지연을 재려면 간격을 1초 미만으로 두세요.`);
+    if (mode === "click" && minHold < SHORT_HOLD_MS)
+      out.push(`가장 짧은 누름 ${minHold} ms: 기기의 디바운스(누름을 확정할 때까지 기다리는 시간, 기기·설정에 따라 수 ms–수십 ms)보다 짧으면 리포트가 안 나오거나(플래그 2) 뗌 지연이 디바운스에 묶입니다. ${SHORT_HOLD_MS} ms 이상을 권장합니다.`);
+    return out;
   }
 
   // pollN: also arm a POLLRATE capture of pollN intervals before SOLRUN (the solenoid moves the sensor, the
@@ -455,6 +479,7 @@
     const notes = [...sc.notes];
     if (p.stim && p.stim.narrowed && st.stim && st.stim.mode !== "fixed")
       notes.push(`솔레노이드 크레딧 대기가 없도록 무작위 범위를 좁혔습니다: 간격 ${st.stim.ivMin}–${st.stim.ivMax} ms, 구동 ${st.stim.holdMin === st.stim.holdMax ? `${st.stim.holdMin} ms 고정` : `${st.stim.holdMin}–${st.stim.holdMax} ms`} (평균 간격·구동은 그대로, 듀티 한계 ${sol.dutyPct} %에서 가장 짧은 간격이 가장 긴 구동 + ${SOL_WAIT_MARGIN_MS} ms를 채움).`);
+    notes.push(...timingNotes("sensor", intervalMs, durationMs, st.stim));
     return { lines, notes, settings: { mode: "sensor", intervalMs, durationMs, count, dutPoll: dutPoll || "", pollN: pollN || 0, stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs), sol } };
   }
 
@@ -831,5 +856,5 @@
     motion: "MOTION 엣지 (J13)",
   };
 
-  return { FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
+  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
 });

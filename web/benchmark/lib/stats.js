@@ -69,13 +69,26 @@
   // and the stimulus is asynchronous to it, latency = fixed part + U(0, T), so its std σ = T / √12:
   //   T_eff = √12 · σ, hz = 1e6 / T_eff.
   // Cross-check from the spread: for U(0, T) the p1–p99 width is 0.98 T, so rangeHz = 1e6 · 0.98 / (p99 − p1).
-  // Any other jitter (switch debounce, sensor frames, MCU work) adds variance, so hz reads LOW, never high.
+  // Any other jitter (switch debounce, sensor frames, MCU work) adds variance, so hz reads LOW, as long as the onset
+  // really is asynchronous to the reports. It reads HIGH when the onset is phase-locked to the report schedule: a
+  // fixed stimulus on the USB frame grid (hence STIM RAND), or a MOTION edge that the mouse itself times to its report
+  // (motion sync / frame sync, or firmware that triggers the sensor frame from its report tick; see
+  // docs/firmware-behavior-notes.md). The host cannot poll faster than the declared rate, so hz above
+  // maxHz x effOverFactor(n) cannot come from U(0, T): `over` is then set (the value stays, with a warning).
   // values: valid (unflagged) latencies in µs; non-numbers are ignored. Fewer than minCount -> ok false.
+  // opts.maxHz: the DUT's declared polling rate (host polls per second), when known.
   const SQRT12 = Math.sqrt(12);
   const EFF_MIN_COUNT = 30;
-  function effectivePolling(values, minCount = EFF_MIN_COUNT) {
+  // How far above the bound counts: σ of U(0, T) from few samples scatters, and its inverse more so. Simulated (200000
+  // runs per n, U(0, 1000)): the largest hz/bound seen was 1.71 at n = 30, 1.50 at 50, 1.26 at 100, 1.15 at 300, 1.08
+  // at 1010. max(1.3, 1 + 4 / √n) is above all of those (1.73, 1.57, 1.40, 1.30, 1.30) and far above the board's own
+  // timing error (< 2 %, hardware/README.md 3.7); a phase-locked onset reads many times the bound.
+  const EFF_OVER_FACTOR = 1.3;
+  const effOverFactor = (n) => Math.max(EFF_OVER_FACTOR, 1 + 4 / Math.sqrt(Math.max(1, n)));
+  function effectivePolling(values, minCount = EFF_MIN_COUNT, opts = {}) {
     const st = summarize(values);
-    const out = { ok: false, count: st.count, meanUs: st.mean, stdUs: st.std, tEffUs: null, hz: null, p1Us: null, p99Us: null, rangeUs: null, rangeHz: null, reason: "" };
+    const maxHz = Number(opts.maxHz) > 0 ? Number(opts.maxHz) : null;
+    const out = { ok: false, count: st.count, meanUs: st.mean, stdUs: st.std, tEffUs: null, hz: null, p1Us: null, p99Us: null, rangeUs: null, rangeHz: null, maxHz, overFactor: effOverFactor(st.count), over: false, reason: "" };
     if (st.count < minCount) return { ...out, reason: `표본 부족 (${st.count} < ${minCount})` };
     if (!(st.std > 0)) return { ...out, reason: "지연 흔들림이 0이라 계산할 수 없습니다" };
     const v = values.filter((x) => typeof x === "number" && Number.isFinite(x)).sort((a, b) => a - b);
@@ -83,8 +96,9 @@
     const p99 = percentile(v, 0.99);
     const tEff = SQRT12 * st.std;
     const range = p99 - p1;
-    return { ...out, ok: true, tEffUs: tEff, hz: 1e6 / tEff, p1Us: p1, p99Us: p99, rangeUs: range, rangeHz: range > 0 ? (1e6 * 0.98) / range : null };
+    const hz = 1e6 / tEff;
+    return { ...out, ok: true, tEffUs: tEff, hz, p1Us: p1, p99Us: p99, rangeUs: range, rangeHz: range > 0 ? (1e6 * 0.98) / range : null, over: maxHz !== null && hz > maxHz * out.overFactor };
   }
 
-  return { percentile, summarize, histogram, niceStep, effectivePolling, EFF_MIN_COUNT };
+  return { percentile, summarize, histogram, niceStep, effectivePolling, EFF_MIN_COUNT, EFF_OVER_FACTOR, effOverFactor };
 });

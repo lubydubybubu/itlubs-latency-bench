@@ -42,6 +42,17 @@
     return dut.periodUs > 0 ? 1e6 / dut.periodUs : null;
   }
 
+  // Upper bound on how often the board (as host) polls the DUT, in Hz: the declared rate, or every (micro)frame when
+  // the run uses DUTPOLL FRAME (full/low speed 1000, high speed 8000 x hb). No report can come more often, so it
+  // bounds the latency-derived 실 폴링레이트 (BenchStats.effectivePolling opts.maxHz). null if unknown.
+  function hostPollHz(dut = {}, dutPoll = "") {
+    const d = declaredHzOf(dut);
+    if (dutPoll !== "frame") return d;
+    const h = Number(dut.hb);
+    const f = dut.speed === "high" ? 8000 * (Number.isInteger(h) && h > 1 && h <= 3 ? h : 1) : dut.speed === "full" || dut.speed === "low" ? 1000 : null;
+    return f === null ? d : Math.max(f, d || 0);
+  }
+
   // PRD values (ticks) -> µs
   const ticksToUs = (ticks, tbHz) => ticks.map((t) => (t * 1e6) / tbHz);
 
@@ -133,5 +144,5 @@
     return out;
   }
 
-  return { IDLE_FACTOR, IDLE_MIN_US, OFF_FACTOR, MIN_INTERVALS, declaredHz, declaredHzOf, ticksToUs, analyze, collector, summary };
+  return { IDLE_FACTOR, IDLE_MIN_US, OFF_FACTOR, MIN_INTERVALS, declaredHz, declaredHzOf, hostPollHz, ticksToUs, analyze, collector, summary };
 });

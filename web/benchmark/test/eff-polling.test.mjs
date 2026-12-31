@@ -167,3 +167,50 @@ for (const [label, opts, cmds, hz] of [
     }
   });
 }
+
+// docs/firmware-behavior-notes.md (F1): a MOTION edge (or any onset) that the mouse times to its own report — motion
+// sync, frame sync, a sensor frame triggered from the report tick — leaves the latency nearly constant, so σ is far
+// below T/√12 and the 실 폴링레이트 reads HIGH. The host never polls faster than the declared rate, so a value above
+// max(1.3, 1 + 4/√n) x that rate is flagged (`over`); a genuine U(0, T) device stays under it even at the minimum count.
+const PR = require("../lib/pollrate.js");
+test("실 폴링레이트 above 1.3 x the host polling rate is flagged (phase-locked onset), U(0, T) never is", () => {
+  // phase-locked: a 1 kHz device whose MOTION edge sits 40 ± 15 µs before the report it lands in
+  const r = rng(11);
+  const locked = Array.from({ length: 1010 }, () => 400 + (r() - 0.5) * 30);
+  const e = S.effectivePolling(locked, undefined, { maxHz: 1000 });
+  assert.equal(e.ok, true);
+  assert.ok(e.hz > 10000, `phase-locked σ reads as ${e.hz} Hz`);
+  assert.equal(e.over, true);
+  assert.equal(e.maxHz, 1000);
+  assert.equal(S.effectivePolling(locked).over, false, "no bound known: no flag");
+  // genuine uniform devices at the bound, 30 (minimum) and 1010 samples, many seeds: never flagged
+  for (const hz of [1000, 4000, 8000])
+    for (const n of [30, 1010])
+      for (let seed = 1; seed <= 2000; seed++) {
+        const u = S.effectivePolling(latencies(hz, n, seed * 7 + n), undefined, { maxHz: hz });
+        assert.equal(u.over, false, `${hz} Hz n=${n} seed=${seed}: ${u.hz}`);
+      }
+});
+
+test("host polling bound: declared rate, every (micro)frame under DUTPOLL FRAME", () => {
+  assert.equal(PR.hostPollHz({ speed: "full", binterval: 1 }), 1000);
+  assert.equal(PR.hostPollHz({ speed: "full", binterval: 4 }), 250);
+  assert.equal(PR.hostPollHz({ speed: "full", binterval: 4 }, "frame"), 1000);
+  assert.equal(PR.hostPollHz({ speed: "high", binterval: 4 }), 1000);
+  assert.equal(PR.hostPollHz({ speed: "high", binterval: 4 }, "frame"), 8000);
+  assert.equal(PR.hostPollHz({ speed: "high", binterval: 1, hb: "2" }, "frame"), 16000);
+  assert.equal(PR.hostPollHz({}), null);
+});
+
+test("export: eff_poll_bound_hz always, <s>_eff_poll_warn only when the value is above 1.3 x the bound", () => {
+  const r = rng(12);
+  const lines = Array.from({ length: 100 }, (_, i) => `RES;${i + 1},${Math.round(900 + r() * 20)},0;motion_us=10000.000;total_us=11000.000;drive=sense;drive_us=1.000`);
+  const s = { ...session("sensor", lines), dut: { state: "configured", speed: "full", binterval: 1, periodUs: 1000 } };
+  const meta = csvMeta(X.toCsv(s));
+  assert.equal(meta.eff_poll_bound_hz, "1000");
+  assert.match(meta.latency_eff_poll_warn, /phase-locked/);
+  assert.equal(JSON.parse(X.toJson(s)).stats.latency.effPolling.over, true);
+  const ok = session("sensor", latencies(1000, 100, 13).map((v, i) => `RES;${i + 1},${Math.round(v)},0;motion_us=10000.000;total_us=11000.000;drive=sense;drive_us=1.000`));
+  ok.dut = { state: "configured", speed: "full", binterval: 1, periodUs: 1000 };
+  assert.equal(csvMeta(X.toCsv(ok)).latency_eff_poll_warn, undefined);
+});
