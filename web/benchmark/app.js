@@ -1300,6 +1300,12 @@
   function motionImport(ev) {
     const file = ev.target.files && ev.target.files[0];
     if (!file) return;
+    // size first: a file larger than the biggest capture is refused before a byte is read
+    if (file.size > MO.CSV.maxBytes) {
+      alert("motion", "error", `CSV 불러오기 실패: 파일이 너무 큽니다 (${fmt(file.size / 1024 / 1024, 1)} MB, 최대 ${MO.CSV.maxBytes / 1024 / 1024} MB). 이 페이지가 저장한 모션 플롯 CSV만 불러올 수 있습니다.`);
+      ev.target.value = "";
+      return;
+    }
     file
       .text()
       .then((text) => {
@@ -2050,7 +2056,7 @@
     const pad = { l: 56, r: 18, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
-    const maxC = Math.max(...hist.counts);
+    const maxC = hist.counts.reduce((m, v) => (v > m ? v : m), 0);
     const bw = pw / hist.counts.length;
     // y: nice count ticks with light gridlines
     const yStep = S.niceStep(Math.max(1, maxC / 4));
@@ -2058,7 +2064,7 @@
     const y = (c) => pad.t + ph - (c / yMax) * ph;
     g.textAlign = "right";
     g.textBaseline = "middle";
-    for (let c = 0; c <= yMax + 1e-9; c += yStep) {
+    for (let c = 0, k = 0; c <= yMax + 1e-9 && k < 64; c += yStep, k++) {
       g.strokeStyle = line;
       g.globalAlpha = c ? 0.6 : 1;
       g.beginPath();

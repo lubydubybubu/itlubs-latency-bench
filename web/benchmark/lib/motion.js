@@ -31,7 +31,16 @@
   const IDLE_MIN_US = 2000;
   const NEAR = 0.25; // an interval within ±25 % of k × nominal counts as k periods
   const MIN_INTERVALS = 20;
-  const CSV_MAX_ROWS = 1000000;
+  // CSV import bounds (a file is untrusted input: every loop and allocation it drives is capped). The largest capture
+  // is LIMITS.maxSamples rows of at most ~62 characters ("399999,25000000.000,25000000.000,-32768,-32768,255,-128,255").
+  const CSV = {
+    maxRows: LIMITS.maxSamples, // sample rows
+    maxLines: LIMITS.maxSamples + 64, // every line, empty ones included
+    maxBytes: 32 * 1024 * 1024, // file size (and text length) before anything is read
+    maxRowChars: 128, // one sample row
+    maxMetaChars: 64 * 1024, // a comment / meta line
+    maxTUs: (LIMITS.maxMs + 5000) * 1000, // t_us and dt_us: the longest capture plus margin (µs)
+  };
 
   const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const B64V = new Int16Array(128).fill(-1);
@@ -238,7 +247,8 @@
     const lo = Math.max(sorted[0], p1 - pad), hi = Math.min(sorted[n - 1], p99 + pad);
     const width = Stats.niceStep(hi > lo ? (hi - lo) / bins : Math.max(0.01, Math.abs(lo) * 0.001));
     const start = Math.floor(lo / width) * width;
-    const nb = Math.max(1, Math.floor((hi - start) / width) + 1);
+    const raw = Math.floor((hi - start) / width) + 1;
+    const nb = Number.isFinite(raw) ? Math.min(bins + 2, Math.max(1, raw)) : 1; // bounded allocation
     const counts = new Array(nb).fill(0);
     let below = 0, above = 0;
     for (const x of sorted) {
@@ -361,47 +371,88 @@
   // ---- CSV ----
   const CSV_HEAD = "index,t_us,dt_us,dx,dy,buttons,wheel,flags";
   const CSV_TAG = "# itlubs-bench motion capture";
+  // One CSV cell, RFC 4180: text that a spreadsheet would run as a formula (= + - @ tab CR first) gets a leading
+  // apostrophe, and text with a quote, comma, semicolon or line break is quoted. Numbers we format ourselves
+  // (/^-?\d+(\.\d+)?$/) are plain values, never a formula, and stay numbers.
+  function csvCell(v) {
+    if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
+    let t = String(v ?? "");
+    if (/^[=+\-@\t\r]/.test(t)) t = `'${t}`;
+    return /[",;\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+  }
+  // a comment line written as ONE quoted cell, whatever it holds (device names with commas, "=", quotes): no
+  // spreadsheet splits it into cells or evaluates a part of it
+  const commentCell = (text) => `"${String(text).replace(/[\r\n]+/g, " ").replace(/"/g, '""')}"`;
+  // that cell back to its text (also the unquoted lines of files from before this format)
+  function uncomment(line) {
+    if (!line.startsWith('"')) return line;
+    if (line.length < 2 || !line.endsWith('"') || line.slice(1, -1).replace(/""/g, "").includes('"')) throw new Error("메타데이터 줄의 따옴표가 맞지 않습니다.");
+    return line.slice(1, -1).replace(/""/g, '"');
+  }
   function toCsv(cap, meta = {}) {
     const m = { format: 1, tb_hz: cap.tbHz, if: cap.ifc, period_us: cap.periodUs, hb: cap.hb, board: cap.board, link: cap.link, ...meta };
-    const lines = [`${CSV_TAG} (모션 플롯, 보조 측정: 보드 타이머의 DUT 리포트 시각; 기본 폴링 지표는 실 폴링레이트)`, `# meta ${JSON.stringify(m)}`, CSV_HEAD];
-    for (let i = 0; i < cap.t.length; i++) lines.push(`${i},${cap.t[i].toFixed(3)},${cap.dt[i].toFixed(3)},${cap.dx[i]},${cap.dy[i]},${cap.buttons[i]},${cap.wheel[i]},${cap.flags[i]}`);
+    const lines = [commentCell(`${CSV_TAG} (모션 플롯, 보조 측정: 보드 타이머의 DUT 리포트 시각; 기본 폴링 지표는 실 폴링레이트)`), commentCell(`# meta ${JSON.stringify(m)}`), CSV_HEAD];
+    for (let i = 0; i < cap.t.length; i++) lines.push([i, Number(cap.t[i].toFixed(3)), Number(cap.dt[i].toFixed(3)), cap.dx[i], cap.dy[i], cap.buttons[i], cap.wheel[i], cap.flags[i]].map(csvCell).join(","));
     return lines.join("\n") + "\n";
   }
-  // -> { cap, meta } ; throws Error with a Korean message on anything that is not this page's CSV
+  // -> { cap, meta } ; throws Error with a Korean message on anything that is not this page's CSV, or that is out
+  // of what a capture can hold (size, lines, line length, values): an imported file never drives an unbounded loop
   function fromCsv(text) {
-    const lines = String(text).replace(/^﻿/, "").split(/\r?\n/);
-    if (!lines[0] || !lines[0].startsWith(CSV_TAG)) throw new Error("모션 플롯 CSV가 아닙니다 (첫 줄 표식 없음).");
+    const src = String(text);
+    if (src.length > CSV.maxBytes) throw new Error(`파일이 너무 큽니다 (최대 ${CSV.maxBytes / 1024 / 1024} MB).`);
+    // lines one at a time (no array of every line)
+    let pos = src.charCodeAt(0) === 0xfeff ? 1 : 0;
+    let lineNo = 0;
+    const next = () => {
+      if (pos > src.length) return null;
+      if (++lineNo > CSV.maxLines) throw new Error(`줄이 너무 많습니다 (빈 줄 포함 최대 ${CSV.maxLines}줄).`);
+      let e = src.indexOf("\n", pos);
+      if (e < 0) e = src.length;
+      const limit = lineNo <= 2 || src[pos] === "#" || src[pos] === '"' ? CSV.maxMetaChars : CSV.maxRowChars;
+      if (e - pos > limit + 1) throw new Error(`${lineNo}번째 줄이 너무 깁니다 (최대 ${limit}자).`);
+      let line = src.slice(pos, e);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      pos = e + 1;
+      return line;
+    };
+    let line = next();
+    if (line === null || !uncomment(line).startsWith(CSV_TAG)) throw new Error("모션 플롯 CSV가 아닙니다 (첫 줄 표식 없음).");
     let meta = {};
-    let k = 1;
-    for (; k < lines.length && lines[k].startsWith("#"); k++) {
-      const m = /^# meta (\{.*\})$/.exec(lines[k]);
-      if (m) {
-        try {
-          meta = JSON.parse(m[1]);
-        } catch (_) {
-          throw new Error("메타데이터 줄을 읽을 수 없습니다.");
-        }
+    while ((line = next()) !== null && (line.startsWith("#") || line.startsWith('"'))) {
+      const m = /^# meta (\{.*\})$/.exec(uncomment(line));
+      if (!m) continue;
+      try {
+        meta = JSON.parse(m[1]);
+      } catch (_) {
+        throw new Error("메타데이터 줄을 읽을 수 없습니다.");
       }
+      if (!meta || typeof meta !== "object" || Array.isArray(meta)) throw new Error("메타데이터 줄을 읽을 수 없습니다.");
     }
-    if (lines[k] !== CSV_HEAD) throw new Error(`열 이름이 다릅니다 (기대: ${CSV_HEAD}).`);
+    if (line !== CSV_HEAD) throw new Error(`열 이름이 다릅니다 (기대: ${CSV_HEAD}).`);
     const cap = emptyCapture();
-    cap.tbHz = Number(meta.tb_hz) || TB_HZ;
-    cap.ifc = meta.if ?? "";
+    cap.tbHz = Number(meta.tb_hz) > 0 ? Number(meta.tb_hz) : TB_HZ;
+    cap.ifc = typeof meta.if === "string" || typeof meta.if === "number" ? String(meta.if) : "";
     cap.periodUs = Number(meta.period_us) > 0 ? Number(meta.period_us) : null;
     cap.hb = Number(meta.hb) > 0 ? Number(meta.hb) : null;
-    cap.board = meta.board || null;
-    if (meta.link) Object.assign(cap.link, meta.link);
-    const int = (s) => (/^-?\d+$/.test(s) ? Number(s) : NaN);
-    for (let r = k + 1; r < lines.length; r++) {
-      const line = lines[r];
+    cap.board = meta.board && typeof meta.board === "object" ? meta.board : null;
+    if (meta.link && typeof meta.link === "object") for (const k of Object.keys(cap.link)) if (k in meta.link) cap.link[k] = meta.link[k];
+    // a capture whose first line was lost starts later than 0; otherwise its first report is t = 0
+    const lossy = linkLoss(cap.link);
+    const int = (s, lo, hi) => (/^-?\d{1,10}$/.test(s) && Number(s) >= lo && Number(s) <= hi ? Number(s) : NaN);
+    const us = (s) => (/^\d{1,9}(\.\d{1,6})?$/.test(s) && Number(s) <= CSV.maxTUs ? Number(s) : NaN);
+    while ((line = next()) !== null) {
       if (!line) continue;
-      if (cap.t.length >= CSV_MAX_ROWS) throw new Error(`행이 너무 많습니다 (최대 ${CSV_MAX_ROWS}).`);
+      const r = lineNo;
+      if (cap.t.length >= CSV.maxRows) throw new Error(`샘플 행이 너무 많습니다 (최대 ${CSV.maxRows}개).`);
       const c = line.split(",");
-      const v = [int(c[0]), Number(c[1]), Number(c[2]), int(c[3]), int(c[4]), int(c[5]), int(c[6]), int(c[7])];
-      if (c.length !== 8 || v.some((x) => !Number.isFinite(x)) || v[0] !== cap.t.length) throw new Error(`${r + 1}번째 줄을 읽을 수 없습니다.`);
-      if (cap.t.length && v[1] < cap.t[cap.t.length - 1]) throw new Error(`${r + 1}번째 줄: 시각이 거꾸로 갑니다.`);
+      // decoded ranges: index in order, t / dt in µs within one capture, dx / dy int16, buttons / flags one byte, wheel int8
+      const v = c.length === 8 ? [int(c[0], 0, CSV.maxRows - 1), us(c[1]), us(c[2]), int(c[3], -32768, 32767), int(c[4], -32768, 32767), int(c[5], 0, 255), int(c[6], -128, 127), int(c[7], 0, 255)] : [NaN];
+      if (v.some((x) => !Number.isFinite(x)) || v[0] !== cap.t.length) throw new Error(`${r}번째 줄을 읽을 수 없습니다 (값이 비었거나 범위 밖: t_us ≤ ${CSV.maxTUs}, dx·dy int16, 버튼·플래그 0–255, 휠 int8).`);
+      const prev = cap.t.length ? cap.t[cap.t.length - 1] : null;
+      if (prev === null && v[1] !== 0 && !lossy) throw new Error(`${r}번째 줄: 첫 리포트의 시각이 0이 아닙니다.`);
+      if (prev !== null && v[1] < prev) throw new Error(`${r}번째 줄: 시각이 거꾸로 갑니다.`);
       cap.t.push(v[1]);
-      cap.dt.push(cap.t.length > 1 ? v[1] - cap.t[cap.t.length - 2] : 0);
+      cap.dt.push(prev === null ? 0 : v[1] - prev);
       cap.dx.push(v[3]);
       cap.dy.push(v[4]);
       cap.buttons.push(v[5]);
@@ -412,5 +463,5 @@
     return { cap, meta };
   }
 
-  return { F, F_BREAK, LIMITS, NEAR, MIN_INTERVALS, CSV_HEAD, unbase64, decodeSamples, collector, nominal, linkLoss, analyze, intervalHistogram, path, intervalSeries, toCsv, fromCsv };
+  return { F, F_BREAK, LIMITS, NEAR, MIN_INTERVALS, CSV_HEAD, CSV, csvCell, unbase64, decodeSamples, collector, nominal, linkLoss, analyze, intervalHistogram, path, intervalSeries, toCsv, fromCsv };
 });

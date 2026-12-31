@@ -41,7 +41,7 @@
 
   // a "nice" step (1, 2, 2.5, 5 × 10^k) at or above raw
   function niceStep(raw) {
-    if (!(raw > 0)) return 1;
+    if (!(raw > 0) || !Number.isFinite(raw)) return 1;
     const e = Math.pow(10, Math.floor(Math.log10(raw)));
     for (const m of [1, 2, 2.5, 5, 10]) if (m * e >= raw) return m * e;
     return 10 * e;
@@ -54,14 +54,21 @@
     if (!v.length) return { start: 0, width: 1, counts: [] };
     const minBins = opts.minBins || 5;
     const maxBins = opts.maxBins || 40;
-    let lo = Math.min(...v);
-    let hi = Math.max(...v);
+    // a loop, not Math.min(...v): no argument-count limit on long series
+    let lo = Infinity, hi = -Infinity;
+    for (const x of v) {
+      if (x < lo) lo = x;
+      if (x > hi) hi = x;
+    }
     const target = Math.min(maxBins, Math.max(minBins, Math.round(Math.sqrt(v.length))));
-    const width = niceStep(hi > lo ? (hi - lo) / target : Math.max(1, Math.abs(lo) * 0.01));
+    const range = hi - lo;
+    const width = Number.isFinite(range) && range > 0 ? niceStep(range / target) : niceStep(Math.max(1, Math.abs(lo) * 0.01));
     const start = Math.floor(lo / width) * width;
-    const bins = Math.max(1, Math.floor((hi - start) / width) + 1);
+    // bounded bin count whatever the values (float extremes): never more than maxBins + 2 bins are allocated
+    const raw = Math.floor((hi - start) / width) + 1;
+    const bins = Number.isFinite(raw) ? Math.min(maxBins + 2, Math.max(1, raw)) : 1;
     const counts = new Array(bins).fill(0);
-    for (const x of v) counts[Math.min(bins - 1, Math.floor((x - start) / width))]++;
+    for (const x of v) counts[Math.min(bins - 1, Math.max(0, Math.floor((x - start) / width) || 0))]++;
     return { start, width, counts };
   }
 

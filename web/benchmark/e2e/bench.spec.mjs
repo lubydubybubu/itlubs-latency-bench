@@ -1885,7 +1885,7 @@ test("모션 플롯 tab: record on the virtual board, stats and plots, CSV expor
   expect(csv.name).toMatch(/^itlubs-motion-.+\.csv$/);
   expect(csv.text.charCodeAt(0)).toBe(0xfeff); // BOM for Excel (String.fromCharCode: the site sync forbids escapes)
   const body = csv.text.replace(/^﻿/, "");
-  expect(body.split("\n")[0]).toMatch(/^# itlubs-bench motion capture/);
+  expect(body.split("\n")[0]).toMatch(/^"# itlubs-bench motion capture/);
   expect(body.split("\n")[2]).toBe("index,t_us,dt_us,dx,dy,buttons,wheel,flags");
   // import it back: same numbers
   const before = await rate.locator("b").textContent();
@@ -1984,6 +1984,42 @@ test("모션 플롯 tab: lines lost at the end are a gap and a warning, never 0"
   await expect(page.locator("#motionMeta")).toContainText("CSV 불러옴 (lost.csv)");
   await expect(al).toContainText("끝부분 잘림");
   await expect(gaps.locator("b")).toHaveText("2곳");
+});
+
+test("모션 플롯 tab: CSV import is bounded (t_us 1e22, size cap) and a device name with , and = round-trips as one cell", async ({ page }) => {
+  const errors = await open(page, { preset: "hs-8k" });
+  await page.click("#tabMotion");
+  const al = page.locator('.alert[data-key="motion"]');
+  const head = "# itlubs-bench motion capture\n# meta {\"format\":1}\nindex,t_us,dt_us,dx,dy,buttons,wheel,flags\n";
+  // the review's row: refused at once, the tab keeps working
+  await page.setInputFiles("#motionImport", { name: "huge-t.csv", mimeType: "text/csv", buffer: Buffer.from(head + "0,1e22,0,0,0,0,0,0\n") });
+  await expect(al).toContainText("CSV 불러오기 실패");
+  await expect(al).toContainText("읽을 수 없습니다");
+  await page.setInputFiles("#motionImport", { name: "late.csv", mimeType: "text/csv", buffer: Buffer.from(head + "0,0,0,0,0,0,0,0\n1,1e22,0,0,0,0,0,0\n") });
+  await expect(al).toContainText("5번째 줄을 읽을 수 없습니다");
+  expect(await page.evaluate(() => 1 + 1)).toBe(2); // not hung
+  // larger than the cap: refused from file.size before reading (cap lowered for the test: a real 33 MB upload is
+  // too heavy for the CI browser; the cap itself is unit-tested)
+  const cap = await page.evaluate(() => window.BenchMotion.CSV.maxBytes);
+  expect(cap).toBe(32 * 1024 * 1024);
+  await page.evaluate(() => (window.BenchMotion.CSV.maxBytes = 4096));
+  await page.setInputFiles("#motionImport", { name: "big.csv", mimeType: "text/csv", buffer: Buffer.alloc(8192, 0x20) });
+  await expect(al).toContainText("파일이 너무 큽니다");
+  await page.evaluate((c) => (window.BenchMotion.CSV.maxBytes = c), cap);
+  // record with a device name that would split into cells and start a formula
+  await connectMock(page);
+  await page.fill("#deviceName", "abc,=1+1,xyz");
+  await page.fill("#motionSecs", "1");
+  await page.click("#motionBtn");
+  await expect(page.locator("#motionStats .mtile")).not.toHaveCount(0, { timeout: 15_000 });
+  const csv = await download(page, "#motionCsv");
+  const lines = csv.text.replace(String.fromCharCode(0xfeff), "").split("\n");
+  // one RFC 4180 cell: quoted, inner quotes doubled
+  expect(lines[1]).toMatch(/^"# meta \{.*""device"":""abc,=1\+1,xyz"".*\}"$/);
+  await page.setInputFiles("#motionImport", { name: "back.csv", mimeType: "text/csv", buffer: Buffer.from(csv.text) });
+  await expect(page.locator("#motionMeta")).toContainText("CSV 불러옴 (back.csv)");
+  await expect(page.locator("#motionMeta")).toContainText("abc,=1+1,xyz");
+  expect(errors).toEqual([]);
 });
 
 test("모션 플롯 tab: firmware 0.11.6 has no MCAP", async ({ page }) => {

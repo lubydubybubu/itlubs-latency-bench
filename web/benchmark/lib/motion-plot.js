@@ -13,12 +13,21 @@
   const PAD = { l: 60, r: 14, t: 14, b: 40 };
   const nf = (v, d) => (Number.isFinite(v) ? v.toLocaleString("ko-KR", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—");
 
-  // nice ticks covering [lo, hi]
+  // nice ticks covering [lo, hi]. Bounded whatever the range: at most MAX_TICKS values, and it stops when the next
+  // value does not grow (a huge v, e.g. t = 1e16 s, where v + step == v), or when the range is not finite.
+  const MAX_TICKS = 64;
   function ticks(lo, hi, want = 5) {
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { step: 1, values: [], digits: 0 };
     if (!(hi > lo)) hi = lo + 1;
-    const step = Stats.niceStep((hi - lo) / Math.max(1, want));
+    const step = Stats.niceStep((hi - lo) / Math.min(MAX_TICKS, Math.max(1, want)));
     const out = [];
-    for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-9; v += step) out.push(Math.abs(v) < step * 1e-9 ? 0 : v);
+    if (!Number.isFinite(step) || !(step > 0)) return { step: 1, values: out, digits: 0 };
+    for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-9 && out.length < MAX_TICKS; ) {
+      out.push(Math.abs(v) < step * 1e-9 ? 0 : v);
+      const nv = v + step;
+      if (!(nv > v)) break;
+      v = nv;
+    }
     return { step, values: out, digits: step < 1 ? Math.min(3, Math.ceil(-Math.log10(step))) : 0 };
   }
 
@@ -244,5 +253,5 @@
     legend(g, theme, PAD.l + pw, [["시작", opts.startColor || theme.text], ["끝", opts.color]]);
   }
 
-  return { PAD, ticks, columns, timeSeries, bars, trail };
+  return { PAD, MAX_TICKS, ticks, columns, timeSeries, bars, trail };
 });

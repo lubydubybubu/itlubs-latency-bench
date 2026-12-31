@@ -68,8 +68,14 @@
     }
     const pairs = [];
     let dropped = 0;
-    const maxBlk = Math.max(-1, ...blocks.keys());
-    for (let p = 0; 2 * p + 1 <= maxBlk; p++) {
+    // pairs (2p, 2p + 1) up to the last block seen, every one either tested or counted as dropped; walked over the
+    // block numbers present (not 0..max), so a stray huge blk value cannot drive a long loop
+    const nums = [...blocks.keys()].filter((k) => Number.isSafeInteger(k) && k >= 0);
+    const maxBlk = nums.reduce((m, k) => (k > m ? k : m), -1);
+    const totalPairs = maxBlk >= 1 ? Math.floor((maxBlk - 1) / 2) + 1 : 0;
+    const present = [...new Set(nums.map((k) => Math.floor(k / 2)))].filter((p) => p < totalPairs).sort((a, b) => a - b);
+    dropped += totalPairs - present.length; // pairs with neither block
+    for (const p of present) {
       const x = blocks.get(2 * p), y = blocks.get(2 * p + 1);
       if (!x || !y || x.rnd === y.rnd || x.v.length < MIN_ROWS_PER_BLOCK || y.v.length < MIN_ROWS_PER_BLOCK) {
         dropped++;

@@ -327,8 +327,9 @@ test("CSV: export then import gives the same capture and analysis; foreign files
   const meta = { page: "test", device: "마우스, 유선", dut: { vid: "1209", pid: "7d00", periodUs: 250, hb: "1" } };
   const csv = MO.toCsv(cap, meta);
   const lines = csv.trim().split("\n");
-  assert.match(lines[0], /^# itlubs-bench motion capture/);
-  assert.match(lines[1], /^# meta \{/);
+  // comment lines are one quoted cell each (no spreadsheet splits or evaluates them)
+  assert.match(lines[0], /^"# itlubs-bench motion capture.*"$/);
+  assert.match(lines[1], /^"# meta \{.*\}"$/);
   assert.equal(lines[2], MO.CSV_HEAD);
   assert.equal(lines.length, 3 + 2000);
   const back = MO.fromCsv("﻿" + csv.replace(/\n/g, "\r\n"));
@@ -349,7 +350,7 @@ test("CSV: export then import gives the same capture and analysis; foreign files
   assert.throws(() => MO.fromCsv("index,latency\n1,2\n"), /모션 플롯 CSV가 아닙니다/);
   assert.throws(() => MO.fromCsv(lines.slice(0, 2).join("\n") + "\nindex,t\n"), /열 이름/);
   assert.throws(() => MO.fromCsv(lines.slice(0, 3).join("\n") + "\n0,0,0,1,1,0,0,0\n2,1,1,1,1,0,0,0\n"), /5번째 줄을 읽을 수 없습니다/);
-  assert.throws(() => MO.fromCsv(lines.slice(0, 3).join("\n") + "\n0,5,0,1,1,0,0,0\n1,4,0,1,1,0,0,0\n"), /거꾸로/);
+  assert.throws(() => MO.fromCsv(lines.slice(0, 3).join("\n") + "\n0,0,0,1,1,0,0,0\n1,5,5,1,1,0,0,0\n2,4,0,1,1,0,0,0\n"), /거꾸로/);
   assert.throws(() => MO.fromCsv(lines.slice(0, 3).join("\n") + "\n"), /샘플 행이 없습니다/);
   assert.throws(() => MO.fromCsv(lines.slice(0, 3).join("\n") + "\n0,x,0,1,1,0,0,0\n"), /읽을 수 없습니다/);
 });

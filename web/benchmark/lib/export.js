@@ -38,12 +38,15 @@
 
   const COLUMNS = ["index", "edge", "latency_us", "flag", "flag_text", "basis", "onset", "onset_us", "motion_us", "total_us", "drive", "drive_us", "target", "stim", "blk", "iv_us", "hold_us", "phase_us", "dt_us"];
 
-  // RFC 4180 quoting; cells that a spreadsheet would run as a formula get a leading apostrophe
+  // RFC 4180 quoting; cells that a spreadsheet would run as a formula get a leading apostrophe. Spreadsheets in
+  // locales that split on ";" ignore the comma quoting, so text after a ";" that would start a formula there gets
+  // the apostrophe too (free text only: the device name and settings), and ";" is quoted.
   function cell(v) {
     if (v === null || v === undefined) return "";
     let s = typeof v === "number" ? (Number.isFinite(v) ? String(v) : "") : String(v);
     if (typeof v !== "number" && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    if (typeof v !== "number") s = s.replace(/;(?=[=+\-@\t\r])/g, ";'");
+    return /[",;\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   }
   const row = (cells) => cells.map(cell).join(",");
 
