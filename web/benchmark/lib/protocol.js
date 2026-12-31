@@ -39,6 +39,9 @@
   // e2e_us / wake_us arrived in 0.11.8: the end-to-end sensor latency from the moment the slide starts moving
   // (hardware/README.md 3.8). Older firmware sends neither; the page then shows the MOTION-based latency only.
   const SLIDE_SINCE_PATCH = 8;
+  // DUT information lines (DUTDESC / DUTRAW / DUTINFO and the DUTINFO command, src/devinfo.c) arrived in 0.11.9: the
+  // descriptors the enumeration already read (nothing extra is asked of the DUT). Older firmware: ERR;cmd=DUTINFO;reason=unknown.
+  const DEVINFO_SINCE_PATCH = 9;
 
   // Continuous-use measurement (owner decision on docs/firmware-behavior-notes.md F5): stimuli close enough together
   // that the device never reaches an inactivity timer, reported apart from the rest-then-press latency (the headline).
@@ -249,6 +252,10 @@
     const fw = parseFw(raw);
     return `연속 사용 측정에는 펌웨어 ${FW_SUPPORTED.major}.${FW_SUPPORTED.minor}.${SLIDE_SINCE_PATCH} 이상이 필요합니다 (지금 ${fw ? fw.version : raw}). ${FW_SUPPORTED.major}.${FW_SUPPORTED.minor}.${SLIDE_SINCE_PATCH}부터 보드가 입력 사이 실제 쉬는 시간(gap_us)을 재서 보내며, 그 값 없이는 연속 사용 조건(${CONTINUOUS.maxGapMs} ms 미만)을 확인할 수 없습니다. 펌웨어를 올리거나 ‘측정 방식’을 휴지 후 입력으로 두세요.`;
   }
+  function hasDevInfo(raw) {
+    const fw = parseFw(raw);
+    return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= DEVINFO_SINCE_PATCH;
+  }
   function hasMcap(raw) {
     const fw = parseFw(raw);
     return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= MCAP_SINCE_PATCH;
@@ -411,6 +418,11 @@
         // period_us = report period polled for (svc_us / hb, may have decimals), svc_us = service interval,
         // hb = 1 | 2 | 3 | unsupported (0.11.2+; older firmware: period_us only)
         return { type: "dutif", fields: f, ifc: f.if || "", periodUs: num(f.period_us), svcUs: num(f.svc_us), hb: f.hb || "", mult: num(f.mult), mps: num(f.mps), binterval: num(f.binterval), polled: f.polled === "1" };
+      case "DUTDESC":
+      case "DUTRAW":
+      case "DUTINFO":
+        // DUT information (0.11.9+, firmware/h743/include/devinfo.h): fields as sent, lib/devinfo.js collects them
+        return { type: tag.toLowerCase(), f };
       case "DUTRATE":
         return { type: "dutrate", ifc: f.if || "", n: num(f.n), meanUs: num(f.mean_us), minUs: num(f.min_us), maxUs: num(f.max_us), periodUs: num(f.period_us), hb: f.hb || "", reportPeriodUs: num(f.report_period_us) };
       case "DUTPOLL":
@@ -874,6 +886,7 @@
     switch (cmd) {
       case "STATUS":
       case "STOP":
+      case "DUTINFO": // 0.11.9: resend the DUT information lines (no request to the DUT)
         return args.length ? "인자 없는 명령입니다" : "";
       case "DUTPOLL":
         return args.length === 1 && (args[0] === "FRAME" || args[0] === "BINTERVAL") ? "" : "DUTPOLL 인자 오류";
@@ -965,5 +978,5 @@
     slide: "슬라이드 시작 접점 (J21)",
   };
 
-  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, MCAP_SINCE_PATCH, hasMcap, SLIDE_SINCE_PATCH, hasSlide, continuousFwError, CONTINUOUS, MEASURE_NAME, gapStatus, idleGapMs, continuousCheck, slideFields, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
+  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, MCAP_SINCE_PATCH, hasMcap, SLIDE_SINCE_PATCH, hasSlide, DEVINFO_SINCE_PATCH, hasDevInfo, continuousFwError, CONTINUOUS, MEASURE_NAME, gapStatus, idleGapMs, continuousCheck, slideFields, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
 });

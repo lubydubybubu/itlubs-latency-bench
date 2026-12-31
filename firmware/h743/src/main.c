@@ -61,6 +61,11 @@
  *                                                  Windows 10/11 PC, leds 0..7 = lock-LED byte sent
  *                                                  to keyboards; MIN = the 0.11.3 minimal sequence
  *                                                  (debugging). No argument prints it. ENUMERATION.md
+ *   DUTINFO                                        send the DUT information lines again (0.11.9, devinfo.h):
+ *                                                  descriptors the enumeration already read, nothing is
+ *                                                  requested from the DUT; also sent once by itself when a
+ *                                                  DUT becomes configured. ERR;cmd=DUTINFO;reason=nodut |
+ *                                                  busy (run, POLLRATE or MCAP active) | args
  *   RPTLOG ON | OFF                                print DUT reports (debug): a line is printed only
  *                                                  when the CDC is free, else skipped and counted
  *                                                  (STATE rptlog_skipped); never stalls the report
@@ -91,6 +96,10 @@
  *                                                  are allowed to), failed; port resets; attach to
  *                                                  configured in ms
  *   ENUM;mode=<win|min>;leds=<n>                   ENUM reply
+ *   DUTDESC;vid=;pid=;bcd_usb=;bcd_dev=;...;product=<hex>;serial=<hex>   (0.11.9) device information,
+ *   DUTRAW;kind=<dev|cfg|rdesc>;...;off=;hex=      raw descriptors and DUTINFO;state=done;lines=<n>:
+ *                                                  once after DUTENUM when nothing measures, and on
+ *                                                  DUTINFO (devinfo.h has the fields)
  *   DUTIF;if=<n>;ep=;mps=;mult=;binterval=;period_us=;svc_us=;hb=;proto=;polled=;xy=;buttons=;keys=
  *                                                  per HID interface. period_us = report period polled for
  *                                                  (svc_us / hb, may have decimals: 62.5); svc_us = service
@@ -149,6 +158,7 @@
 #include "cdc_if.h"
 #include "cmdq.h"
 #include "ctl.h"
+#include "devinfo.h"
 #include "dutrate.h"
 #include "events.h"
 #include "guard.h"
@@ -165,7 +175,7 @@
 #include "usbh.h"
 #include "iwdg.h"
 
-#define FW_VERSION "0.11.8"
+#define FW_VERSION "0.11.9"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 
@@ -252,6 +262,12 @@ struct rate {
 static struct rate dut_rate[HID_MAX_IFACES];
 static uint64_t dut_rate_at;
 static struct dutrate_sched dut_rate_sched;
+static struct devinfo dut_info; /* DUTINFO lines (devinfo.h) */
+_Static_assert(DEVINFO_LINE_MAX <= CTL_LINE_MAX, "a DUTINFO line fits out()");
+
+static void dut_info_send(const char *line) { out("%s", line); }
+/* nothing is measuring: DUTINFO lines never go out during a run, POLLRATE or MCAP */
+static int dut_info_quiet(void) { return !ctl_run_active() && !pr_busy() && !mcap_busy(); }
 
 int port_dut_ready(void) { return usbh_info()->state == USBH_RUN; }
 
@@ -328,6 +344,9 @@ static void dut_poll(uint64_t now)
         memset(dut_rate, 0, sizeof(dut_rate));
         dutrate_reset(&dut_rate_sched);
         ctl_dut_reset();
+        /* a newly configured DUT sends its descriptors once (DUTINFO); gone: nothing pending */
+        if (in->state == USBH_RUN) devinfo_arm(&dut_info);
+        else devinfo_disarm(&dut_info);
         pr_cancel();
         mcap_dut_gone(); /* MCAP: ends (why=dut), what is buffered still goes out */
     }
@@ -350,6 +369,8 @@ static void dut_poll(uint64_t now)
     /* MCAP stream: at most one line per pass and only when the CDC is free, so
      * the DUT report ring keeps draining (runs are refused while MCAP is busy) */
     mcap_poll(now, !cdc_busy());
+    /* DUTINFO: one line per pass, only while the CDC is free and nothing measures */
+    devinfo_poll(&dut_info, in, usbh_desc(), in->state == USBH_RUN && !cdc_busy() && dut_info_quiet(), dut_info_send);
 }
 
 /* ------------------------------------------------------------ commands
@@ -458,6 +479,12 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
             pr_command(a1, a2, port_dut_ready());
     } else if (!strcmp(cmd, "MCAP")) {
         mcap_command(a1, a2, port_dut_ready(), ctl_run_active() || pr_busy());
+    } else if (!strcmp(cmd, "DUTINFO")) {
+        /* send the DUT information lines again (devinfo.h); nothing is asked of the device */
+        if (a1) out("ERR;cmd=DUTINFO;reason=args");
+        else if (!port_dut_ready()) out("ERR;cmd=DUTINFO;reason=nodut");
+        else if (!dut_info_quiet()) out("ERR;cmd=DUTINFO;reason=busy");
+        else devinfo_arm(&dut_info);
     } else if (!strcmp(cmd, "RPTLOG")) {
         rpt_log = a1 && !strcmp(a1, "ON");
         out("RPTLOG;on=%d", rpt_log);

@@ -22,7 +22,7 @@ async function open(page, mockOptions = {}) {
   return errors;
 }
 
-async function connectMock(page, fw = "0.11.8") {
+async function connectMock(page, fw = "0.11.9") {
   await page.check("#useMock");
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
@@ -55,6 +55,17 @@ const csvBody = (text) => text.replace(/^﻿/, "").trim().split("\r\n").filter((
 test("click/key mode: connect, run, stats, histogram, CSV and JSON export", async ({ page }) => {
   const errors = await open(page);
   await connectMock(page);
+  // 기기 정보 (fw 0.11.9 DUTINFO): filled from the virtual DUT's descriptors, editable; the manufacturer is typed
+  await expect(page.locator("#devProduct")).toHaveValue("Virtual Mouse");
+  await expect(page.locator("#devVidPid")).toHaveValue("1209:7d00");
+  await expect(page.locator("#devBcdDevice")).toHaveValue("0105 (1.05)");
+  await expect(page.locator("#devDeclaredPoll")).toHaveValue("1000 Hz");
+  await expect(page.locator("#devSpeed")).toHaveValue("full");
+  await expect(page.locator("#devManufacturer")).toHaveValue("");
+  await expect(page.locator("#devProduct")).toHaveAttribute("data-source", "auto");
+  await expect(page.locator("#devInfoNote")).toContainText("인터페이스 0: mouse · 버튼 5 · X/Y 16/16비트");
+  await page.fill("#devManufacturer", "가상 제조사");
+  await expect(page.locator("#devManufacturer")).toHaveAttribute("data-source", "user");
   await page.fill("#deviceName", "가상 유선 마우스");
   await page.fill("#clickInterval", "40");
   await page.fill("#clickHold", "15");
@@ -91,9 +102,13 @@ test("click/key mode: connect, run, stats, histogram, CSV and JSON export", asyn
   const csv = await download(page, "#exportCsv");
   expect(csv.name).toMatch(/^itlubs-h743_click_.+_virtual\.csv$/);
   expect(csv.text).toContain("# device_name,가상 유선 마우스");
-  expect(csv.text).toContain("# firmware,0.11.8");
+  expect(csv.text).toContain("# firmware,0.11.9");
   expect(csv.text).toContain("# virtual_board,yes");
   expect(csv.text).toContain("# hold_ms,15");
+  expect(csv.text).toContain("# dut_manufacturer,가상 제조사");
+  expect(csv.text).toContain("# dut_product,Virtual Mouse");
+  expect(csv.text).toContain("# dut_vid_pid,1209:7d00");
+  expect(csv.text).toContain("# dut_info_source,manufacturer=user product=auto vidPid=auto bcdDevice=auto declaredPoll=auto speed=auto");
   const rows = csvBody(csv.text);
   expect(rows[0]).toBe("index,edge,latency_us,flag,flag_text,basis,onset,onset_us,motion_us,total_us,drive,drive_us,target,stim,blk,iv_us,hold_us,phase_us,dt_us,slide,slide_us,e2e_us,wake_us,gap_us,gap_check");
   expect(rows.length).toBe(61);
@@ -101,6 +116,8 @@ test("click/key mode: connect, run, stats, histogram, CSV and JSON export", asyn
   expect(json.samples.length).toBe(60);
   expect(json.settings).toMatchObject({ mode: "click", target: "b1", wiring: "gnd", onset: "sense", intervalMs: 40, holdMs: 15, count: 30 });
   expect(json.meta.device_name).toBe("가상 유선 마우스");
+  expect(json.dutInfo.fields.manufacturer).toBe("가상 제조사");
+  expect(json.dutInfo.raw.rdesc["0"]).toMatch(/^05010902a101/);
   expect(errors).toEqual([]);
 });
 
@@ -144,7 +161,8 @@ test("sensor mode: connect, run, latency and MOTION stats, CSV and JSON export",
   await expect(page.locator('.stat-card[data-series="latency"] .eff-key .k')).toHaveText("실 폴링레이트 (MOTION 기준)");
   await expect(e2e.locator('[data-key="diff"]')).toContainText("µs");
   await expect(e2e.locator('[data-key="mcu"]')).toContainText("µs");
-  await expect(e2e.locator('[data-e2e="detail"]')).toContainText("= 센서 쪽 (슬라이드 시작 → MOTION");
+  await expect(e2e.locator('[data-e2e="detail"]')).toContainText("≈ 센서 쪽 (슬라이드 시작 → MOTION");
+  await expect(e2e.locator('[data-e2e="detail"]')).toHaveAttribute("data-slide", "contact");
   await expect(page.locator("#resultMeta")).toContainText("센서 지연 대표값: 종단 지연");
   await expect(page.locator("#sampleHead th").nth(1)).toHaveText("종단 지연 (µs)");
   expect(json.meta.headline_kind).toBe("end_to_end");
@@ -183,6 +201,43 @@ test("sensor mode on a 0.11.7 board: no slide-start fields, no end-to-end card",
   expect(json.meta.headline_kind).toBe("motion_after_detect");
   expect(json.meta.eff_poll_primary_series).toBe("latency");
   await expect(lat.locator(".eff-key .k")).toHaveText("실 폴링레이트 (MOTION 기준)");
+  expect(errors).toEqual([]);
+});
+
+test("sensor mode on 0.11.8+ without J21 (slide=none on every row): no empty end-to-end card", async ({ page }) => {
+  const errors = await open(page, { slide: false });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 센서 지그 (J21 없음)");
+  await page.click("#tabSensor");
+  await page.fill("#solInterval", "90");
+  await page.fill("#solDuration", "15");
+  await page.fill("#solCount", "10");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  await expect(page.locator('.stat-card[data-series="motion"]')).toHaveCount(1);
+  await expect(page.locator('.stat-card[data-series="e2e"]')).toHaveCount(0);
+  await expect(page.locator('.stat-card[data-series="latency"]')).toHaveAttribute("data-headline", "motion_after_detect");
+  await expect(page.locator("#sampleHead th").nth(1)).toHaveText("MOTION → 리포트 (µs)");
+  expect(errors).toEqual([]);
+});
+
+test("sensor mode with every slide-start signal uncertain: the end-to-end card says so", async ({ page }) => {
+  const errors = await open(page, { slide: "ambiguous" });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 센서 지그 (접점 불확실)");
+  await page.click("#tabSensor");
+  await page.fill("#solInterval", "90");
+  await page.fill("#solDuration", "15");
+  await page.fill("#solCount", "10");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const e2e = page.locator('.stat-card[data-series="e2e"]');
+  await expect(e2e).toHaveCount(1);
+  const detail = e2e.locator('[data-e2e="detail"]');
+  await expect(detail).toHaveAttribute("data-slide", "ambiguous");
+  await expect(detail).toContainText("10행 모두 불확실합니다");
+  await expect(detail).not.toContainText("접점 신호가 없습니다");
+  await expect(page.locator('.stat-card[data-series="latency"]')).toHaveAttribute("data-headline", "motion_after_detect");
   expect(errors).toEqual([]);
 });
 
@@ -347,7 +402,10 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("보드 연결됨");
   await expect(page.locator("#infoLink")).toHaveText("Web Serial · CONTROL CDC");
-  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.8 · 지원");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.9 · 지원");
+  // the DUT was enumerated before the page connected: the page asks for DUTINFO and fills 기기 정보
+  await expect(page.locator("#devProduct")).toHaveValue("Virtual Mouse");
+  expect((await page.evaluate(() => window.__serial)).written).toContain("DUTINFO\r\n");
   const serial = await page.evaluate(() => window.__serial);
   expect(serial.filters).toEqual([{ usbVendorId: 0x1209, usbProductId: 0x0001 }]);
   await page.fill("#deviceName", "serial path");
@@ -1088,7 +1146,7 @@ test("step flow and status bar follow connect, DUT, name, run and results; disab
   await page.fill("#deviceName", "");
   await connectMock(page);
   await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "ok");
-  await expect(page.locator("#chipFw")).toContainText("0.11.8");
+  await expect(page.locator("#chipFw")).toContainText("0.11.9");
   await expect(page.locator("#chipDut")).toHaveAttribute("data-kind", "ok");
   await expect(page.locator("#chipDut")).toContainText("1209:");
   await expect(page.locator("#chipGuard")).toContainText("정상");
@@ -1619,7 +1677,20 @@ test("high-bandwidth and fast virtual DUTs: decimal period, hb, declared rate wi
 
 // ------------------------------------------------------------ firmware 0.11.5 safety: closer limits, fail-safe stops
 // lines the page itself wrote (the tests also write to the virtual board directly, as a terminal would)
-const nonStatus = (page) => page.evaluate(() => window.benchApp.log.filter((l) => l.startsWith("> ")).map((l) => l.slice(2)).filter((l) => l !== "STATUS"));
+// Start a click run and wait for THIS run's DONE: after an earlier run #progressText still reads 완료 (DONE), so
+// waiting on that text alone can return before the new run's lines are even sent (a race CI hit). Waits for one more
+// CLICKRUN on the virtual board, then for the session that run opened to end done.
+async function startAndFinish(page) {
+  const runs = () => page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l.startsWith("CLICKRUN")).length);
+  const before = await runs();
+  await page.click("#startBtn");
+  await expect.poll(runs, { timeout: 10_000 }).toBe(before + 1);
+  await expect.poll(() => page.evaluate(() => (window.benchApp.session || {}).end), { timeout: 10_000 }).toBe("done");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+}
+
+// lines the page sent other than its status queries (STATUS; DUTINFO, fw 0.11.9: asked once on connect for a DUT already enumerated)
+const nonStatus = (page) => page.evaluate(() => window.benchApp.log.filter((l) => l.startsWith("> ")).map((l) => l.slice(2)).filter((l) => l !== "STATUS" && l !== "DUTINFO"));
 
 test("closer limits: a plan over the 50 % duty is explained with a valid setting before start; nothing goes to the board", async ({ page }) => {
   const errors = await open(page, { flagRate: 0 });
@@ -1684,8 +1755,7 @@ test("클로저 모드 홀 센서: sends CLOSERLIM HALL, shows the active limits
   await page.fill("#clickInterval", "200");
   await page.fill("#clickHold", "14");
   await page.fill("#clickCount", "8");
-  await page.click("#startBtn");
-  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  await startAndFinish(page);
   let sent = await nonStatus(page);
   expect(sent.filter((l) => l.startsWith("CLOSERLIM"))).toEqual(["CLOSERLIM HALL"]); // the board is already at HALL
   expect(sent).toContain("CLICKRUN 200 14 8");
@@ -1703,8 +1773,7 @@ test("클로저 모드 홀 센서: sends CLOSERLIM HALL, shows the active limits
   await expect(page.locator("#infoCloser")).toHaveText("일반 스위치 · 1회 최대 498 ms · 듀티 50 %");
   await expect(page.locator("#closerMode")).toHaveValue("hall");
   await expect(page.locator("#closerInfo")).toContainText("측정 시작 때 CLOSERLIM HALL을 보냅니다");
-  await page.click("#startBtn");
-  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  await startAndFinish(page);
   sent = await nonStatus(page);
   const last = sent.lastIndexOf("CLOSERLIM HALL");
   expect(sent.slice(last)).toEqual(["CLOSERLIM HALL", "DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "STIM RAND 120 280 8 20", "CLICKRUN 200 14 8"]);
@@ -1737,8 +1806,7 @@ test("a board set to HALL elsewhere (terminal) pulls the control to HALL; the pa
   await page.selectOption("#stimMode", "fixed");
   await page.fill("#clickHold", "10");
   await page.fill("#clickCount", "3");
-  await page.click("#startBtn");
-  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  await startAndFinish(page);
   const sent = await nonStatus(page);
   expect(sent.filter((l) => l.startsWith("CLOSERLIM"))).toEqual([]);
   expect(sent).toContain("CLICKRUN 200 10 3");
@@ -1793,16 +1861,14 @@ test("클로저 모드: tighter custom board limits are kept, looser ones are ti
   await page.fill("#clickInterval", "200");
   await page.fill("#clickHold", "10");
   await page.fill("#clickCount", "3");
-  await page.click("#startBtn");
-  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  await startAndFinish(page);
   expect((await nonStatus(page)).filter((l) => l.startsWith("CLOSERLIM"))).toEqual([]);
   expect(await boardCl()).toEqual({ prof: "custom", maxMs: 10, duty: 5 });
   // a looser custom board (100 ms / 30 %) with 홀 센서 chosen: Start sets HALL first
   await board("CLOSERLIM 100 30");
   await expect(page.locator("#infoCloser")).toHaveText("사용자 한계 · 1회 최대 100 ms · 듀티 30 %");
   await expect(page.locator("#closerInfo")).toContainText("측정 시작 때 CLOSERLIM HALL을 보냅니다");
-  await page.click("#startBtn");
-  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  await startAndFinish(page);
   let sent = await nonStatus(page);
   expect(sent.slice(sent.lastIndexOf("CLOSERLIM HALL"))).toEqual(["CLOSERLIM HALL", "DUTPOLL BINTERVAL", "CLICKCH b1 gnd sense", "STIM FIXED", "CLICKRUN 200 10 3"]);
   expect(await boardCl()).toEqual({ prof: "hall", maxMs: 20, duty: 10 });
@@ -1810,8 +1876,7 @@ test("클로저 모드: tighter custom board limits are kept, looser ones are ti
   await board("CLOSERLIM 10 30");
   await expect(page.locator("#infoCloser")).toHaveText("사용자 한계 · 1회 최대 10 ms · 듀티 30 %");
   await expect(page.locator("#closerInfo")).toContainText("측정 시작 때 CLOSERLIM 10 10을 보냅니다");
-  await page.click("#startBtn");
-  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 10_000 });
+  await startAndFinish(page);
   sent = await nonStatus(page);
   expect(sent).toContain("CLOSERLIM 10 10");
   expect(await boardCl()).toEqual({ prof: "custom", maxMs: 10, duty: 10 });

@@ -13,6 +13,7 @@
   const HB = window.BenchHeartbeat;
   const MO = window.BenchMotion;
   const MP = window.BenchMotionPlot;
+  const DI = window.BenchDevInfo;
   const $ = (id) => document.getElementById(id);
   const PAGE = "itlubs-bench web 1.0.0 (web/benchmark)";
   const REPLY_MS = 1500;
@@ -46,6 +47,9 @@
   }
 
   const app = {
+    devInfo: null, // DUTINFO lines being collected (lib/devinfo.js), devSummary = the last complete set, devKey = its VID:PID
+    devSummary: null,
+    devKey: "",
     t: null, // transport { kind, send(line), close() }
     // Two explicit states drive every control (syncControls):
     //   link:  off -> connecting -> connected -> disconnecting -> off. Only connect() leaves "off" and only
@@ -295,6 +299,7 @@
       app.board = newBoard();
       closerSetByPage = null;
       app.dut = newDut();
+      devInfoReset(true); // what the user typed stays; the board's values come again
       app.guardTrips = [];
       app.boardRun = null;
       app.statusQ = [];
@@ -311,6 +316,9 @@
       startHeartbeat();
       setLink("connected");
       setPhase("idle");
+      // a DUT that was enumerated before the page connected sent its DUTINFO lines to nobody: ask again (0.11.9+;
+      // nothing is requested from the DUT, the board resends what it read at enumeration)
+      if (st && !st.run && st.dut === "configured" && P.hasDevInfo(st.fw)) send("DUTINFO").catch(() => {});
       // reconnect while a run is still active (cable pulled, page reloaded, reply lost): stop it first
       if (st && st.run) {
         alert("reconnect", "warn", "연결해 보니 보드가 측정 중이었습니다. 안전을 위해 STOP을 보냈습니다.");
@@ -519,6 +527,9 @@
         if (m.state === "configured") Object.assign(app.dut, { vid: m.vid, pid: m.pid, speed: m.speed, poll: m.poll || app.dut.poll });
         // DUTIF lines follow DUT;state=configured: the interface map starts over
         if (m.state === "configured" || m.state === "detached") Object.assign(app.dut, { ifs: {}, mainIf: null });
+        // device information (DUTDESC...) follows a configured DUT; a detach leaves only what the user typed
+        if (m.state === "configured") app.devInfo = DI.collector();
+        else if (m.state === "detached") devInfoReset(true);
         if (m.state === "error") alert("dut", "error", `DUT 열거 실패: ${m.step} / ${m.reason}\n→ J6에 꽂힌 기기의 USB 케이블을 뽑았다 다시 꽂으세요. 계속되면 다른 케이블이나 허브 없는 직결로 시험하세요.`);
         else alert("dut", "", "");
         if (m.state !== "configured") app.dut.rate = null;
@@ -533,6 +544,11 @@
           Object.assign(app.dut, { binterval: m.binterval, periodUs: m.periodUs, svcUs: m.svcUs ?? m.periodUs, hb: m.hb || app.dut.hb, mult: m.mult });
         }
         renderBoard();
+        break;
+      case "dutdesc":
+      case "dutraw":
+      case "dutinfo":
+        if (DI.feed(app.devInfo, m)) devInfoApply();
         break;
       case "dutrate":
         app.dut.rate = m;
@@ -561,6 +577,8 @@
           if (app.phase === "running" || app.phase === "configuring") stop();
         } else if (m.cmd === "FAILSAFE") {
           onFailsafe(m.reason);
+        } else if (m.cmd === "DUTINFO") {
+          $("devInfoNote").textContent = m.reason === "busy" ? "측정 중에는 기기 정보를 보내지 않습니다. 끝난 뒤 다시 받으세요." : m.reason === "nodut" ? "DUT가 준비되지 않았습니다." : `보드가 기기 정보를 보내지 않았습니다 (${m.reason}).`;
         } else if (m.cmd === "RX") {
           alert("rx", "warn", `보드가 명령 줄을 버렸습니다 (dropped=${m.dropped}).`);
         } else if (app.phase !== "configuring") {
@@ -996,6 +1014,7 @@
         page: PAGE,
         deviceName: name,
         deviceSettings: $("deviceSettings").value.trim(),
+        dutInfo: devInfoForSession(), // 기기 정보 fields as shown (auto or user), descriptor summary, raw descriptors
         wireless: $("dutWireless").checked, // marked by the user (or prefilled from 기기 설정): no comparison with the advertised rate
         mock: app.t.kind === "mock",
         startedAt: new Date().toISOString(),
@@ -1689,8 +1708,9 @@
 
   // continuous-use sessions are labelled on every card (reported apart from the rest-then-press headline)
   const contTag = (s) => (s && X.isContinuous(s) ? " · 연속 사용" : "");
-  // sensor sessions from 0.11.8 firmware carry the slide-start fields (contact or none)
-  const hasSlideData = (s) => !!s && s.samples.some((x) => x.slide);
+  // sensor sessions from 0.11.8 firmware carry the slide-start fields; the end-to-end card and column only when some
+  // row has the contact or an uncertain signal (slide=none on every row, J21 not wired: no card, no empty values)
+  const hasSlideData = (s) => !!s && X.slideStatus(s).kind !== "none";
   // wireless prefill from the 기기 설정 text: 무선 / wireless / 2.4 GHz / 동글 / dongle / 블루투스 / bluetooth
   const WIRELESS_RE = /무선|wireless|2\.4\s*g|동글|dongle|블루투스|bluetooth|\bbt\b|리시버|receiver/i;
   const WIRED_RE = /유선|wired/i;
@@ -1970,9 +1990,12 @@
     const neg = sr.diff.filter((x) => x < 0).length;
     const amb = s.samples.filter((x) => x.slide === "ambiguous").length;
     dd.textContent = st.count
-      ? `분해 (두 값이 다 있는 ${b.e2e.count}회): 종단 평균 ${fmt(b.e2e.mean, 1)} µs = 센서 쪽 (슬라이드 시작 → MOTION: 센서 깨어남·프레임, 모션 싱크 대기) ${fmt(b.sensor.mean, 1)} µs + MCU·USB 쪽 (MOTION → 리포트) ${fmt(b.mcuUsb.mean, 1)} µs · 센서 쪽 표준편차 ${fmt(d.std, 1)} µs · 중앙값 ${fmt(d.median, 1)} µs${neg ? ` · 경고: ${neg}회는 MOTION이 슬라이드 시작보다 먼저 왔습니다(접점·센서 확인)` : ""}${amb ? ` · 접점 신호가 불확실한 ${amb}행(홈 미확인, 출발 전 튐, 놓친 엣지)은 종단 값 없이 MOTION 기준만 씁니다` : ""}`
+      ? `분해 (두 값이 다 있는 ${b.e2e.count}회): 종단 평균 ${fmt(b.e2e.mean, 1)} µs ≈ 센서 쪽 (슬라이드 시작 → MOTION: 센서 깨어남·프레임, 모션 싱크 대기) ${fmt(b.sensor.mean, 1)} µs + MCU·USB 쪽 (MOTION → 리포트) ${fmt(b.mcuUsb.mean, 1)} µs · 센서 쪽 표준편차 ${fmt(d.std, 1)} µs · 중앙값 ${fmt(d.median, 1)} µs${neg ? ` · 경고: ${neg}회는 MOTION이 슬라이드 시작보다 먼저 왔습니다(접점·센서 확인)` : ""}${amb ? ` · 접점 신호가 불확실한 ${amb}행(홈 미확인, 출발 전 튐, 놓친 엣지)은 종단 값 없이 MOTION 기준만 씁니다` : ""}`
+      : X.slideStatus(s).kind === "ambiguous"
+      ? `슬라이드 시작 접점 신호가 ${amb}행 모두 불확실합니다(홈 미확인, 출발 전 튐, 놓친 엣지): 종단 값이 없어 대표값은 MOTION 기준(센서 감지 이후 지연)으로 표시합니다. 지그 홈 스톱 접점과 J21 배선을 확인하세요 (hardware/README.md 3.8).`
       : "슬라이드 시작 접점 신호가 없습니다: 보드 v1.1 J21(슬라이드 시작)에 지그 홈 스톱 접점을 연결하세요 (hardware/README.md 3.8). 대표값은 종단 지연 대신 MOTION 기준(센서 감지 이후 지연)으로 표시합니다.";
     if (neg) dd.dataset.warn = "true";
+    dd.dataset.slide = X.slideStatus(s).kind;
     box.append(tiles, dd);
     return box;
   }
@@ -2325,6 +2348,68 @@
         ? `연속 사용: 입력 사이 쉬는 시간을 모두 ${C.maxGapMs} ms 미만으로 두어(분석된 펌웨어의 가장 짧은 무활동 문턱 약 50 ms, docs/firmware-behavior-notes.md F5) 기기가 깨어 있는 동안의 지연을 잽니다. 클릭 ${C.click.intervalMs}/${C.click.holdMs} ms, 센서 ${C.sensor.intervalMs}/${C.sensor.durationMs} ms, 무작위 ±${C.spreadPct} %로 채웁니다. 결과는 대표값(휴지 후 입력)과 따로 보고하고, 처음 ${C.warmup}회는 예열로 뺍니다. 횟수는 그대로 1010회입니다.`
         : "휴지 후 입력: 자극 사이에 기기를 잠깐 쉬게 한 뒤 첫 입력의 지연입니다. 결과의 대표값입니다.";
   }
+  // ------------------------------------------------------------ 기기 정보 (DUTINFO, firmware 0.11.9+, lib/devinfo.js)
+  // Each field: filled from the DUT's descriptors (data-source="auto") unless the user typed in it for this device
+  // (data-source="user"). Another device (VID:PID) replaces every field; a detach clears the automatic ones.
+  const DEV_IDS = { manufacturer: "devManufacturer", product: "devProduct", vidPid: "devVidPid", bcdDevice: "devBcdDevice", declaredPoll: "devDeclaredPoll", speed: "devSpeed" };
+  function devInfoReset(keepUser) {
+    app.devInfo = DI.collector();
+    app.devSummary = null;
+    for (const id of Object.values(DEV_IDS)) {
+      const el = $(id);
+      if (keepUser && el.dataset.source === "user") continue;
+      el.value = "";
+      el.dataset.source = "";
+    }
+    if (!keepUser) app.devKey = "";
+    $("devInfoNote").textContent = "보드에 DUT가 연결되면 채워집니다 (펌웨어 0.11.9 이상). 보드는 열거 때 이미 읽은 디스크립터만 보내며 기기에 추가 요청을 하지 않습니다.";
+  }
+  function devInfoApply() {
+    const s = DI.summary(app.devInfo, app.dut, PR.declaredHzOf);
+    if (!s) return;
+    const vals = DI.fieldValues(s);
+    const other = app.devKey !== s.vidPid;
+    for (const [k, id] of Object.entries(DEV_IDS)) {
+      const el = $(id);
+      if (el.dataset.source === "user" && !other) continue;
+      el.value = vals[k] || "";
+      el.dataset.source = vals[k] ? "auto" : "";
+    }
+    app.devKey = s.vidPid;
+    app.devSummary = s;
+    if (s.wireless.guess && !app.wirelessTouched && !$("dutWireless").checked) {
+      $("dutWireless").checked = true;
+      saveSettings();
+    }
+    const parts = [];
+    for (const x of s.interfaces) parts.push(`인터페이스 ${x.if}: ${x.text || "해석할 항목 없음"} (리포트 디스크립터 ${x.len} B)`);
+    if (s.serial) parts.push("시리얼 번호 있음 (페이지에만 표시, 내보내지 않음)");
+    if (s.wireless.guess) parts.push(`무선 수신기로 추정 (${s.wireless.why})`);
+    if (s.manufacturerIndex) parts.push("제조사 문자열은 Windows처럼 읽지 않습니다: 직접 입력하세요");
+    if (!s.complete) parts.push("일부 줄이 빠졌습니다: ‘기기 정보 다시 받기’를 누르세요");
+    $("devInfoNote").textContent = parts.join(" · ");
+  }
+  function devInfoFields() {
+    const out = {};
+    for (const [k, id] of Object.entries(DEV_IDS)) out[k] = $(id).value.trim();
+    return out;
+  }
+  function devInfoForSession() {
+    const f = devInfoFields();
+    const src = {};
+    for (const [k, id] of Object.entries(DEV_IDS)) src[k] = $(id).dataset.source || "";
+    if (!app.devSummary && !Object.values(f).some(Boolean)) return null;
+    return DI.forSession(app.devSummary, f, src, app.devInfo);
+  }
+  function devInfoReload() {
+    if (app.link !== "connected" || app.phase !== "idle" || app.dut.state !== "configured" || !P.hasDevInfo(app.board.fw)) {
+      $("devInfoNote").textContent = !P.hasDevInfo(app.board.fw) && app.board.fw ? "이 펌웨어는 기기 정보를 보내지 않습니다 (0.11.9부터)." : "보드가 연결되고 DUT가 준비된 상태에서, 측정하지 않을 때 받을 수 있습니다.";
+      return;
+    }
+    app.devInfo = DI.collector();
+    send("DUTINFO").catch(() => {});
+  }
+
   function wirelessPrefill() {
     if (app.wirelessTouched) return;
     const t = $("deviceSettings").value;
@@ -2475,6 +2560,8 @@
     $("deviceSettings").addEventListener("input", wirelessPrefill);
     $("deviceSettingsFill").addEventListener("click", fillDeviceSettings);
     $("measureMode").addEventListener("change", applyMeasureMode);
+    for (const id of Object.values(DEV_IDS)) $(id).addEventListener("input", () => ($(id).dataset.source = "user"));
+    $("devInfoReload").addEventListener("click", devInfoReload);
     renderMeasure();
     $("deviceName").addEventListener("change", () => {
       try { localStorage.setItem("itlubs-bench.deviceName", $("deviceName").value.trim()); } catch (_) { /* storage blocked */ }

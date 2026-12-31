@@ -81,6 +81,7 @@
 HCD_HandleTypeDef hhcd;
 
 static struct usbh_info info;
+static struct usbh_desc desc; /* DUTINFO: copies of what the enumeration read (no extra requests) */
 
 /* ------------------------------------------------------------ report ring (ISR -> main loop) */
 /* 1024 x 80 bytes: 42 ms of reports at 24 kHz (mult 2), 64 ms at 16 kHz,
@@ -136,6 +137,7 @@ uint32_t usbh_pid_odd(void) { return pid_odd; }
 uint32_t usbh_queue_max(void) { return q_max; }
 void usbh_queue_max_reset(void) { q_max = 0; }
 const struct usbh_info *usbh_info(void) { return &info; }
+const struct usbh_desc *usbh_desc(void) { return &desc; }
 
 /* ------------------------------------------------------------ interrupt pipes (ISR) */
 /* host test seam (test/fake/stm32h7xx_hal.h): reading GRXSTSP pops the entry */
@@ -419,6 +421,19 @@ static struct {
 } ct;
 static uint8_t ctl_buf[1024] __attribute__((aligned(32)));
 static uint8_t dev_addr, mps0;
+
+/* a string descriptor the enumeration read (ctl_buf, got bytes): keep its UTF-16LE payload */
+static void desc_keep_str(uint8_t *dst, uint8_t *len, uint8_t *ok, uint16_t got)
+{
+    if (got < 2 || ctl_buf[1] != 3) return;
+    uint16_t n = ctl_buf[0] < got ? ctl_buf[0] : got;
+    n = n >= 2 ? (uint16_t)(n - 2u) : 0u;
+    n &= (uint16_t)~1u; /* whole code units */
+    if (n > USBH_STR_KEEP) n = USBH_STR_KEEP;
+    memcpy(dst, ctl_buf + 2, n);
+    *len = (uint8_t)n;
+    *ok = 1;
+}
 
 struct opt_req {
     uint8_t rt, req;
@@ -933,6 +948,7 @@ void usbh_poll(uint64_t now)
         if (info.state != USBH_IDLE) out("DUT;state=detached");
         uint8_t pf = info.poll_frame;
         memset(&info, 0, sizeof(info));
+        memset(&desc, 0, sizeof desc);
         info.poll_frame = pf;
         info.state = USBH_IDLE;
         step = E_NONE;
@@ -945,6 +961,7 @@ void usbh_poll(uint64_t now)
         act_mode = enum_mode; /* an ENUM sent meanwhile applies to the next attach */
         act_leds = enum_leds;
         memset(&we, 0, sizeof we);
+        memset(&desc, 0, sizeof desc);
         we.t0 = now;
         enum_rng ^= (uint32_t)now ^ (uint32_t)(now >> 32);
         if (!enum_rng) enum_rng = 0x9E3779B9u;
@@ -1069,6 +1086,8 @@ void usbh_poll(uint64_t now)
             restart(now, "dev18");
             break;
         }
+        memcpy(desc.dev, ctl_buf, 18);
+        desc.dev_ok = 1;
         info.vid = (uint16_t)(ctl_buf[8] | ctl_buf[9] << 8);
         info.pid = (uint16_t)(ctl_buf[10] | ctl_buf[11] << 8);
         we.bcd_usb = (uint16_t)(ctl_buf[2] | ctl_buf[3] << 8);
@@ -1118,6 +1137,7 @@ void usbh_poll(uint64_t now)
     case E_CFG:
         if (step == E_CFG && (r = ct_poll(now)) < CT_OK) break;
         if ((step == E_CFG && r != CT_OK) || hid_parse_config(ctl_buf, ct.got, &cfg) != 0) {
+            desc.cfg_len = 0;
             restart(now, step == E_CFG255 ? "cfg255" : "cfg");
             break;
         }
@@ -1125,6 +1145,9 @@ void usbh_poll(uint64_t now)
             fail("no_hid");
             break;
         }
+        desc.cfg_total = (uint16_t)(ctl_buf[2] | ctl_buf[3] << 8);
+        desc.cfg_len = (uint16_t)(ct.got < USBH_CFG_KEEP ? ct.got : USBH_CFG_KEEP);
+        memcpy(desc.cfg, ctl_buf, desc.cfg_len);
         info.nif = cfg.n;
         for (int i = 0; i < cfg.n; i++) {
             info.ifc[i].d = cfg.ifc[i];
@@ -1149,6 +1172,16 @@ void usbh_poll(uint64_t now)
                 ct_start(0x80, 6, 0x0F00, 0, total, now);
                 break;
             }
+        }
+        if (r == CT_OK && o->req == 6 && (o->val >> 8) == 3) { /* keep what the hub-driver strings said */
+            uint8_t ix = (uint8_t)o->val;
+            if (ix == 0 && ct.got >= 4 && ctl_buf[1] == 3) desc.langid = (uint16_t)(ctl_buf[2] | ctl_buf[3] << 8);
+            /* a device that points iProduct at its serial number string (same index) has no
+             * product name: that string is the serial and is never kept as the product */
+            else if (ix && ix == we.i_product && ix != we.i_serial && o->idx == 0x0409)
+                desc_keep_str(desc.product, &desc.product_len, &desc.product_ok, ct.got);
+            if (ix && ix == we.i_serial && o->idx == 0x0409)
+                desc_keep_str(desc.serial, &desc.serial_len, &desc.serial_ok, ct.got);
         }
         we.iopt++;
         opt_next(now);
@@ -1198,6 +1231,8 @@ void usbh_poll(uint64_t now)
             break;
         }
         if (r == CT_OK) {
+            desc.rdesc_len[cur_if] = (uint16_t)(ct.got < USBH_RDESC_KEEP ? ct.got : USBH_RDESC_KEEP);
+            memcpy(desc.rdesc[cur_if], ctl_buf, desc.rdesc_len[cur_if]);
             hid_parse_report(ctl_buf, ct.got, &f->layout);
             /* inputs from a short descriptor may be used, but its missing
              * tail can hold more Output fields of the LED report: never
@@ -1308,6 +1343,7 @@ void HAL_HCD_MspInit(HCD_HandleTypeDef *h)
 void usbh_start(void)
 {
     memset(&info, 0, sizeof(info));
+    memset(&desc, 0, sizeof desc);
     memset(pipes, 0, sizeof(pipes));
     r_head = r_tail = 0;
     q_max = 0;

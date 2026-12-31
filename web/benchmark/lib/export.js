@@ -40,6 +40,10 @@
  * Wireless DUT (session.wireless, marked by the user): the 실 폴링레이트 is shown without any comparison to the advertised /
  * declared (host) polling rate: no eff_poll_bound_hz, no <s>_eff_poll_warn; wireless = yes.
  *
+ * Firmware 0.11.9 (DUTINFO): session.dutInfo = BenchDevInfo.forSession(...) (기기 정보: fields, source auto/user, auto
+ * summary, raw descriptors): metadata dut_manufacturer ... dut_interfaces after every older key, JSON dutInfo. The
+ * serial number is never exported.
+ *
  * Firmware 0.11.5: click runs add closer_profile / closer_max_ms / closer_duty_pct (the limits checked before the run),
  * every session failsafe (ERR;cmd=FAILSAFE reason that ended it, "" otherwise), both after the older keys.
  *
@@ -123,7 +127,31 @@
     // the keys above keep their order)
     if (s.mode !== "sensor" && s.closer) out.push(["closer_profile", s.closer.profile || ""], ["closer_max_ms", s.closer.maxMs ?? ""], ["closer_duty_pct", s.closer.dutyPct ?? ""]);
     out.push(["failsafe", session.failsafe || ""]);
+    append(out, dutInfoMeta(session.dutInfo));
     return out;
+  }
+
+  // 기기 정보 (firmware 0.11.9 DUTINFO, lib/devinfo.js): the fields as shown when the run started, auto-filled from the
+  // DUT's descriptors or typed by the user (dut_info_source says which), appended after every older key. The raw
+  // descriptors are in the JSON only (dutInfo.raw); the serial number is never exported.
+  function dutInfoMeta(info) {
+    const f = (info && info.fields) || {};
+    const src = (info && info.source) || {};
+    const a = info && info.auto;
+    const srcText = Object.keys(f)
+      .map((k) => `${k}=${src[k] || "none"}`)
+      .join(" ");
+    return [
+      ["dut_manufacturer", f.manufacturer || ""],
+      ["dut_product", f.product || ""],
+      ["dut_vid_pid", f.vidPid || ""],
+      ["dut_bcd_device", f.bcdDevice || ""],
+      ["dut_declared_poll", f.declaredPoll || ""],
+      ["dut_usb_speed", f.speed || ""],
+      ["dut_info_source", info ? srcText : "none (firmware < 0.11.9 or no DUT information)"],
+      ["dut_info_complete", a ? (a.complete ? "yes" : "no (lines missing)") : ""],
+      ["dut_interfaces", a ? a.interfaces.map((x) => `if${x.if}: ${x.text || "-"}`).join(" | ") : ""],
+    ];
   }
 
   // ------------------------------------------------------------ measurement mode, wireless, slide start
@@ -238,6 +266,16 @@
     if ((session.settings || {}).mode !== "sensor") return null;
     const kind = (seriesOf(session).e2e || []).length > 0 ? "end_to_end" : "motion_after_detect";
     return { kind, series: HEADLINE[kind].series, label: HEADLINE[kind].label, note: HEADLINE[kind].note };
+  }
+  // which slide-start rows the run has (0.11.8, J21), for the end-to-end card: "contact" (at least one row with the
+  // contact signal), "ambiguous" (rows, none with the contact, some with an uncertain signal: no end-to-end value)
+  // or "none" (no row with a contact or an uncertain signal: firmware < 0.11.8, or slide=none on every row)
+  function slideStatus(session) {
+    const rows = ((session && session.samples) || []).filter((x) => x.slide);
+    const contact = rows.filter((x) => x.slide === "contact").length;
+    const ambiguous = rows.filter((x) => x.slide === "ambiguous").length;
+    const kind = contact ? "contact" : ambiguous ? "ambiguous" : "none";
+    return { kind, rows: rows.length, contact, ambiguous };
   }
   // the split of the end-to-end latency on the same rows: sensor side (slide start -> MOTION = wake) + MCU / USB side
   // (MOTION -> report = latency); rows with both valid (flag 0, latency, e2e and wake measured), as the wake series
@@ -538,6 +576,7 @@
         settings: session.settings || {},
         board: session.board || {},
         dut: session.dut || {},
+        dutInfo: session.dutInfo || null,
         stim: session.stim || null,
         headline: sensorHeadline(session),
         ab: ab ? { verdict: ab.verdict, text: ab.text, reason: ab.reason || "", m: ab.m, alphaPerTest: ab.alphaPerTest, minPairs: ab.minPairs, methods: Object.fromEntries(Object.entries(ab.series).map(([k, t]) => [k, { method: t.method, pairs: t.pairs }])) } : null,
@@ -560,5 +599,5 @@
     return `itlubs-h743_${mode}${isContinuous(session) ? "_continuous" : ""}_${slug}_${stamp}${session.mock ? "_virtual" : ""}.${ext}`;
   }
 
-  return { COLUMNS, HEADLINE, sensorHeadline, sensorBreakdown, isContinuous, warmupRows, rowCounts, gapCheck, toCsv, toJson, seriesOf, effPolling, filename, metadata, abResult, abRows, abGroups, isAb, AB_VERDICT_TEXT, AB_REASON_TEXT };
+  return { COLUMNS, HEADLINE, sensorHeadline, sensorBreakdown, slideStatus, isContinuous, warmupRows, rowCounts, gapCheck, toCsv, toJson, seriesOf, effPolling, filename, metadata, abResult, abRows, abGroups, isAb, AB_VERDICT_TEXT, AB_REASON_TEXT };
 });

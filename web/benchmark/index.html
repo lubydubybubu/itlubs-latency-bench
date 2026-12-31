@@ -94,6 +94,25 @@
         <input id="deviceName" maxlength="80" placeholder="예: 제조사 모델명 (유선)" autocomplete="off" aria-describedby="deviceNameHint">
         <small class="field-hint" id="deviceNameHint"></small>
       </div>
+      <fieldset class="devinfo" id="devInfoBox">
+        <legend>기기 정보 <small>(보드가 DUT 디스크립터에서 자동으로 채움, 고칠 수 있음, CSV·JSON에 기록)</small></legend>
+        <div class="grid">
+          <div class="field"><label for="devManufacturer">제조사</label>
+            <input id="devManufacturer" maxlength="80" autocomplete="off" placeholder="직접 입력 (보드가 읽지 않음)"></div>
+          <div class="field"><label for="devProduct">제품명 <small>(iProduct 문자열)</small></label>
+            <input id="devProduct" maxlength="80" autocomplete="off"></div>
+          <div class="field"><label for="devVidPid">VID:PID</label>
+            <input id="devVidPid" maxlength="20" autocomplete="off"></div>
+          <div class="field"><label for="devBcdDevice">펌웨어 버전 <small>(bcdDevice, 추정)</small></label>
+            <input id="devBcdDevice" maxlength="40" autocomplete="off"></div>
+          <div class="field"><label for="devDeclaredPoll">선언 폴링 <small>(bInterval)</small></label>
+            <input id="devDeclaredPoll" maxlength="40" autocomplete="off"></div>
+          <div class="field"><label for="devSpeed">USB 속도</label>
+            <input id="devSpeed" maxlength="20" autocomplete="off"></div>
+        </div>
+        <p class="hint" id="devInfoNote">보드에 DUT가 연결되면 채워집니다 (펌웨어 0.11.9 이상). 보드는 열거 때 이미 읽은 디스크립터만 보내며 기기에 추가 요청을 하지 않습니다.</p>
+        <button type="button" class="link" id="devInfoReload">기기 정보 다시 받기</button>
+      </fieldset>
       <div class="field wide">
         <label for="deviceSettings">기기 설정 <small>(선택, CSV·JSON에 기록)</small></label>
         <input id="deviceSettings" maxlength="200" placeholder="예: 무선 2.4G, 폴링 1000 Hz, DPI 1600, 경기 모드 켬, 모션 싱크 끔, 디바운스 2 ms, LOD 1 mm" autocomplete="off" aria-describedby="deviceSettingsHint">
@@ -316,6 +335,7 @@
   <script src="lib/abtest.js"></script>
   <script src="lib/motion.js"></script>
   <script src="lib/motion-plot.js"></script>
+  <script src="lib/devinfo.js"></script>
   <script src="lib/export.js"></script>
   <script src="lib/upload.js"></script>
   <script src="lib/mock-board.js"></script>

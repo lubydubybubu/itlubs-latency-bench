@@ -1692,6 +1692,78 @@ static void enum_profiles(void)
     printf("enum: WIN (Windows 10/11 sequence, gaps >= 1 ms) and MIN (0.11.3) request sequences, STALL/timeout tolerance\n");
 }
 
+/* DUTINFO capture (0.11.9): usbh_desc() keeps what the enumeration read, and the request
+ * sequence stays exactly the one the enum group checks (no request is added for it; the
+ * manufacturer string, index 1 here, is never asked for) */
+static void devinfo_capture(void)
+{
+    step_us = 100;
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[2] = 0x10, dev_desc[7] = 8, dev_desc[12] = 0x23, dev_desc[13] = 0x01;
+    dev_desc[14] = 1, dev_desc[15] = 2, dev_desc[16] = 3;
+    enum_run(USBH_ENUM_WIN, 0, 1);
+    const struct usbh_desc *ds = usbh_desc();
+    CHECK(usbh_info()->state == USBH_RUN, "devinfo win: state %d", usbh_info()->state);
+    CHECK(ds->dev_ok && !memcmp(ds->dev, dev_desc, 18), "devinfo win: device descriptor");
+    CHECK(ds->cfg_len == cfg_len && ds->cfg_total == cfg_len && !memcmp(ds->cfg, cfg_desc, cfg_len),
+          "devinfo win: configuration descriptor %u/%u", ds->cfg_len, cfg_len);
+    CHECK(ds->product_ok && ds->product_len == 6 && !memcmp(ds->product, "D" "\0" "U" "\0" "T" "\0", 6),
+          "devinfo win: product %u", ds->product_len);
+    CHECK(ds->serial_ok && ds->serial_len == 6, "devinfo win: serial");
+    CHECK(ds->langid == 0x0409, "devinfo win: langid %04x", ds->langid);
+    CHECK(ds->rdesc_len[0] == sizeof rd_mouse && !memcmp(ds->rdesc[0], rd_mouse, sizeof rd_mouse),
+          "devinfo win: report descriptor %u", ds->rdesc_len[0]);
+    expect_log("devinfo win: same requests as without DUTINFO",
+               DEV_WIN_FS STRINGS_WIN "00 09 0001 0000 0000|21 0a 0000 0000 0000|81 06 2200 0000 0072|");
+    CHECK(!strstr(elog, "80 06 0301"), "devinfo win: manufacturer string requested: %s", elog);
+    n_ok++;
+
+    /* detach: nothing of the old device is left */
+    HAL_HCD_Disconnect_Callback(&hhcd);
+    usbh_poll(ms_to_ticks((uint32_t)now_ms + 10));
+    CHECK(!ds->dev_ok && !ds->product_ok && !ds->cfg_len && !ds->rdesc_len[0], "devinfo: cleared at detach");
+    n_ok++;
+
+    /* MIN reads no strings: product/serial not ok, descriptors still kept */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[15] = 2, dev_desc[16] = 3;
+    enum_run(USBH_ENUM_MIN, 0, 1);
+    CHECK(usbh_info()->state == USBH_RUN, "devinfo min: state");
+    CHECK(ds->dev_ok && !ds->product_ok && !ds->serial_ok && !ds->langid, "devinfo min: no strings");
+    CHECK(ds->rdesc_len[0] == sizeof rd_mouse, "devinfo min: report descriptor");
+    n_ok++;
+
+    /* iProduct and iSerialNumber share one string index: that string is the serial number,
+     * never kept as the product (PR #43 review) */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[2] = 0x10, dev_desc[15] = 3, dev_desc[16] = 3;
+    enum_run(USBH_ENUM_WIN, 0, 1);
+    CHECK(usbh_info()->state == USBH_RUN, "devinfo same index: state");
+    CHECK(!ds->product_ok && !ds->product_len && ds->serial_ok && ds->serial_len == 6,
+          "devinfo same index: product %d/%u, serial %d", ds->product_ok, ds->product_len, ds->serial_ok);
+    n_ok++;
+
+    /* every optional request STALLs: strings not ok, the rest kept */
+    reset_all();
+    ndif = 1;
+    difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+    dev_desc[15] = 2, dev_desc[16] = 3;
+    stall_opt = 1;
+    enum_run(USBH_ENUM_WIN, 0, 1);
+    CHECK(usbh_info()->state == USBH_RUN && ds->dev_ok && !ds->product_ok && !ds->serial_ok,
+          "devinfo stall: strings not ok");
+    n_ok++;
+    usbh_set_enum(USBH_ENUM_WIN, 0);
+    step_us = 1000;
+    printf("devinfo: descriptors kept from the enumeration itself (no extra request, no manufacturer string), cleared at detach\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *g = argc > 1 ? argv[1] : "all";
@@ -1708,6 +1780,7 @@ int main(int argc, char **argv)
     if (all || !strcmp(g, "zlp")) zlp();
     if (all || !strcmp(g, "stall")) stall();
     if (all || !strcmp(g, "enum")) enum_profiles();
+    if (all || !strcmp(g, "devinfo")) devinfo_capture();
     printf("test_usbh: %d cases passed (%s)\n", n_ok, g);
     return 0;
 }

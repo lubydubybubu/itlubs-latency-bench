@@ -334,3 +334,23 @@ test("wireless DUT: 실 폴링레이트 without any comparison to the advertised
   assert.equal(j.stats.latency.effPolling.over, false);
   assert.equal(j.stats.latency.effPolling.maxHz, null);
 });
+
+test("slideStatus: the end-to-end card only with contact or uncertain rows (slide=none everywhere: no card)", () => {
+  const s = sensorSession();
+  assert.deepEqual(X.slideStatus(s), { kind: "contact", rows: 60, contact: 60, ambiguous: 0 });
+  const with_ = (mut) => {
+    const o = sensorSession();
+    o.samples = o.samples.map(mut);
+    return X.slideStatus(o);
+  };
+  // firmware < 0.11.8 (no fields) and 0.11.8 without J21 (slide=none on every row): no card
+  assert.equal(with_((x) => ({ ...x, slide: "" })).kind, "none");
+  assert.deepEqual(with_((x) => ({ ...x, slide: "none" })), { kind: "none", rows: 60, contact: 0, ambiguous: 0 });
+  // rows, every one uncertain: the card with the "all uncertain" message
+  assert.deepEqual(with_((x) => ({ ...x, slide: "ambiguous" })), { kind: "ambiguous", rows: 60, contact: 0, ambiguous: 60 });
+  // a mix of none and ambiguous is still "ambiguous"; one contact row makes it "contact"
+  assert.equal(with_((x, i) => ({ ...x, slide: i % 2 ? "none" : "ambiguous" })).kind, "ambiguous");
+  assert.equal(with_((x, i) => ({ ...x, slide: i ? "ambiguous" : "contact" })).kind, "contact");
+  assert.equal(X.slideStatus(clickSession()).kind, "none");
+  assert.equal(X.slideStatus(null).kind, "none");
+});

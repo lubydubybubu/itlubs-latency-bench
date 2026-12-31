@@ -150,7 +150,9 @@ test("export: closer limits and the fail-safe reason are added after the existin
     polling: null,
   };
   const keys = X.metadata(session).map(([k]) => k);
-  assert.deepEqual(keys.slice(-4), ["closer_profile", "closer_max_ms", "closer_duty_pct", "failsafe"]);
+  // 0.11.9 기기 정보 keys (dut_manufacturer ... dut_interfaces, 9 of them) come after these
+  assert.deepEqual(keys.slice(-13, -9), ["closer_profile", "closer_max_ms", "closer_duty_pct", "failsafe"]);
+  assert.equal(keys.at(-9), "dut_manufacturer");
   assert.ok(keys.indexOf("closer_offset_note") < keys.indexOf("closer_profile"));
   const meta = JSON.parse(X.toJson(session)).meta;
   assert.equal(meta.closer_profile, "hall");

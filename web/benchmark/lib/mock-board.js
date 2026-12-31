@@ -20,6 +20,7 @@
  *     clamp, one-shot arming, STOP disarm and busy rule; the same splitmix64 / xorshift64* draws in the same order,
  *     so a seed replays the firmware's schedule. RES lines get ;stim=;blk=;iv_us=;hold_us=;phase_us=;dt_us=, RUN and
  *     DONE the stim / seed fields. Older fw: ERR;cmd=STIM;reason=unknown and no suffixes.
+ *   DUTINFO (fw 0.11.9+) -> DUTDESC / DUTRAW... / DUTINFO;state=done (also sent after attachDut) | ERR;cmd=DUTINFO;reason=args|nodut|busy
  *   DUTPOLL FRAME|BINTERVAL, RPTLOG ON|OFF, EMOUT, CLOSE, OPEN, PULSE, STOP -> STOPPED, unknown -> ERR;cmd=X;reason=unknown
  *   Closer limits and fail-safe stops (fw 0.11.5+, src/ctl.c, hardware/README.md 4.1):
  *     CLOSERLIM [SWITCH|HALL|<max_ms> <duty_pct>] -> CLOSERLIM;profile=;max_ms=;duty_pct=  | ERR;cmd=CLOSERLIM;reason=args|busy
@@ -262,7 +263,7 @@
     constructor(opts = {}) {
       const preset = PRESETS[opts.preset] || {};
       this.o = {
-        fw: "0.11.8",
+        fw: "0.11.9",
         reset: "por", // STATE reset= (0.11.5+)
         linkFailsafe: true, // 0.11.5+: detach() while a run or closure is active = DTR drop -> FAILSAFE port
         seed: 1,
@@ -274,9 +275,11 @@
         dutPeriodUs: 1000, // report period polled for (svc / hb)
         dutHb: 1, // transactions per service interval (high-bandwidth: 2 or 3); "unsupported" also allowed
         dutMps: 8,
+        dutProduct: "Virtual Mouse", // fw 0.11.9+ DUTDESC product string (iProduct); "" = the device has none
+        dutBcd: "0105", // DUTDESC bcd_dev (4 hex digits)
         detect: false, // benchmark-detecting DUT (see DETECT_RUN)
         motionSync: false, // sensor runs: MOTION edge phase-locked to the report (see the header)
-        slide: true, // fw 0.11.8+: the jig's slide-start contact is wired to J21 (EV;src=slide, RES slide fields); false = slide=none
+        slide: true, // fw 0.11.8+: the jig's slide-start contact is wired to J21 (EV;src=slide, RES slide fields); false = slide=none; "ambiguous" = slide=ambiguous on every row (contact signal uncertain)
         flagRate: 0.04, // share of windows that time out (flag 2)
         replyDelayMs: {}, // tests: { CLICKCH: 800 } delivers lines with that tag late (already sent, STOP cannot recall them)
         dropReplies: [], // tests: ["RUN"] loses lines with that tag on the way (the board still does the work)
@@ -561,6 +564,7 @@
       this.at(this.sched.now() + 200, () => {
         this.emit(`DUT;state=configured;vid=${this.o.dutVid};pid=${this.o.dutPid};speed=${this.o.dutSpeed};ifaces=${this.o.dutComposite ? 2 : 1};poll=${this.dutPoll}`);
         for (const l of this.dutifs()) this.emit(l);
+        if (this.fwPatch() >= 9) for (const l of this.devinfoLines()) this.emit(l);
       });
     }
     detachDut() {
@@ -647,6 +651,36 @@
       const bi = this.o.dutSpeed === "high" ? 4 : 1;
       return `DUTIF;if=${n};ep=0x8${n + 1};mps=8;mult=0;binterval=${bi};period_us=1000;svc_us=1000;hb=1;proto=report;polled=1;xy=0;buttons=0;keys=1;ids=0`;
     }
+    // DUTINFO lines (fw 0.11.9+, src/devinfo.c): DUTDESC, raw device / configuration / report descriptors, done.
+    // The descriptors are synthetic but well-formed: a 5-button mouse with 16-bit X/Y, a wheel and a vendor-defined
+    // collection (plus a boot keyboard interface for a composite DUT).
+    devinfoLines() {
+      const hex = (a) => a.map((b) => b.toString(16).padStart(2, "0")).join("");
+      const le16 = (h) => [parseInt(h.slice(2), 16), parseInt(h.slice(0, 2), 16)];
+      const prod = [];
+      for (const ch of this.o.dutProduct) prod.push(ch.charCodeAt(0) & 255, ch.charCodeAt(0) >> 8);
+      const hs = this.o.dutSpeed === "high";
+      const dev = [18, 1, 0x00, 0x02, 0, 0, 0, 64].concat(le16(this.o.dutVid), le16(this.o.dutPid), le16(this.o.dutBcd), [1, this.o.dutProduct ? 2 : 0, 0, 1]);
+      const mouse = [0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xc0, 0xc0, 0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x08, 0x09, 0x01, 0xb1, 0x02, 0xc0];
+      const kbd = [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0];
+      const ifs = [{ n: this.mouseIf(), rd: mouse, bi: this.o.dutBinterval, mps: this.o.dutMps }];
+      if (this.o.dutComposite) ifs.push({ n: this.mouseIf() ? 0 : 1, rd: kbd, bi: hs ? 4 : 1, mps: 8 });
+      ifs.sort((a, b) => a.n - b.n);
+      let cfg = [];
+      for (const f of ifs) cfg = cfg.concat([9, 4, f.n, 0, 1, 3, 0, 0, 0], [9, 0x21, 0x11, 0x01, 0, 1, 0x22, f.rd.length, 0], [7, 5, 0x81 + f.n, 3, f.mps & 255, f.mps >> 8, f.bi]);
+      cfg = [9, 2, (cfg.length + 9) & 255, (cfg.length + 9) >> 8, ifs.length, 1, 0, 0xa0, 50].concat(cfg);
+      const lines = [
+        `DUTDESC;vid=${this.o.dutVid};pid=${this.o.dutPid};bcd_usb=0200;bcd_dev=${this.o.dutBcd};class=0;subclass=0;protocol=0;mps0=64;ncfg=1;i_mfr=1;i_product=${this.o.dutProduct ? 2 : 0};i_serial=0;speed=${this.o.dutSpeed};cfg_attr=160;max_power=50;cfg_total=${cfg.length};langid=0409;product=${this.o.dutProduct ? hex(prod) : "none"};serial=none`,
+        `DUTRAW;kind=dev;len=18;off=0;hex=${hex(dev)}`,
+      ];
+      const chunks = (head, a) => {
+        for (let off = 0; off < a.length; off += 128) lines.push(`${head};off=${off};hex=${hex(a.slice(off, off + 128))}`);
+      };
+      chunks(`DUTRAW;kind=cfg;len=${cfg.length};total=${cfg.length}`, cfg);
+      for (const f of ifs) chunks(`DUTRAW;kind=rdesc;if=${f.n};len=${f.rd.length};adv=${f.rd.length}`, f.rd);
+      lines.push(`DUTINFO;state=done;lines=${lines.length}`);
+      return lines;
+    }
     // DUTIF lines in interface order
     dutifs() {
       if (!this.o.dutComposite) return [this.dutif()];
@@ -727,6 +761,13 @@
       if (cmd === "POLLRATE" && this.hasPollrate()) {
         if (this.mc && a1 !== "OFF") return this.emit("ERR;cmd=POLLRATE;reason=busy");
         return this.pollrate(a1, a2);
+      }
+      if (cmd === "DUTINFO" && this.fwPatch() >= 9) {
+        if (a1) return this.emit("ERR;cmd=DUTINFO;reason=args");
+        if (!this.dutReady()) return this.emit("ERR;cmd=DUTINFO;reason=nodut");
+        if (this.run || this.mc || this.pr) return this.emit("ERR;cmd=DUTINFO;reason=busy");
+        for (const l of this.devinfoLines()) this.emit(l);
+        return;
       }
       if (cmd === "RPTLOG") {
         this.rptLog = a1 === "ON";
@@ -1169,8 +1210,9 @@
         const slideRel = Math.max(0, mechUs - wakeUs); // drive start -> slide start
         const motionUs = cmdUs + driveUs + mechUs;
         const slideAt = cmdUs + driveUs + slideRel;
-        const slideOn = this.fwPatch() >= 8 && this.o.slide;
-        const slideTail = (ok) => (this.fwPatch() < 8 ? "" : slideOn ? `;slide=contact;slide_us=${f3(slideRel)};e2e_us=${ok ? f3(motionUs + lat - slideAt) : "-1.000"};wake_us=${f3(motionUs - slideAt)}` : ";slide=none;slide_us=-1.000;e2e_us=-1.000;wake_us=-1.000");
+        const slideAmb = this.o.slide === "ambiguous";
+        const slideOn = this.fwPatch() >= 8 && this.o.slide && !slideAmb;
+        const slideTail = (ok) => (this.fwPatch() < 8 ? "" : slideAmb ? ";slide=ambiguous;slide_us=-1.000;e2e_us=-1.000;wake_us=-1.000" : slideOn ? `;slide=contact;slide_us=${f3(slideRel)};e2e_us=${ok ? f3(motionUs + lat - slideAt) : "-1.000"};wake_us=${f3(motionUs - slideAt)}` : ";slide=none;slide_us=-1.000;e2e_us=-1.000;wake_us=-1.000");
         if (slideOn) {
           this.at(this.boot + slideAt / 1000, () => this.run === r && this.emit(`EV;src=slide;node=open;t_us=${f3(slideAt)}`));
           // back on the home stop a few ms after the pulse

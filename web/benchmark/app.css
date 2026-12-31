@@ -116,6 +116,9 @@ button.link { border: none; background: none; color: var(--accent); padding: 4px
 .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .field label { font-size: 13px; color: var(--muted); }
 .field.wide { max-width: 460px; margin-bottom: 12px; }
+.devinfo { border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px 10px; margin: 0 0 12px; }
+.devinfo legend { font-weight: 600; padding: 0 4px; }
+.devinfo input[data-source="auto"] { background: var(--accent-soft); }
 .field-hint { color: var(--danger); font-size: 12px; min-height: 1em; }
 input, select { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); min-width: 0; }
 input[aria-invalid="true"] { border-color: var(--danger); }

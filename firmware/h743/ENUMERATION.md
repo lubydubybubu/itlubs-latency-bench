@@ -79,7 +79,7 @@ DUTENUM;mode=<win|min>;reqs=<제어 전송 수>;stalls=<STALL 수>;fails=<시간
 
 - **MS OS 디스크립터가 유효할 때**: Windows는 0xEE가 "MSFT100"이면 벤더 요청으로 확장 구성 디스크립터와 Container ID를 읽습니다[1]. 이 펌웨어는 읽지 않습니다(마우스·키보드는 대부분 0xEE에서 STALL).
 - **Device qualifier**: [1]에 따르면 Windows는 "USB 1.1 허브에 연결된 FS 장치이고 bcdUSB ≥ 0x0200"일 때만 묻습니다. 보드의 포트는 HS 루트 포트라 Windows도 묻지 않을 상황이므로 보내지 않습니다. xHCI 시대의 Windows 10/11이 다르게 한다면 분석기 캡처로 확인 뒤 추가합니다.
-- **iManufacturer**: [1]의 순서에 없어서 읽지 않습니다.
+- **iManufacturer**: [1]의 순서에 없어서 읽지 않습니다. 0.11.9의 DUT 정보(`DUTINFO`, `devinfo.h`)도 그래서 제조사 문자열이 없고, 이미 읽은 디스크립터의 복사본만 보냅니다(요청을 늘리지 않음, `test_usbh devinfo`).
 - **0xEE 기억**: Windows는 레지스트리에 영구히 기억합니다. 보드는 부팅 뒤 RAM에만(최대 8개) 기억하고 `ENUM`이 지웁니다. 처음 보는 PC에 꽂은 것과 같습니다.
 - **잠금 LED 값**: PC의 실제 NumLock 상태를 알 수 없어 `ENUM WIN <leds>`로 정합니다(기본 0 = 모두 꺼짐). Num/Caps/Scroll 비트만 정하고 나머지 비트는 0입니다.
 - **전원 관리**: Windows의 selective suspend, `SET_FEATURE(DEVICE_REMOTE_WAKEUP)`는 하지 않습니다(측정 중 서스펜드는 측정을 망침).
