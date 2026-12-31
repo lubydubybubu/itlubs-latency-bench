@@ -1,0 +1,26 @@
+# Shared test vectors for the DUT string rule (firmware/h743/include/strnorm.h, web/benchmark/lib/devinfo.js).
+# Read by firmware/h743/test/test_strnorm.c and web/benchmark/test/devinfo.test.mjs; the web side feeds them as
+# firmware 0.11.9 DUTDESC fields (product=<hex>;serial=<hex>), the firmware side through strnorm / usbh.
+# web/benchmark/test/vectors/dut-strings.tsv is a byte-for-byte copy (the web test fails when they differ).
+# Columns (tab separated): name, product UTF-16LE hex, serial UTF-16LE hex (none = no serial), withheld (1 = product=none),
+# shown product as UTF-16LE hex after the rule (- when withheld, empty = no characters), note.
+astra_76_trailing_space	53004e00370032003800310039002000	53004e0037003200380031003900	1	-	product "SN72819 " (trailing space, other index), serial "SN72819": the itlubs-web #76 case
+leading_space	200053004e0037003200380031003900	53004e0037003200380031003900	1	-	product " SN72819"
+trailing_nul	53004e00370032003800310039000000	53004e0037003200380031003900	1	-	product "SN72819" + NUL
+inner_nul	53004e00370000003200380031003900	53004e0037003200380031003900	1	-	NUL inside the product
+control_chars	53004e003700010032003800310039000a00	53004e0037003200380031003900	1	-	U+0001 inside, LF at the end
+c1_control	850053004e0037003200380031003900	53004e0037003200380031003900	1	-	U+0085 (C1 control) in front
+case	73006e0037003200380031003900	53004e0037003200380031003900	1	-	lower case
+contains	4d006f00750073006500200053004e00370032003800310039002000500072006f00	53004e0037003200380031003900	1	-	the product contains the serial
+contains_case_spaces	520065006300650069007600650072002000200073006e0037003200380031003900	53004e0037003200380031003900	1	-	contains it, other case, two spaces
+same_text_other_index	470061006d0069006e00670020004d006f00750073006500	470061006d0069006e00670020004d006f00750073006500	1	-	iProduct and iSerialNumber differ, same text
+serial_spaces_collapsed	73006e00200037003200380020002000200031003900	53004e002000370032003800200031003900	1	-	runs of spaces count as one
+short_serial_equal	6100620031002000	410042003100	1	-	a 3-character serial still hides an equal product
+short_serial_contained	4c0041004200310020004d006f00750073006500	410042003100	0	4c0041004200310020004d006f00750073006500	a 3-character serial does not hide a product that only contains it
+different	470061006d0069006e006700200020004d006f007500730065002000	53004e0037003200380031003900	0	470061006d0069006e00670020004d006f00750073006500	another product: shown, normalized
+unicode_spaces	0030470061006d0069006e006700a000a0004d006f007500730065000900	none	0	470061006d0069006e00670020004d006f00750073006500	ideographic / no-break spaces, tab; no serial
+korean	34bb20c12000c8b9b0c6a4c2	none	0	34bb20c12000c8b9b0c6a4c2	Korean product, no serial
+empty_serial	4d006f00750073006500	20002000	0	4d006f00750073006500	a serial that is empty after the rule hides nothing
+serial_only_controls	4d006f00750073006500	00000000	0	4d006f00750073006500	a serial of NULs hides nothing
+product_only_spaces	200020002000	53004e0037003200380031003900	0	empty	a product of spaces is empty, not the serial
+serial_in_word	580053004e00370032003800310039005900	53004e0037003200380031003900	1	-	contained inside a word

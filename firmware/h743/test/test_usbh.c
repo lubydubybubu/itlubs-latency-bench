@@ -191,6 +191,9 @@ static uint64_t setup_t[64]; /* ticks of each SETUP */
 static int nsetup;
 static uint64_t poll_now;    /* ticks of the usbh_poll call in progress */
 static int stall_opt;        /* STALL every optional request (strings, BOS, 0xEE, SET_IDLE, SET_REPORT, LED OUT) */
+/* per-index string descriptor replies (devinfo, 0.11.11): NULL = the default "DUT" */
+static const uint8_t *str_ix[256];
+static uint16_t str_ix_len[256];
 static int stall_bos_full;   /* BOS header answers, the full BOS STALLs */
 static int hang_ee;          /* the 0xEE request never answers (timeout) */
 static int msos_ok;          /* answer 0xEE with a MSFT100 descriptor */
@@ -532,6 +535,8 @@ static void dev_control(uint8_t ch, uint8_t dir, uint8_t token, uint8_t *buf, ui
         else if (stall_opt) c->urb_state = URB_STALL;
         else if (rt == 0x80 && req == 6 && val == 0x03EE && msos_ok) reply(c, msos, 18);
         else if (rt == 0x80 && req == 6 && val == 0x0300) reply(c, lang, 4);
+        else if (rt == 0x80 && req == 6 && (val >> 8) == 3 && val != 0x03EE && idx == 0x0409 && str_ix[val & 0xFFu])
+            reply(c, str_ix[val & 0xFFu], str_ix_len[val & 0xFFu]);
         else if (rt == 0x80 && req == 6 && (val >> 8) == 3 && val != 0x03EE && idx == 0x0409) reply(c, str, 8);
         else if (rt == 0x80 && req == 6 && val == 0x0F00 && !(stall_bos_full && len > 5)) reply(c, bos, 12);
         else c->urb_state = URB_STALL;
@@ -659,6 +664,8 @@ static void reset_all(void)
     elog[0] = 0;
     nsetup = 0;
     stall_opt = stall_bos_full = hang_ee = msos_ok = 0;
+    memset(str_ix, 0, sizeof str_ix);
+    memset(str_ix_len, 0, sizeof str_ix_len);
     led_n = 0;
     memset(led_data, 0xAA, sizeof led_data);
     led_nak = nintout = dev64_err8 = stall_probe = rd_stall_over = rd_short = 0;
@@ -1703,6 +1710,8 @@ static void devinfo_capture(void)
     difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
     dev_desc[2] = 0x10, dev_desc[7] = 8, dev_desc[12] = 0x23, dev_desc[13] = 0x01;
     dev_desc[14] = 1, dev_desc[15] = 2, dev_desc[16] = 3;
+    static const uint8_t ser_s1[12] = {12, 3, 'S', 0, '1', 0, '2', 0, '3', 0, '4', 0};
+    str_ix[3] = ser_s1, str_ix_len[3] = 12; /* another serial: the product "DUT" is kept */
     enum_run(USBH_ENUM_WIN, 0, 1);
     const struct usbh_desc *ds = usbh_desc();
     CHECK(usbh_info()->state == USBH_RUN, "devinfo win: state %d", usbh_info()->state);
@@ -1711,9 +1720,8 @@ static void devinfo_capture(void)
           "devinfo win: configuration descriptor %u/%u", ds->cfg_len, cfg_len);
     CHECK(ds->product_ok && ds->product_len == 6 && !memcmp(ds->product, "D" "\0" "U" "\0" "T" "\0", 6),
           "devinfo win: product %u", ds->product_len);
-    /* 0.11.10: the serial number is not kept, only its length and hash (every string here is "DUT") */
-    CHECK(ds->serial_ok && ds->serial_len == 6 && ds->serial_hash == usbh_str_hash((const uint8_t *)"D\0U\0T\0", 6),
-          "devinfo win: serial");
+    /* 0.11.10: the serial number is not kept, only that it was read (and its length) */
+    CHECK(ds->serial_ok && ds->serial_len == 10 && !ds->product_is_serial, "devinfo win: serial");
     CHECK(ds->langid == 0x0409, "devinfo win: langid %04x", ds->langid);
     CHECK(ds->rdesc_len[0] == sizeof rd_mouse && !memcmp(ds->rdesc[0], rd_mouse, sizeof rd_mouse),
           "devinfo win: report descriptor %u", ds->rdesc_len[0]);
@@ -1757,6 +1765,32 @@ static void devinfo_capture(void)
         CHECK(!found, "devinfo same index: the serial text is kept");
     }
     n_ok++;
+
+    /* other indexes, the product "SN72819 " (trailing space) and the serial "SN72819" (itlubs-web #76):
+     * the strnorm.h rule hides the product whichever string is read first; a different product stays.
+     * The serial is held only while the string requests run (wiped after, nowhere in usbh_desc) */
+    {
+        static const uint8_t prod_sp[18] = {18, 3, 'S', 0, 'N', 0, '7', 0, '2', 0, '8', 0, '1', 0, '9', 0, ' ', 0};
+        static const uint8_t ser[16] = {16, 3, 'S', 0, 'N', 0, '7', 0, '2', 0, '8', 0, '1', 0, '9', 0};
+        static const uint8_t prod_ok[12] = {12, 3, 'M', 0, 'o', 0, 'u', 0, 's', 0, 'e', 0};
+        for (int k = 0; k < 2; k++) {
+            reset_all();
+            ndif = 1;
+            difs[0] = (struct dif){1, 2, rd_mouse, sizeof rd_mouse, 0, 0, 0};
+            dev_desc[2] = 0x10, dev_desc[15] = 2, dev_desc[16] = 3;
+            str_ix[2] = k ? prod_ok : prod_sp, str_ix_len[2] = k ? 12 : 18;
+            str_ix[3] = ser, str_ix_len[3] = 16;
+            enum_run(USBH_ENUM_WIN, 0, 1);
+            CHECK(usbh_info()->state == USBH_RUN && ds->product_ok && ds->serial_ok, "devinfo #76: state");
+            CHECK(ds->product_is_serial == !k, "devinfo #76 %d: product_is_serial %d", k, ds->product_is_serial);
+            const uint8_t *b = (const uint8_t *)ds;
+            int found = 0;
+            for (size_t i = 0; i + 14 <= sizeof *ds; i++) found |= !memcmp(b + i, ser + 2, 14);
+            CHECK(!found, "devinfo #76 %d: the serial text is kept", k);
+            CHECK(k ? ds->product_len == 10 : !ds->product_len, "devinfo #76 %d: product %u", k, ds->product_len);
+            n_ok++;
+        }
+    }
 
     /* every optional request STALLs: strings not ok, the rest kept */
     reset_all();

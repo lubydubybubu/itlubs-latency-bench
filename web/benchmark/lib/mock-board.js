@@ -20,7 +20,7 @@
  *     clamp, one-shot arming, STOP disarm and busy rule; the same splitmix64 / xorshift64* draws in the same order,
  *     so a seed replays the firmware's schedule. RES lines get ;stim=;blk=;iv_us=;hold_us=;phase_us=;dt_us=, RUN and
  *     DONE the stim / seed fields. Older fw: ERR;cmd=STIM;reason=unknown and no suffixes.
- *   DUTINFO (fw 0.11.9+; 0.11.10: serial=present|none) -> DUTDESC / DUTRAW... / DUTINFO;state=done (also sent after attachDut) | ERR;cmd=DUTINFO;reason=args|nodut|busy
+ *   DUTINFO (fw 0.11.9+; 0.11.10: serial=present|none; 0.11.11: no product that repeats the serial) -> DUTDESC / DUTRAW... / DUTINFO;state=done (also sent after attachDut) | ERR;cmd=DUTINFO;reason=args|nodut|busy
  *   DUTPOLL FRAME|BINTERVAL, RPTLOG ON|OFF, EMOUT, CLOSE, OPEN, PULSE, STOP -> STOPPED, unknown -> ERR;cmd=X;reason=unknown
  *   Closer limits and fail-safe stops (fw 0.11.5+, src/ctl.c, hardware/README.md 4.1):
  *     CLOSERLIM [SWITCH|HALL|<max_ms> <duty_pct>] -> CLOSERLIM;profile=;max_ms=;duty_pct=  | ERR;cmd=CLOSERLIM;reason=args|busy
@@ -263,7 +263,7 @@
     constructor(opts = {}) {
       const preset = PRESETS[opts.preset] || {};
       this.o = {
-        fw: "0.11.10",
+        fw: "0.11.11",
         reset: "por", // STATE reset= (0.11.5+)
         linkFailsafe: true, // 0.11.5+: detach() while a run or closure is active = DTR drop -> FAILSAFE port
         seed: 1,
@@ -671,7 +671,11 @@
       const iSer = ser ? 3 : 0;
       const iProd = this.o.dutProductIsSerial && ser ? 3 : prodText ? 2 : 0;
       const serField = !ser ? "none" : this.fwPatch() >= 10 ? "present" : hex(u16(ser));
-      const prodField = !prodText || (this.fwPatch() >= 10 && this.o.dutProductIsSerial && ser) ? "none" : hex(prod);
+      // 0.11.10: a product read from the serial's index is not sent; 0.11.11: nor one that repeats the serial under the
+      // DUT string rule (firmware/h743/include/strnorm.h; this double uses a plain-text copy: trim, collapse, ASCII case)
+      const norm = (t) => t.replace(/[ ]+/g, " ").trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
+      const repeats = !!ser && norm(ser) !== "" && (norm(prodText) === norm(ser) || (norm(ser).length >= 4 && norm(prodText).indexOf(norm(ser)) >= 0));
+      const prodField = !prodText || (this.fwPatch() >= 10 && this.o.dutProductIsSerial && ser) || (this.fwPatch() >= 11 && repeats) ? "none" : hex(prod);
       const hs = this.o.dutSpeed === "high";
       const dev = [18, 1, 0x00, 0x02, 0, 0, 0, 64].concat(le16(this.o.dutVid), le16(this.o.dutPid), le16(this.o.dutBcd), [1, iProd, iSer, 1]);
       const mouse = [0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xc0, 0xc0, 0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x08, 0x09, 0x01, 0xb1, 0x02, 0xc0];

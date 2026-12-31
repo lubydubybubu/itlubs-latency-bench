@@ -12,7 +12,8 @@
  *   DUTDESC;vid=;pid=;bcd_usb=;bcd_dev=;class=;subclass=;protocol=;mps0=;ncfg=;i_mfr=;i_product=;i_serial=;
  *           speed=<high|full|low>;cfg_attr=;max_power=;cfg_total=;langid=;product=<hex|none>;serial=<present|none>
  *       product = UTF-16LE payload of the product string descriptor ("none" = not read or failed, and
- *       also when it would repeat the serial number: same string index or same text); serial = only
+ *       also when it would repeat the serial number: same string index, or 0.11.11 the strnorm.h rule:
+ *       equal or containing it after normalization, decided at enumeration); serial = only
  *       whether the serial number string was read (0.11.10: its text never leaves the board, it
  *       identifies one unit; 0.11.9 sent its hex); 16-bit values as 4 hex digits (bcd_dev 0x0123 ->
  *       0123), indexes and bytes as decimal; max_power = bMaxPower as in the descriptor (2 mA units)

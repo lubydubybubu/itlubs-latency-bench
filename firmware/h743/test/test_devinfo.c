@@ -111,7 +111,7 @@ int main(void)
     n = 4;
     setup();
     ds.product_len = ds.serial_len = USBH_STR_KEEP;
-    ds.serial_ok = 1, ds.serial_hash = 0x12345678u;
+    ds.serial_ok = 1;
     memset(ds.product, 0xFF, USBH_STR_KEEP);
     ds.cfg_total = 65535;
     ds.dev[4] = ds.dev[5] = ds.dev[6] = ds.dev[7] = ds.dev[14] = ds.dev[15] = ds.dev[16] = ds.dev[17] = 255;
@@ -128,20 +128,13 @@ int main(void)
      * the serial number never goes out as the product name (PR #43 review) */
     n = 41;
     setup();
-    ds.serial_hash = usbh_str_hash(ds.product, ds.product_len);
-    ds.serial_len = ds.product_len, ds.serial_ok = 1;
+    ds.serial_ok = 1, ds.serial_len = 14;
+    ds.product_is_serial = 1; /* usbh.c decided it at enumeration (strnorm.h rule) */
     devinfo_line(&in, &ds, 0, buf, sizeof buf);
     CHECK(!strcmp(strstr(buf, ";product="), ";product=none;serial=present"));
-    {
-        static const uint8_t other[] = {'N', 0, 'o', 0, 'u', 0, 's', 0, 'e', 0}; /* different text: the product stays */
-        ds.serial_hash = usbh_str_hash(other, sizeof other);
-    }
+    ds.product_is_serial = 0; /* another product: sent as read */
     devinfo_line(&in, &ds, 0, buf, sizeof buf);
     CHECK(!strcmp(strstr(buf, ";product="), ";product=4d006f00750073006500;serial=present"));
-    ds.serial_len = 8; /* same hash, another length: another string, the product stays */
-    ds.serial_hash = usbh_str_hash(ds.product, ds.product_len);
-    devinfo_line(&in, &ds, 0, buf, sizeof buf);
-    CHECK(strstr(buf, ";product=4d006f00750073006500;serial=present"));
 
     /* 42: limits shared with the page: bInterfaceNumber past DEVINFO_IF_NUM_MAX is not sent,
      * the set stays under DEVINFO_LINES_MAX lines */

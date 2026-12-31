@@ -10,3 +10,4 @@ test_stim
 test_rngseed
 test_slide
 test_devinfo
+test_strnorm

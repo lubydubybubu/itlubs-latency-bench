@@ -13,7 +13,9 @@
  * read by the board (Windows' hub driver does not read it either): the page leaves that field to the user.
  * The serial number's text is never kept, shown, logged or exported (it identifies one unit): firmware 0.11.10 sends
  * only serial=present|none, and for 0.11.9 (which sent the hex) the parser (BenchProtocol.scrubDutDesc) and scrubDesc
- * here drop it. Every amount is bounded (LIMITS) before it is stored.
+ * here drop it; a product string that repeats the serial (the DUT string rule, productIsSerial: equal or containing it
+ * after normalization) is dropped too, and the product is shown only as its normalized text. Every amount is bounded
+ * (LIMITS) before it is stored.
  * Pure functions; window.BenchDevInfo in the browser, module.exports under node. */
 (function (root, factory) {
   const api = factory();
@@ -81,10 +83,8 @@
       problem(col, "format");
       product = "none";
     }
-    if (has && ser !== "present") {
-      const st = utf16(ser), pt = utf16(product);
-      if (product.toLowerCase() === String(ser).toLowerCase() || (st && pt !== null && pt === st)) product = "none";
-    }
+    // 0.11.9 sent the serial's hex: the one rule decides (0.11.10+ decided on the board, serial=present)
+    if (has && ser !== "present" && productIsSerial(product, ser)) product = "none";
     out.product = product;
     out.serial = has ? "present" : "none";
     return out;
@@ -112,6 +112,7 @@
       return false;
     }
     if (!col.desc) return false; // chunks without their DUTDESC (page connected mid-stream): ignored
+    if (col.done) return false; // after DUTINFO done, lines until the next DUTDESC are ignored (the set stays as it was)
     if (m.type === "dutraw") {
       const f = m.f;
       col.lines++;
@@ -232,17 +233,49 @@
     return out;
   }
 
-  // UTF-16LE hex -> text; control characters dropped, trailing NULs and spaces trimmed. "none" / not hex -> null
-  function utf16(hex) {
+  // ------------------------------------------------------------ the DUT string rule (0.11.11)
+  // One rule, the same as the firmware's (firmware/h743/include/strnorm.h), both checked against the shared table
+  // firmware/h743/test/vectors/dut-strings.tsv:
+  //   1. decode the UTF-16LE payload   2. drop control characters and NUL (U+0000..U+001F, U+007F..U+009F)
+  //   3. drop whitespace at both ends  4. collapse every run of whitespace inside to one U+0020
+  //   5. compare with ASCII case folded (A-Z = a-z, nothing else)
+  // The product string is withheld when, after this rule, it equals the serial number string, or contains it and the
+  // serial has at least MIN_SERIAL characters (a serial that is empty after the rule hides nothing). The page shows and
+  // exports only the normalized product text (normText), never the raw string.
+  const MIN_SERIAL = 4;
+  const isCtl = (u) => u < 0x20 || (u >= 0x7f && u < 0xa0);
+  const isWs = (u) => u === 0x20 || u === 0xa0 || u === 0x1680 || (u >= 0x2000 && u <= 0x200a) || u === 0x2028 || u === 0x2029 || u === 0x202f || u === 0x205f || u === 0x3000 || u === 0xfeff;
+  // steps 1-4: UTF-16LE hex -> the normalized text; "none" / not UTF-16LE hex -> null
+  function normText(hex) {
     if (hex === undefined || hex === null || hex === "none" || !isHex(hex) || hex.length % 4) return null;
-    let s = "";
+    const units = [];
+    let pending = false; // whitespace seen after the last kept character
     for (let i = 0; i < hex.length; i += 4) {
       const u = parseInt(hex.slice(i + 2, i + 4) + hex.slice(i, i + 2), 16);
-      if (u < 0x20 || (u >= 0x7f && u < 0xa0)) continue;
-      s += String.fromCharCode(u);
+      if (isCtl(u)) continue;
+      if (isWs(u)) {
+        pending = units.length > 0;
+        continue;
+      }
+      if (pending) units.push(0x20);
+      pending = false;
+      units.push(u);
     }
-    return s.trim();
+    let s = "";
+    for (const u of units) s += String.fromCharCode(u);
+    return s;
   }
+  // step 5
+  const foldText = (s) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  // the rule on two UTF-16LE hex strings (firmware 0.11.9 sent both): true = withhold the product
+  function productIsSerial(productHex, serialHex) {
+    const p = normText(productHex), s = normText(serialHex);
+    if (p === null || !s) return false;
+    const pf = foldText(p), sf = foldText(s);
+    return pf === sf || (sf.length >= MIN_SERIAL && pf.indexOf(sf) >= 0);
+  }
+  // older name: the normalized text
+  const utf16 = normText;
 
   // BCD release number 0x0123 -> "1.23" (many devices do not use BCD: then the raw 4 hex digits are what counts)
   function bcdText(hex4) {
@@ -446,5 +479,5 @@
   // why a set is incomplete, for the page note
   const PROBLEM_TEXT = { limit: "불완전(상한 초과): 받을 수 있는 양을 넘은 줄은 버렸습니다", length: "불완전(길이 불일치): 디스크립터 바이트 수가 선언과 다르거나 len이 잘못되었습니다", format: "불완전(형식 오류): 규칙에 맞지 않는 줄·값은 버렸습니다", order: "일부 줄이 빠졌습니다", pending: "아직 다 받지 못했습니다" };
 
-  return { LIMITS, PROBLEM_TEXT, collector, feed, hexBytes, utf16, bcdText, parseReport, rdescText, summary, FIELDS, fieldValues, forSession, WIRELESS_RE };
+  return { LIMITS, PROBLEM_TEXT, MIN_SERIAL, collector, feed, hexBytes, normText, foldText, productIsSerial, utf16, bcdText, parseReport, rdescText, summary, FIELDS, fieldValues, forSession, WIRELESS_RE };
 });

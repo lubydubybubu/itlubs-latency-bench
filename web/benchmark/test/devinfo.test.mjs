@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { readFileSync, existsSync } from "node:fs";
 
 const require = createRequire(import.meta.url);
 const P = require("../lib/protocol.js");
@@ -326,6 +327,66 @@ test("PR #44 review 2: len / off / total / adv / if / lines and the DUTDESC valu
   assert.ok(D.summary(bp).problems.includes("format"));
   // the well-formed sets still come out complete
   assert.equal(D.summary(feedAll(OK_LINES.concat(["DUTINFO;state=done;lines=3"])).col).complete, true);
+});
+
+// the table the firmware checks too (firmware/h743/test/test_strnorm.c): DUT string rule (0.11.11). test/vectors holds
+// a byte-for-byte copy of firmware/h743/test/vectors/dut-strings.tsv so this folder runs on its own (site sync); the
+// test below fails if the two differ.
+const VECTORS_TEXT = readFileSync(new URL("./vectors/dut-strings.tsv", import.meta.url), "utf8");
+const FW_VECTORS = new URL("../../../firmware/h743/test/vectors/dut-strings.tsv", import.meta.url);
+const VECTORS = VECTORS_TEXT
+  .split("\n")
+  .filter((l) => l && !l.startsWith("#"))
+  .map((l) => {
+    const [name, product, serial, withheld, shown] = l.split("\t");
+    return { name, product, serial, withheld: withheld === "1", shown: shown === "-" ? null : shown === "empty" ? "" : shown };
+  });
+const hexText = (h) => Buffer.from(h, "hex").toString("utf16le");
+
+test("DUT string rule (shared vectors with the firmware): as 0.11.9 DUTDESC fields, the serial never shows as the product", () => {
+  if (existsSync(FW_VECTORS)) assert.equal(VECTORS_TEXT, readFileSync(FW_VECTORS, "utf8"), "test/vectors/dut-strings.tsv must equal the firmware's table");
+  assert.ok(VECTORS.length >= 15, `${VECTORS.length} vectors`);
+  assert.ok(VECTORS.some((v) => v.name === "astra_76_trailing_space"));
+  for (const v of VECTORS) {
+    // the rule itself
+    assert.equal(D.productIsSerial(v.product, v.serial), v.withheld, `${v.name}: productIsSerial`);
+    if (v.shown !== null) assert.equal(D.normText(v.product), hexText(v.shown), `${v.name}: normalized text`);
+    // a 0.11.9 line through the parser and the collector: product shown only as the normalized text, or nothing
+    const line = FW_LINES[0].replace("product=4d006f00750073006500;serial=none", `product=${v.product};serial=${v.serial}`);
+    const col = feedAll([line, "DUTINFO;state=done;lines=1"]).col;
+    const s = D.summary(col);
+    assert.equal(s.product, v.withheld ? "" : hexText(v.shown), `${v.name}: shown product`);
+    assert.equal(s.serialPresent, v.serial !== "none", `${v.name}: serialPresent`);
+    const info = D.forSession(s, D.fieldValues(s), {}, col);
+    const session = { deviceName: "t", board: { fw: "0.11.9" }, dut: { state: "configured" }, settings: { mode: "click", intervalMs: 100, holdMs: 20, count: 1, measure: "rest" }, samples: [], dutInfo: info };
+    const csv = X.toCsv(session), json = X.toJson(session);
+    // the serial's normalized text is nowhere (when it is long enough to mean something)
+    const st = D.normText(v.serial);
+    if (st && st.length >= D.MIN_SERIAL && v.withheld) {
+      for (const [where, t] of [["summary", JSON.stringify(s)], ["collector", JSON.stringify(col)], ["csv", csv], ["json", json]]) {
+        assert.ok(!D.foldText(t).includes(D.foldText(st)), `${v.name}: serial text in ${where}`);
+        assert.ok(!t.toLowerCase().includes(v.serial.toLowerCase()), `${v.name}: serial hex in ${where}`);
+      }
+    }
+    if (!v.withheld) {
+      assert.equal(JSON.parse(json).dutInfo.fields.product, hexText(v.shown));
+      assert.equal(JSON.parse(json).dutInfo.auto.product, hexText(v.shown));
+    }
+  }
+});
+
+test("after DUTINFO done, DUTRAW lines are ignored until the next DUTDESC (raw and complete unchanged)", () => {
+  const { col } = feedAll(OK_LINES.concat(["DUTINFO;state=done;lines=3"]));
+  const before = JSON.stringify({ raw: col.raw, problems: col.problems, gaps: col.gaps });
+  assert.equal(D.summary(col).complete, true);
+  for (const l of ["DUTRAW;kind=cfg;len=1;off=0;hex=00", "DUTRAW;kind=rdesc;if=5;len=1;adv=1;off=0;hex=c0", "DUTRAW;kind=dev;len=18;off=0;hex=zz", "DUTINFO;state=done;lines=9"]) assert.equal(D.feed(col, P.parseLine(l)), false);
+  assert.equal(JSON.stringify({ raw: col.raw, problems: col.problems, gaps: col.gaps }), before);
+  assert.equal(D.summary(col).complete, true);
+  assert.deepEqual(D.forSession(D.summary(col), {}, {}, col).raw.rdesc, { 2: OK_LINES[2].split("hex=")[1] });
+  // the next DUTDESC starts a new set
+  feedAll(["DUTRAW;kind=cfg;len=1;off=0;hex=00"].concat(OK_LINES.slice(0, 1)), col);
+  assert.equal(col.done, false);
+  assert.equal(col.raw.cfg, "");
 });
 
 test("wireless guess from the product string only", () => {

@@ -2391,7 +2391,7 @@
     }
     const parts = [];
     for (const x of s.interfaces) parts.push(`인터페이스 ${x.if}: ${x.text || "해석할 항목 없음"} (리포트 디스크립터 ${x.len} B)`);
-    if (s.serialPresent) parts.push("시리얼 번호 있음 (값은 받지도 보이지도 내보내지도 않음)");
+    if (s.serialPresent) parts.push("시리얼 번호 있음 (값은 표시하거나 내보내지 않음)");
     if (s.wireless.guess) parts.push(`무선 수신기로 추정 (${s.wireless.why})`);
     if (s.manufacturerIndex) parts.push("제조사 문자열은 Windows처럼 읽지 않습니다: 직접 입력하세요");
     if (!s.complete) parts.push(`${s.problems.filter((x) => x !== "pending").map((x) => DI.PROBLEM_TEXT[x] || x).join(" · ") || DI.PROBLEM_TEXT.pending}: ‘기기 정보 다시 받기’를 누르세요`);

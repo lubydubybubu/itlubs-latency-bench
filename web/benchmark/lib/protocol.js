@@ -11,10 +11,12 @@
  * Classic script (no modules) so the page also works opened from disk: in the browser it sets
  * window.BenchProtocol, under node it is module.exports. */
 (function (root, factory) {
-  const api = factory();
+  // lib/devinfo.js holds the DUT string rule; looked up when a DUTDESC is parsed (devinfo.js loads after this file)
+  const devinfo = () => (typeof module === "object" && module.exports ? require("./devinfo.js") : root.BenchDevInfo);
+  const api = factory(devinfo);
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.BenchProtocol = api;
-})(typeof self !== "undefined" ? self : this, function () {
+})(typeof self !== "undefined" ? self : this, function (devinfo) {
   "use strict";
 
   // Firmware versions this page understands (STATE;fw=itlubs-bench-<ver>). Same major.minor = same protocol.
@@ -47,17 +49,8 @@
   const SERIAL_PRESENCE_SINCE_PATCH = 10;
 
   // DUTDESC fields with the serial number's text taken out, right where the line is parsed: serial = "present" | "none"
-  // (0.11.9 sent the UTF-16LE hex), and product = "none" when it repeats the serial (same text after the control
-  // characters, trailing NULs and spaces are dropped). Nothing past this function sees the serial.
-  function serialText(hex) {
-    if (typeof hex !== "string" || !hex || hex.length % 4 || !/^[0-9a-f]+$/i.test(hex)) return null;
-    let s = "";
-    for (let i = 0; i < hex.length; i += 4) {
-      const u = parseInt(hex.slice(i + 2, i + 4) + hex.slice(i, i + 2), 16);
-      if (u >= 0x20 && !(u >= 0x7f && u < 0xa0)) s += String.fromCharCode(u);
-    }
-    return s.trim();
-  }
+  // (0.11.9 sent the UTF-16LE hex), and product = "none" when it repeats the serial under the DUT string rule
+  // (lib/devinfo.js productIsSerial, the same as firmware 0.11.11). Nothing past this function sees the serial.
   // a board line as the page log shows it: the DUT information lines are summarized by the page (never logged as
   // sent), and any serial=<value> is masked, whatever line carries it
   function logText(line) {
@@ -69,9 +62,10 @@
     const out = Object.assign({}, f);
     const ser = f.serial;
     const has = ser !== undefined && ser !== "" && ser !== "none";
-    if (has && ser !== "present") {
-      const st = serialText(ser), pt = serialText(f.product);
-      if (f.product !== undefined && (String(f.product).toLowerCase() === String(ser).toLowerCase() || (st && pt !== null && pt === st))) out.product = "none";
+    if (has && ser !== "present" && f.product !== undefined) {
+      // the one rule (lib/devinfo.js productIsSerial); without it the product goes too
+      const di = devinfo();
+      if (!di || typeof di.productIsSerial !== "function" || di.productIsSerial(f.product, ser)) out.product = "none";
     }
     out.serial = has ? "present" : "none";
     return out;

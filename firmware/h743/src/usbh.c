@@ -68,6 +68,7 @@
  * Out of scope: hubs (a hub is refused with reason=hub), isochronous,
  * remote wakeup, suspend. */
 #include "usbh.h"
+#include "strnorm.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -432,6 +433,27 @@ static int desc_str_len(uint16_t got)
     n &= (uint16_t)~1u; /* whole code units */
     return n > USBH_STR_KEEP ? (int)USBH_STR_KEEP : (int)n;
 }
+/* the serial number, normalized and folded (strnorm.h), only while the string requests run: the
+ * product string is compared with it whichever arrives second, then it is wiped (ser_wipe) */
+static uint16_t ser_fold[STRNORM_MAX];
+static uint8_t ser_fold_n, ser_fold_ok;
+static void ser_wipe(void)
+{
+    memset(ser_fold, 0, sizeof ser_fold);
+    ser_fold_n = 0, ser_fold_ok = 0;
+}
+static void product_vs_serial(void)
+{
+    if (!desc.product_ok || !ser_fold_ok) return;
+    uint16_t p[STRNORM_MAX];
+    unsigned pn = strnorm(desc.product, desc.product_len, p, STRNORM_MAX);
+    strnorm_fold(p, pn);
+    desc.product_is_serial = (uint8_t)strnorm_product_is_serial(p, pn, ser_fold, ser_fold_n);
+    if (desc.product_is_serial) { /* it carries the serial: not kept either (product_ok stays: it was read) */
+        memset(desc.product, 0, sizeof desc.product);
+        desc.product_len = 0;
+    }
+}
 /* the product string: kept as read */
 static void desc_keep_product(uint16_t got)
 {
@@ -439,14 +461,19 @@ static void desc_keep_product(uint16_t got)
     if (n < 0) return;
     memcpy(desc.product, ctl_buf + 2, (unsigned)n);
     desc.product_len = (uint8_t)n, desc.product_ok = 1;
+    product_vs_serial();
 }
-/* the serial number string: never kept (0.11.10), only that it was read, its length and its hash */
+/* the serial number string: never kept in usbh_desc (0.11.10), only that it was read and its length;
+ * its normalized form waits in ser_fold for the product comparison (0.11.11) */
 static void desc_note_serial(uint16_t got)
 {
     int n = desc_str_len(got);
     if (n < 0) return;
-    desc.serial_hash = usbh_str_hash(ctl_buf + 2, (unsigned)n);
     desc.serial_len = (uint8_t)n, desc.serial_ok = 1;
+    ser_fold_n = (uint8_t)strnorm(ctl_buf + 2, (unsigned)n, ser_fold, STRNORM_MAX);
+    strnorm_fold(ser_fold, ser_fold_n);
+    ser_fold_ok = 1;
+    product_vs_serial();
 }
 
 struct opt_req {
@@ -694,6 +721,7 @@ static void opt_plan(void)
 static void opt_next(uint64_t now)
 {
     if (we.iopt >= we.nopt) { /* hub driver done; the HID class driver loads, then configures */
+        ser_wipe(); /* the string requests are over: the serial is not held any longer */
         step = E_DRV_WAIT;
         step_at = now + us_rand(WIN_DRV_US_MIN, WIN_DRV_US_MAX);
         return;
@@ -963,6 +991,7 @@ void usbh_poll(uint64_t now)
         uint8_t pf = info.poll_frame;
         memset(&info, 0, sizeof(info));
         memset(&desc, 0, sizeof desc);
+        ser_wipe();
         info.poll_frame = pf;
         info.state = USBH_IDLE;
         step = E_NONE;
@@ -976,6 +1005,7 @@ void usbh_poll(uint64_t now)
         act_leds = enum_leds;
         memset(&we, 0, sizeof we);
         memset(&desc, 0, sizeof desc);
+        ser_wipe();
         we.t0 = now;
         enum_rng ^= (uint32_t)now ^ (uint32_t)(now >> 32);
         if (!enum_rng) enum_rng = 0x9E3779B9u;
@@ -1357,6 +1387,7 @@ void usbh_start(void)
 {
     memset(&info, 0, sizeof(info));
     memset(&desc, 0, sizeof desc);
+    ser_wipe();
     memset(pipes, 0, sizeof(pipes));
     r_head = r_tail = 0;
     q_max = 0;

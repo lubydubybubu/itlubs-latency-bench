@@ -22,7 +22,7 @@ async function open(page, mockOptions = {}) {
   return errors;
 }
 
-async function connectMock(page, fw = "0.11.10") {
+async function connectMock(page, fw = "0.11.11") {
   await page.check("#useMock");
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
@@ -102,7 +102,7 @@ test("click/key mode: connect, run, stats, histogram, CSV and JSON export", asyn
   const csv = await download(page, "#exportCsv");
   expect(csv.name).toMatch(/^itlubs-h743_click_.+_virtual\.csv$/);
   expect(csv.text).toContain("# device_name,가상 유선 마우스");
-  expect(csv.text).toContain("# firmware,0.11.10");
+  expect(csv.text).toContain("# firmware,0.11.11");
   expect(csv.text).toContain("# virtual_board,yes");
   expect(csv.text).toContain("# hold_ms,15");
   expect(csv.text).toContain("# dut_manufacturer,가상 제조사");
@@ -241,13 +241,21 @@ test("sensor mode with every slide-start signal uncertain: the end-to-end card s
   expect(errors).toEqual([]);
 });
 
-for (const fw of ["0.11.10", "0.11.9"]) {
-  test(`기기 정보 on fw ${fw}: the serial number (and a product string that repeats it) is nowhere on the page, the log or the exports`, async ({ page }) => {
-    const snHex = "53004e003100"; // "SN1" as UTF-16LE: 0.11.9 sent it as the serial and, same index, as the product
-    const errors = await open(page, { fw, dutSerial: "SN1", dutProductIsSerial: true });
+// "SN1": iProduct = iSerialNumber (0.11.9 sent it as the serial and as the product). "SN72819": the product
+// "SN72819 " (trailing space) at another index (itlubs-web #76; the DUT string rule, 0.11.11)
+const SERIAL_CASES = [
+  { fw: "0.11.11", sn: "SN1", opts: { dutSerial: "SN1", dutProductIsSerial: true } },
+  { fw: "0.11.9", sn: "SN1", opts: { dutSerial: "SN1", dutProductIsSerial: true } },
+  { fw: "0.11.11", sn: "SN72819", opts: { dutSerial: "SN72819", dutProduct: "SN72819 " } },
+  { fw: "0.11.9", sn: "SN72819", opts: { dutSerial: "SN72819", dutProduct: "SN72819 " } },
+];
+for (const { fw, sn, opts } of SERIAL_CASES) {
+  test(`기기 정보 on fw ${fw}, serial ${sn}: the serial number (and a product string that repeats it) is nowhere on the page, the log or the exports`, async ({ page }) => {
+    const snHex = Buffer.from(sn, "utf16le").toString("hex");
+    const errors = await open(page, { fw, ...opts });
     await connectMock(page, fw);
     await expect(page.locator("#devVidPid")).toHaveValue("1209:7d00");
-    await expect(page.locator("#devInfoNote")).toContainText("시리얼 번호 있음");
+    await expect(page.locator("#devInfoNote")).toContainText("시리얼 번호 있음 (값은 표시하거나 내보내지 않음)");
     await expect(page.locator("#devProduct")).toHaveValue("");
     // the DUT information lines are summarized in the log, never shown as sent
     await expect(page.locator("#log")).toContainText("(기기 정보 수신: ");
@@ -268,7 +276,7 @@ for (const fw of ["0.11.10", "0.11.9"]) {
     const log = await page.locator("#log").textContent();
     for (const [where, text] of [["dom", dom], ["log", log], ["csv", csv], ["json", json]]) {
       expect(text.toLowerCase().includes(snHex), `${where}: serial hex`).toBe(false);
-      expect(text.includes("SN1"), `${where}: serial text`).toBe(false);
+      expect(text.toLowerCase().includes(sn.toLowerCase()), `${where}: serial text`).toBe(false);
     }
     expect(JSON.parse(json).dutInfo.auto.serialPresent).toBe(true);
     expect(errors).toEqual([]);
@@ -436,7 +444,7 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("보드 연결됨");
   await expect(page.locator("#infoLink")).toHaveText("Web Serial · CONTROL CDC");
-  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.10 · 지원");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.11 · 지원");
   // the DUT was enumerated before the page connected: the page asks for DUTINFO and fills 기기 정보
   await expect(page.locator("#devProduct")).toHaveValue("Virtual Mouse");
   expect((await page.evaluate(() => window.__serial)).written).toContain("DUTINFO\r\n");
@@ -1180,7 +1188,7 @@ test("step flow and status bar follow connect, DUT, name, run and results; disab
   await page.fill("#deviceName", "");
   await connectMock(page);
   await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "ok");
-  await expect(page.locator("#chipFw")).toContainText("0.11.10");
+  await expect(page.locator("#chipFw")).toContainText("0.11.11");
   await expect(page.locator("#chipDut")).toHaveAttribute("data-kind", "ok");
   await expect(page.locator("#chipDut")).toContainText("1209:");
   await expect(page.locator("#chipGuard")).toContainText("정상");

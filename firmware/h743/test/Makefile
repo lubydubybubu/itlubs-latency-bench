@@ -46,6 +46,8 @@
 #                  sample limit (24 kHz) / OFF / DUT loss, STOP silent, every line fits out()
 #   test_devinfo   src/devinfo.c (0.11.9): DUTINFO lines (DUTDESC fields, raw descriptor chunks, done
 #                  line), one line per allowed pass, held while busy, disarm, longest line fits out()
+#   test_strnorm   src/strnorm.c (0.11.11): the DUT string rule (control/NUL, trim, collapse, ASCII case) on
+#                  vectors/dut-strings.tsv, the table web/benchmark/test/devinfo.test.mjs checks too
 #   test_dutrate   src/dutrate.c: DUTRATE lines of several interfaces stay pending while the
 #                  CDC is busy and go out round-robin as it frees (no interface starves)
 #   test_stim      src/stim.c: STIM parsing and clamping to the guard limits, unbiased range
@@ -58,7 +60,7 @@ CC ?= cc
 CFLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
 CTL_SRC = ../src/ctl.c ../src/cmdq.c ../src/match.c ../src/hidparse.c ../src/loop.c ../src/stim.c ../src/slide.c
 CTL_H = ../include/ctl.h ../include/cmdq.h ../include/events.h ../include/match.h ../include/hidparse.h ../include/loop.h ../include/stim.h ../include/slide.h
-test: test_ctl test_guard test_hidparse test_match test_slide test_usbh test_pollrate test_mcap test_dutrate test_devinfo test_stim test_rngseed
+test: test_ctl test_guard test_hidparse test_match test_slide test_usbh test_pollrate test_mcap test_dutrate test_devinfo test_strnorm test_stim test_rngseed
 	./test_ctl
 	./test_guard
 	./test_hidparse
@@ -69,6 +71,7 @@ test: test_ctl test_guard test_hidparse test_match test_slide test_usbh test_pol
 	./test_mcap
 	./test_dutrate
 	./test_devinfo
+	./test_strnorm
 	./test_stim
 	./test_rngseed
 test_ctl: test_ctl.c $(CTL_SRC) $(CTL_H)
@@ -83,8 +86,10 @@ test_match: test_match.c ../src/match.c ../include/match.h
 test_slide: test_slide.c ../src/slide.c ../include/slide.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_slide.c ../src/slide.c
 USBH_SRC ?= ../src/usbh.c
-test_usbh: test_usbh.c $(USBH_SRC) ../src/hidparse.c ../src/txpace.c ../include/txpace.h fake/stm32h7xx_hal.h ../include/usbh.h ../include/hidparse.h ../include/irq.h ../include/board.h
-	$(CC) $(CFLAGS) -Ifake -I../include -o $@ test_usbh.c $(USBH_SRC) ../src/hidparse.c ../src/txpace.c
+test_usbh: test_usbh.c $(USBH_SRC) ../src/hidparse.c ../src/txpace.c ../src/strnorm.c ../include/strnorm.h ../include/txpace.h fake/stm32h7xx_hal.h ../include/usbh.h ../include/hidparse.h ../include/irq.h ../include/board.h
+	$(CC) $(CFLAGS) -Ifake -I../include -o $@ test_usbh.c $(USBH_SRC) ../src/hidparse.c ../src/txpace.c ../src/strnorm.c
+test_strnorm: test_strnorm.c ../src/strnorm.c ../include/strnorm.h vectors/dut-strings.tsv
+	$(CC) $(CFLAGS) -I../include -o $@ test_strnorm.c ../src/strnorm.c
 test_pollrate: test_pollrate.c ../src/pollrate.c ../include/pollrate.h ../include/ctl.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_pollrate.c ../src/pollrate.c
 test_mcap: test_mcap.c ../src/mcap.c ../include/mcap.h ../include/ctl.h
@@ -98,5 +103,5 @@ test_stim: test_stim.c ../src/stim.c ../include/stim.h ../include/ctl.h
 test_rngseed: test_rngseed.c ../src/rngseed.c ../include/rngseed.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_rngseed.c ../src/rngseed.c
 clean:
-	rm -f test_ctl test_guard test_hidparse test_match test_slide test_usbh test_pollrate test_mcap test_dutrate test_devinfo test_stim test_rngseed
+	rm -f test_ctl test_guard test_hidparse test_match test_slide test_usbh test_pollrate test_mcap test_dutrate test_devinfo test_strnorm test_stim test_rngseed
 .PHONY: test clean

@@ -175,7 +175,7 @@
 #include "usbh.h"
 #include "iwdg.h"
 
-#define FW_VERSION "0.11.10"
+#define FW_VERSION "0.11.11"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 
