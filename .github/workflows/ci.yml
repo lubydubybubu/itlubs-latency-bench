@@ -84,7 +84,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: v0.9 page units (page flow - steps, progress/ETA, friendly errors, remembered settings, CSP-clean page; protocol parsing against the firmware's formats, run plans and send gate within the 500 ms guard, the 0.11.5 closer limits (duty, HALL, RAND/AB, suggestions) and the 0.11.6 solenoid limits, fail-safe messages, heartbeat worker fallback, stats, histogram, latency-derived 실 폴링레이트, polling-rate analysis, 모션 플롯 (MCD decoding, interval stats on synthetic 1/4/8/16 kHz with skips and jitter, losses, CSV), A/B block-pair statistic, CSV/JSON export, disabled DB adapter, virtual board)
+      - name: v0.9 page units (잇럽 site sync rules on every served file - no dynamic import(), no backslash-u/x escapes, no inline scripts, no external URLs, no .mjs, lib/VENDOR.md hashes; page flow - steps, progress/ETA, friendly errors, remembered settings, CSP-clean page; protocol parsing against the firmware's formats, run plans and send gate within the 500 ms guard, the 0.11.5 closer limits (duty, HALL, RAND/AB, suggestions) and the 0.11.6 solenoid limits, fail-safe messages, heartbeat worker fallback, stats, histogram, latency-derived 실 폴링레이트, polling-rate analysis, 모션 플롯 (MCD decoding, interval stats on synthetic 1/4/8/16 kHz with skips and jitter, losses, CSV), A/B block-pair statistic, CSV/JSON export, disabled DB adapter, virtual board)
         run: node --test web/benchmark/test/
       - name: legacy page logic (web/benchmark-legacy, unchanged; strict press/release pairing, onset basis, CLICKCH commit-on-confirm, DB Save refuses H743 results)
         run: node --test web/benchmark-legacy/test/

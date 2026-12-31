@@ -10,7 +10,7 @@
  *   analyze(cap, opts)          intervals -> mean / median, effective rate, jitter (σ, p99 |Δ nominal|),
  *                               skipped (≈ k × nominal, k ≥ 2) and duplicated (≈ 0) intervals, zero-motion
  *                               reports, histogram, path
- *   toCsv(cap, meta) / fromCsv(text)   export and import (same columns, metadata as one JSON comment line)
+ *   toCsv(cap, meta) / fromCsv(text)   export/import, same columns, metadata as one JSON comment line
  *
  * Supplementary only: the headline polling figure of the page stays 실 폴링레이트 (1/(√12·σ) of the latency).
  * Pure functions; window.BenchMotion in the browser, module.exports under node. */

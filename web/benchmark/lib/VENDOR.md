@@ -1,7 +1,7 @@
 # lib/ — served scripts and their SHA-256
 
 Every script the page serves from `lib/` is listed here with the SHA-256 of the exact file. The site sync copies
-only listed files whose hash matches, first-party files included. `web/benchmark/test/vendor.test.mjs` (CI job
+only listed files whose hash matches, first-party files included. `web/benchmark/test/sync-rules.test.mjs` (CI job
 `web-test`) fails when a `lib/*.js` has no entry, its hash differs, or an entry has no file, so update this table
 in the same commit as any change to a lib file:
 
@@ -20,7 +20,7 @@ third-party projects. No external URLs, no inline scripts, no `.mjs` in `lib/`.
 | `heartbeat.js` | `7061e20b127da1591a12c6ab952906d8f9c16fe27ae11b04f6339c418e397194` | first-party | |
 | `mock-board.js` | `380765e490b08d251b0f933179316d6a1317d56c62835c9b37056222484dc42c` | first-party | |
 | `motion-plot.js` | `4648dae34d6714b22c93d4da8534ecd79a3dea333bc49d1250c41235b42b9917` | first-party | |
-| `motion.js` | `1dcac0571b3a4df826eaf0f991078f319fcfd50743fe73a11218424d42646322` | first-party | |
+| `motion.js` | `859baf64ce63796023ad4e8bb39b6e750076ae6417533db3957da95639294b10` | first-party | |
 | `pollrate.js` | `52c28eeda88cb8dfd1cc3efa810553c4c1784f8aad3417857775513385f47447` | first-party | |
 | `protocol.js` | `2a6e325c28eb5253fb364e5e743a71c1fa4b629098037ae37426d55a4b637bd6` | first-party | |
 | `stats.js` | `bfb923dbc48f32708550d4a58c8ccfe7184b73eeff79870e5f91d1a5dcebb68a` | first-party | |

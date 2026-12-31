@@ -1295,7 +1295,7 @@
     const meta = { page: PAGE, source: m.meta.source, fw: m.meta.fw || "", device: m.meta.device || "", measured_at: m.meta.measuredAt || "", secs: m.meta.secs || null, mock: !!m.meta.mock, dut: { vid: d.vid || "", pid: d.pid || "", speed: d.speed || "", binterval: d.binterval ?? null, periodUs: d.periodUs ?? null, hb: d.hb || "" } };
     const name = (m.meta.device || "dut").replace(/[^\w가-힣.-]+/g, "_").slice(0, 40);
     const stamp = (m.meta.measuredAt || new Date().toISOString()).replace(/[:.]/g, "-").slice(0, 19);
-    download(`itlubs-motion-${name}-${stamp}.csv`, "text/csv;charset=utf-8", "\uFEFF" + MO.toCsv(m.cap, meta));
+    download(`itlubs-motion-${name}-${stamp}.csv`, "text/csv;charset=utf-8", String.fromCharCode(0xfeff) + MO.toCsv(m.cap, meta));
   }
   function motionImport(ev) {
     const file = ev.target.files && ev.target.files[0];

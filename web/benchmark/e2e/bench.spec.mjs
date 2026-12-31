@@ -1883,6 +1883,7 @@ test("모션 플롯 tab: record on the virtual board, stats and plots, CSV expor
   expect(await page.locator("#log").textContent()).not.toContain("MCD;"); // thousands of packed lines are not logged
   const csv = await download(page, "#motionCsv");
   expect(csv.name).toMatch(/^itlubs-motion-.+\.csv$/);
+  expect(csv.text.charCodeAt(0)).toBe(0xfeff); // BOM for Excel (String.fromCharCode: the site sync forbids escapes)
   const body = csv.text.replace(/^﻿/, "");
   expect(body.split("\n")[0]).toMatch(/^# itlubs-bench motion capture/);
   expect(body.split("\n")[2]).toBe("index,t_us,dt_us,dx,dy,buttons,wheel,flags");
