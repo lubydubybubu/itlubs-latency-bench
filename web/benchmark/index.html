@@ -102,6 +102,7 @@
       <div class="tabs" role="tablist" aria-label="측정 모드">
         <button role="tab" id="tabClick" aria-selected="true" aria-controls="clickForm" data-mode="click">클릭·키 지연</button>
         <button role="tab" id="tabSensor" aria-selected="false" aria-controls="sensorForm" data-mode="sensor" tabindex="-1">센서(움직임) 지연</button>
+        <button role="tab" id="tabMotion" aria-selected="false" aria-controls="motionForm" data-mode="motion" tabindex="-1">모션 플롯 <small>(보조)</small></button>
       </div>
 
       <div id="clickForm" class="mode-form" role="tabpanel" aria-labelledby="tabClick">
@@ -177,6 +178,30 @@
         <label class="toggle"><input type="checkbox" id="solPollrate" checked> 측정 중 리포트 간격도 기록 (솔레노이드가 움직인 구간의 리포트 간격, 펌웨어 0.11.1 이상)</label>
         <p class="hint closer-check" id="solCheck" aria-live="polite"></p>
         <p class="hint est" id="solEst"></p>
+      </div>
+
+      <div id="motionForm" class="mode-form" role="tabpanel" aria-labelledby="tabMotion" hidden>
+        <p class="hint"><b>보조 측정 (참고용)</b>: 기록하는 동안 마우스를 움직이세요. 보드의 USB 호스트(J6)가 DUT의 HID 리포트마다 <b>보드 타이머</b>(TIM2, 5 ns)로 받은 시각을 찍고 dx·dy·버튼·휠과 함께 보냅니다. 브라우저 이벤트나 PC·OS 지연은 전혀 들어가지 않는 순수 기기 타이밍입니다. 폴링의 <b>기본 지표는 결과의 ‘실 폴링레이트’</b>(지연값에서 1/(√12·σ))이며, 이 탭의 값은 그것을 대신하지 않습니다. 펌웨어 0.11.7 이상.</p>
+        <div class="grid">
+          <div class="field"><label for="motionSecs">기록 시간 (초, 1–20)</label>
+            <input id="motionSecs" type="number" min="1" max="20" step="1" value="5"></div>
+          <div class="field"><label for="motionImport">CSV 불러오기</label>
+            <input id="motionImport" type="file" accept=".csv,text/csv"></div>
+        </div>
+        <div class="row">
+          <button type="button" id="motionBtn" class="primary">기록 시작</button>
+          <button type="button" id="motionCsv" disabled>CSV 저장</button>
+          <span class="hint inline" id="motionWhy"></span>
+        </div>
+        <p class="hint" id="motionMeta" aria-live="polite">아직 기록이 없습니다.</p>
+        <div class="motion-stats" id="motionStats"></div>
+        <div class="motion-plots">
+          <figure><figcaption>리포트 간격 – 시간</figcaption><canvas id="mpInterval" role="img" aria-label="리포트 간격 대 시간"></canvas></figure>
+          <figure><figcaption>리포트 간격 히스토그램</figcaption><canvas id="mpHist" role="img" aria-label="리포트 간격 히스토그램"></canvas></figure>
+          <figure><figcaption>dx · dy (counts) – 시간</figcaption><canvas id="mpXY" role="img" aria-label="dx, dy 대 시간"></canvas></figure>
+          <figure><figcaption>누적 경로 (counts)</figcaption><canvas id="mpPath" role="img" aria-label="누적 이동 경로"></canvas></figure>
+        </div>
+        <p class="hint">간격은 연속한 두 리포트의 보드 시각 차이입니다. 마우스를 멈춘 구간(장치가 NAK만 하고 리포트가 없음, max(8 × 중앙값, 2 ms)보다 긴 간격)과 리포트 손실 가능 구간(보드 USB 호스트의 손실 플래그, 보드 버퍼 넘침, PC가 받지 못한 링크 구멍 — 끝부분 잘림 포함, 있으면 경고)은 통계에서 빼고 개수를 따로 보입니다. 건너뜀 = 기준 주기의 k배(k ≥ 2, ±25 %) 간격, 중복 = 기준 주기의 25 % 미만 간격. 기준 주기는 보드가 기록한 인터페이스가 선언한 리포트 주기(복합 기기에서도 그 인터페이스의 값, 없으면 중앙값)입니다. 고대역(16/24 kHz) 기기는 간격이 마이크로프레임 안팎으로 나뉘어 건너뜀·중복을 분류하지 않습니다.</p>
       </div>
 
       <fieldset class="stim" id="stimBox" aria-describedby="stimHint">
@@ -277,6 +302,8 @@
   <script src="lib/stats.js"></script>
   <script src="lib/pollrate.js"></script>
   <script src="lib/abtest.js"></script>
+  <script src="lib/motion.js"></script>
+  <script src="lib/motion-plot.js"></script>
   <script src="lib/export.js"></script>
   <script src="lib/upload.js"></script>
   <script src="lib/mock-board.js"></script>

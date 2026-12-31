@@ -69,6 +69,12 @@
  *                                                  reports of the moving interface, then print the
  *                                                  intervals (pollrate.h); OFF prints what is in; STOP
  *                                                  discards it
+ *   MCAP <ms> | OFF                                motion capture stream (0.11.7): every report of the moving
+ *                                                  interface for ms (100..20000) with its board timestamp and
+ *                                                  dx/dy/wheel/buttons, streamed as packed MCD lines while it
+ *                                                  runs (mcap.h); refused (busy) during a run or POLLRATE, and
+ *                                                  SOLRUN/CLICKRUN/POLLRATE are refused while it is busy; STOP
+ *                                                  discards it
  *   STOP                                           always handled, even if other lines are
  *                                                  queued or dropped; discards every line sent
  *                                                  before it, drives the solenoid, EM OUT and
@@ -95,6 +101,8 @@
  *   POLLRATE;state=<armed|dumping|idle>;n=<n>      POLLRATE replies
  *   PRD;i=<first index>;d=<ticks>,<ticks>,...      captured report intervals (timer ticks, tb_hz), 20 per line
  *   POLLRATE;state=done;n=;want=;skipped=;if=;tb_hz=   end of the interval dump
+ *   MCAP;state=<armed|capture|ending|idle|done>;...   MCAP replies and the end of the stream (mcap.h)
+ *   MCD;s=<line seq>;i=<first sample>;n=<samples>;t=<ticks>;b=<base64>   packed motion samples (mcap.h)
  *   RES;<index>,<latency_us>,<flag>;motion_us=<f>;total_us=<f>;drive=<sense|cmd>;drive_us=<f>;<cycle>
  *   RES;<index>,<latency_us>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>;<cycle>
  *     <cycle> = stim=<fixed|rand>;blk=<n>;iv_us=<n>;hold_us=<n>;phase_us=<n>;dt_us=<f>   (0.11.3+)
@@ -138,6 +146,7 @@
 #include "guard.h"
 #include "irq.h"
 #include "loop.h"
+#include "mcap.h"
 #include "pollrate.h"
 #include "timebase.h"
 #include "txpace.h"
@@ -148,7 +157,7 @@
 #include "usbh.h"
 #include "iwdg.h"
 
-#define FW_VERSION "0.11.6"
+#define FW_VERSION "0.11.7"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 
@@ -250,6 +259,7 @@ static void dut_report(const struct usbh_rpt *r)
     struct dut_report rep = {.t = r->t, .gap = r->gap, .motion = d.motion, .dx = d.dx, .dy = d.dy, .state = &dut_merged};
     ctl_report(&rep);
     pr_report(r->ifc, in->ifc[r->ifc].d.number, r->t, d.motion, r->gap);
+    mcap_report(r->ifc, in->ifc[r->ifc].d.number, r->t, d.dx, d.dy, d.wheel, dut_st[r->ifc].buttons, r->gap);
 
     /* measured report interval (meaningful while the device keeps reporting,
      * e.g. the mouse is moving: an idle device NAKs and sends nothing) */
@@ -311,6 +321,7 @@ static void dut_poll(uint64_t now)
         dutrate_reset(&dut_rate_sched);
         ctl_dut_reset();
         pr_cancel();
+        mcap_dut_gone(); /* MCAP: ends (why=dut), what is buffered still goes out */
     }
     if (usbh_lost() != dut_lost_seen) {
         dut_lost_seen = usbh_lost();
@@ -328,6 +339,9 @@ static void dut_poll(uint64_t now)
     if (in->state == USBH_RUN)
         dutrate_service(&dut_rate_sched, in->nif, dut_rate_busy, dut_rate_send, (void *)in);
     pr_poll(ctl_run_active()); /* POLLRATE dump: one line per pass, never during a run */
+    /* MCAP stream: at most one line per pass and only when the CDC is free, so
+     * the DUT report ring keeps draining (runs are refused while MCAP is busy) */
+    mcap_poll(now, !cdc_busy());
 }
 
 /* ------------------------------------------------------------ commands
@@ -343,6 +357,16 @@ void cmd_port_closed(uint8_t why) { cmdq_port_closed(why); } /* USB interrupt co
 void port_stop_board(void)
 {
     pr_cancel(); /* STOP discards a POLLRATE capture or dump (ctl.c opened the closer) */
+    mcap_cancel(); /* ... and an MCAP capture or its stream */
+}
+
+int port_capture_busy(void) { return mcap_busy(); }
+
+void mcap_port_ifc(uint8_t ifc, uint32_t *period_ns, uint8_t *hb)
+{
+    const struct usbh_info *in = usbh_info();
+    *period_ns = ifc < in->nif ? usbh_period_ns(&in->ifc[ifc]) : 0;
+    *hb = ifc < in->nif ? in->ifc[ifc].hb : 0;
 }
 
 void port_command(char *cmd, char *a1, char *a2, char *a3)
@@ -420,7 +444,12 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
             out("ERR;cmd=ENUM;reason=args");
         }
     } else if (!strcmp(cmd, "POLLRATE")) {
-        pr_command(a1, a2, port_dut_ready());
+        if (mcap_busy() && !(a1 && !strcmp(a1, "OFF")))
+            out("ERR;cmd=POLLRATE;reason=busy");
+        else
+            pr_command(a1, a2, port_dut_ready());
+    } else if (!strcmp(cmd, "MCAP")) {
+        mcap_command(a1, a2, port_dut_ready(), ctl_run_active() || pr_busy());
     } else if (!strcmp(cmd, "RPTLOG")) {
         rpt_log = a1 && !strcmp(a1, "ON");
         out("RPTLOG;on=%d", rpt_log);

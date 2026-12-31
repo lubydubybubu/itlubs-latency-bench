@@ -394,6 +394,7 @@ int port_write(const char *s, uint16_t n)
 }
 void port_stop_board(void) {}
 int port_dut_ready(void) { return 1; }
+int port_capture_busy(void) { return 0; }
 uint32_t port_rng_seed(int *hw) { *hw = 1; return 0x1234abcdu; }
 uint64_t tb_now(void);
 /* = main.c closer(): timestamp and the guarded pin write (guard_closer) */

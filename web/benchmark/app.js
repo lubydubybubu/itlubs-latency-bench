@@ -11,6 +11,8 @@
   const UI = window.BenchUi;
   const AB = window.BenchAB;
   const HB = window.BenchHeartbeat;
+  const MO = window.BenchMotion;
+  const MP = window.BenchMotionPlot;
   const $ = (id) => document.getElementById(id);
   const PAGE = "itlubs-bench web 1.0.0 (web/benchmark)";
   const REPLY_MS = 1500;
@@ -26,6 +28,10 @@
   const POLL_N = 4000;
   const POLL_WINDOW_MS = 8000;
   const POLL_DUMP_MS = 5000;
+  // MCAP (firmware 0.11.7+, 모션 플롯 tab): how long a person gets to start moving, how long the stream may take to
+  // finish after the window (the board streams while it records; this is only the tail and the done line)
+  const MOTION_START_MS = 15000;
+  const MOTION_TAIL_MS = 8000;
 
   // DUT as the board reports it. periodUs = report period polled for (DUTIF period_us / STATE dut_report_period_us,
   // may have decimals: 62.5), svcUs = service interval (bInterval), hb = transactions per service interval
@@ -36,7 +42,7 @@
     return { fw: "", fwCheck: null, tbHz: null, guardLatched: 0, drops: 0, closer: null, hbMs: null, failsafes: null, failsafe: "", reset: "" };
   }
   function newDut() {
-    return { state: "", vid: "", pid: "", speed: "", binterval: null, periodUs: null, svcUs: null, hb: "", mult: null, poll: "", lost: 0, resync: 0, rate: null, diag: null };
+    return { state: "", vid: "", pid: "", speed: "", binterval: null, periodUs: null, svcUs: null, hb: "", mult: null, poll: "", lost: 0, resync: 0, rate: null, diag: null, ifs: {}, mainIf: null };
   }
 
   const app = {
@@ -87,6 +93,12 @@
     pollSeq: 0,
     poll: null, // live: latest finished capture on this connection (stand-alone or sensor run)
     pollCap: null, // POLLRATE capture in progress { source, col, dut, session, resolve }
+    // 모션 플롯 tab (supplementary): view = which tab group is shown (the latency mode stays in app.mode);
+    // motion = the last capture shown { cap, an, path, meta }; motionCap = MCAP capture in progress
+    view: "latency",
+    motion: null,
+    motionCap: null,
+    mcdLines: 0, // MCD lines received (not logged one by one: thousands per capture)
   };
 
   // ------------------------------------------------------------ alerts
@@ -420,6 +432,7 @@
     const t = app.t;
     app.t = null;
     dropCapture("연결이 끊겨 폴링레이트 덤프를 받지 못했습니다.");
+    motionDrop();
     clearLivePoll();
     if (app.session && app.session.end === "running") endSession("incomplete");
     app.boardRun = null;
@@ -455,7 +468,8 @@
 
   function onLine(t, line) {
     if (t !== app.t) return; // a closed transport
-    logLine(line.trim());
+    if (line.startsWith("MCD;")) app.mcdLines++; // packed motion samples: counted, not logged (thousands per capture)
+    else logLine(line.trim());
     const m = P.parseLine(line);
     if (!m) return;
     if (m.type === "state") m.tok = app.statusQ.shift() || null; // the STATUS this line answers; none = unsolicited
@@ -503,13 +517,21 @@
         app.dut.state = m.state === "detached" ? "idle" : m.state === "attached" ? "enum" : m.state;
         if (m.state !== "configured" || !sameDut(app.poll && app.poll.dut, m)) clearLivePoll();
         if (m.state === "configured") Object.assign(app.dut, { vid: m.vid, pid: m.pid, speed: m.speed, poll: m.poll || app.dut.poll });
+        // DUTIF lines follow DUT;state=configured: the interface map starts over
+        if (m.state === "configured" || m.state === "detached") Object.assign(app.dut, { ifs: {}, mainIf: null });
         if (m.state === "error") alert("dut", "error", `DUT 열거 실패: ${m.step} / ${m.reason}\n→ J6에 꽂힌 기기의 USB 케이블을 뽑았다 다시 꽂으세요. 계속되면 다른 케이블이나 허브 없는 직결로 시험하세요.`);
         else alert("dut", "", "");
         if (m.state !== "configured") app.dut.rate = null;
         renderBoard();
         break;
       case "dutif":
-        if (m.polled) Object.assign(app.dut, { binterval: m.binterval, periodUs: m.periodUs, svcUs: m.svcUs ?? m.periodUs, hb: m.hb || app.dut.hb, mult: m.mult });
+        // composite DUTs send one line per interface: keep each (the motion capture uses its own interface's); the
+        // summary fields follow the first polled one, like STATE (a later keyboard must not overwrite a mouse)
+        if (m.ifc !== "") app.dut.ifs = { ...app.dut.ifs, [m.ifc]: { periodUs: m.periodUs, svcUs: m.svcUs ?? m.periodUs, hb: m.hb, binterval: m.binterval, polled: m.polled } };
+        if (m.polled && (app.dut.mainIf === null || app.dut.mainIf === m.ifc)) {
+          app.dut.mainIf = m.ifc;
+          Object.assign(app.dut, { binterval: m.binterval, periodUs: m.periodUs, svcUs: m.svcUs ?? m.periodUs, hb: m.hb || app.dut.hb, mult: m.mult });
+        }
         renderBoard();
         break;
       case "dutrate":
@@ -548,6 +570,10 @@
       case "res":
         onResult(m.sample);
         break;
+      case "mcap":
+      case "mcd":
+        if (app.motionCap && app.motionCap.col.add(m)) motionFinish(app.motionCap);
+        break;
       case "prd":
       case "pollrate":
         if (app.pollCap && app.pollCap.col.add(m)) finishCapture(app.pollCap);
@@ -579,6 +605,7 @@
       }
       case "stopped":
         dropCapture("STOP: 보드가 폴링레이트 캡처를 버렸습니다.");
+        motionDrop();
         unconfirmIdle();
         queryStatus();
         app.boardRun = false;
@@ -859,7 +886,7 @@
   }
 
   async function start() {
-    if (!canStart()) return;
+    if (!canStart() || app.view === "motion") return;
     const blocked = startBlockedReason();
     if (blocked) return alert("run", "error", blocked);
     const name = $("deviceName").value.trim();
@@ -1160,6 +1187,215 @@
     return s ? sessionPolling(s) : null;
   }
 
+  // ------------------------------------------------------------ 모션 플롯 (MCAP, firmware 0.11.7+; supplementary)
+  const MOTION_VIEW_NOTE = "모션 플롯 탭: 위 ‘기록 시작’으로 기록합니다. 지연 측정은 ‘클릭·키 지연’ / ‘센서(움직임) 지연’ 탭에서 시작하세요.";
+  function noMcapNote(fw = app.board.fw) {
+    return `펌웨어 ${fw ? P.parseFw(fw).version : "?"}에는 모션 캡처(MCAP)가 없습니다 (0.11.7 이상 필요). CSV 불러오기는 됩니다.`;
+  }
+  function canMotion() {
+    return canStart() && P.hasMcap(app.board.fw) && app.dut.state === "configured";
+  }
+  function motionDrop() {
+    const cap = app.motionCap;
+    if (!cap) return;
+    app.motionCap = null;
+    cap.resolve(false);
+  }
+  function motionFinish(cap) {
+    if (app.motionCap !== cap) return;
+    app.motionCap = null;
+    logLine(`(모션 기록: MCD ${app.mcdLines}줄, 리포트 ${cap.col.count}개 받음)`);
+    showMotion(cap.col.result(), { source: "board", fw: cap.fw, dut: cap.dut, device: cap.device, measuredAt: cap.measuredAt, secs: cap.secs, mock: cap.mock });
+    cap.resolve(true);
+  }
+  // analysis against the captured interface's declared report period, else the median
+  function showMotion(cap, meta) {
+    const d = meta.dut || {};
+    const nom = MO.nominal(cap, d);
+    const an = MO.analyze(cap, { nominalUs: nom.periodUs, hb: nom.hb });
+    app.motion = { cap, an, path: MO.path(cap), meta, nom };
+    const l = cap.link;
+    // lost lines are never hidden: a tail cut off (done n= / lines= beyond what arrived) counts too
+    alert(
+      "motion",
+      MO.linkLoss(l) ? "warn" : "",
+      MO.linkLoss(l)
+        ? `PC가 기록 일부를 받지 못했습니다: 구멍 ${l.gaps}곳, 줄 ${l.missingLines}개, 리포트 ${l.missingSamples}개${l.badLines ? `, 깨진 줄 ${l.badLines}개` : ""}${l.tailLost ? " (끝부분 잘림)" : ""}. 구멍 앞뒤 간격은 통계에서 빠집니다. 다시 기록하거나 다른 USB 포트·케이블로 시험하세요.`
+        : "",
+    );
+    renderMotion();
+    syncControls();
+  }
+  const sleep2 = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Arm, the person moves the mouse; the board streams every report while it records and ends after the window
+  // (board clock). STOP (Stop button / Esc) discards it on the board.
+  async function motionStart() {
+    if (!canMotion()) return;
+    const secs = Number($("motionSecs").value);
+    if (!Number.isInteger(secs) || secs < 1 || secs > 20) return alert("motion", "error", "기록 시간은 1–20초 사이의 정수로 넣으세요.");
+    alert("motion", "", "");
+    const op = ++app.op;
+    const alive = () => app.op === op && app.link === "connected" && app.phase === "motion" && !!app.t;
+    motionDrop();
+    const cap = { col: MO.collector(), dut: { ...app.dut, rate: undefined, diag: undefined }, fw: app.board.fw, device: $("deviceName").value.trim(), measuredAt: new Date().toISOString(), secs, mock: app.t && app.t.kind === "mock" };
+    cap.finished = new Promise((resolve) => (cap.resolve = resolve));
+    app.motionCap = cap;
+    app.mcdLines = 0;
+    setPhase("motion");
+    const meta = $("motionMeta");
+    try {
+      const reply = await request(`MCAP ${secs * 1000}`, (m, raw) => (m.type === "mcap" && m.state === "armed") || raw.startsWith("ERR;cmd=MCAP"), "MCAP", op);
+      if (!alive()) return;
+      if (reply.type === "err") throw new Error({ busy: "보드가 다른 측정 중입니다", nodut: "DUT가 없습니다", unknown: "이 펌웨어에는 MCAP가 없습니다", args: "인자 오류" }[reply.reason] || `MCAP → ERR ${reply.reason}`);
+      // first motion
+      const t0 = performance.now();
+      while (!cap.col.started && performance.now() - t0 < MOTION_START_MS) {
+        meta.textContent = `기록 대기: 마우스를 움직이면 시작합니다 (${Math.ceil((MOTION_START_MS - (performance.now() - t0)) / 1000)}초 남음)…`;
+        if ((await Promise.race([cap.finished, sleep2(200).then(() => null)])) !== null) break;
+        if (!alive()) return;
+      }
+      if (!alive()) return;
+      if (!cap.col.started) {
+        await request("MCAP OFF", (m, raw) => (m.type === "mcap" && (m.state === "idle" || m.state === "ending")) || raw.startsWith("ERR;cmd=MCAP"), "MCAP OFF", op).catch(() => null);
+        if (!alive()) return;
+        if (!cap.col.started) throw new Error(`${MOTION_START_MS / 1000}초 동안 움직임이 없었습니다`);
+      }
+      // the window, then the tail of the stream
+      const t1 = performance.now();
+      const deadline = secs * 1000 + MOTION_TAIL_MS;
+      let got = null;
+      while (got === null && performance.now() - t1 < deadline) {
+        meta.textContent = `기록 중: 리포트 ${cap.col.count.toLocaleString("ko-KR")}개 받음 (${Math.min(secs, Math.floor((performance.now() - t1) / 1000))} / ${secs}초)…`;
+        got = await Promise.race([cap.finished, sleep2(250).then(() => null)]);
+        if (!alive()) return;
+      }
+      if (got === null) {
+        // no done line in time: OFF ends it on the board; what arrives is still shown with its gaps counted
+        await request("MCAP OFF", (m, raw) => (m.type === "mcap" && (m.state === "idle" || m.state === "ending")) || raw.startsWith("ERR;cmd=MCAP"), "MCAP OFF", op).catch(() => null);
+        if (!alive()) return;
+        got = await Promise.race([cap.finished, sleep2(POLL_DUMP_MS).then(() => null)]);
+        if (!alive()) return;
+        if (got === null) throw new Error("기록 끝 표시(MCAP;state=done)가 제시간에 오지 않았습니다");
+      }
+      if (!got) throw new Error("기록이 버려졌습니다");
+      setPhase("idle");
+      queryStatus();
+    } catch (e) {
+      if (!alive()) return; // STOP or disconnect owns the state
+      motionDrop();
+      alert("motion", "error", `모션 기록 실패: ${e.message}`);
+      setPhase("idle");
+      renderMotion();
+    }
+  }
+  function motionExport() {
+    const m = app.motion;
+    if (!m) return;
+    const d = m.meta.dut || {};
+    const meta = { page: PAGE, source: m.meta.source, fw: m.meta.fw || "", device: m.meta.device || "", measured_at: m.meta.measuredAt || "", secs: m.meta.secs || null, mock: !!m.meta.mock, dut: { vid: d.vid || "", pid: d.pid || "", speed: d.speed || "", binterval: d.binterval ?? null, periodUs: d.periodUs ?? null, hb: d.hb || "" } };
+    const name = (m.meta.device || "dut").replace(/[^\w가-힣.-]+/g, "_").slice(0, 40);
+    const stamp = (m.meta.measuredAt || new Date().toISOString()).replace(/[:.]/g, "-").slice(0, 19);
+    download(`itlubs-motion-${name}-${stamp}.csv`, "text/csv;charset=utf-8", "\uFEFF" + MO.toCsv(m.cap, meta));
+  }
+  function motionImport(ev) {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    file
+      .text()
+      .then((text) => {
+        const { cap, meta } = MO.fromCsv(text);
+        alert("motion", "", "");
+        showMotion(cap, { source: "csv", fileName: file.name, fw: meta.fw, device: meta.device, measuredAt: meta.measured_at, secs: meta.secs, mock: meta.mock, dut: meta.dut || {} });
+      })
+      .catch((e) => alert("motion", "error", `CSV 불러오기 실패: ${e.message}`))
+      .finally(() => (ev.target.value = ""));
+  }
+  function mtile(label, value, sub = "", warn = false) {
+    const div = document.createElement("div");
+    div.className = "mtile";
+    div.dataset.warn = String(!!warn);
+    const s1 = document.createElement("small");
+    s1.textContent = label;
+    const b = document.createElement("b");
+    b.textContent = value;
+    div.append(s1, b);
+    if (sub) {
+      const s2 = document.createElement("small");
+      s2.textContent = sub;
+      div.append(s2);
+    }
+    return div;
+  }
+  function renderMotion() {
+    const m = app.motion;
+    const box = $("motionStats");
+    box.textContent = "";
+    if (app.phase !== "motion") $("motionMeta").textContent = m ? motionMetaText(m) : "아직 기록이 없습니다.";
+    if (m) {
+      const a = m.an, cap = m.cap, b = cap.board, l = cap.link;
+      const n = cap.t.length;
+      const durS = n ? cap.t[n - 1] / 1e6 : 0;
+      const pct = (x) => (x === null || x === undefined ? "—" : `${fmt(100 * x, 1)} %`);
+      box.append(mtile("리포트", `${n.toLocaleString("ko-KR")}개`, `${fmt(durS, 2)} s 동안`));
+      if (a.ok) {
+        box.append(
+          mtile("평균 간격", `${fmt(a.meanUs, 2)} µs`, `중앙값 ${fmt(a.medianUs, 2)} µs`),
+          mtile("리포트율 (1e6 / 평균)", `${fmt(a.hz, 0)} Hz`, `중앙값 기준 ${fmt(a.medianHz, 0)} Hz`),
+          mtile("지터 σ", `${fmt(a.stdUs, 2)} µs`, `간격 ${fmt(a.minUs, 1)} – ${fmt(a.maxUs, 1)} µs`),
+          mtile("지터 p99", `${fmt(a.jitterP99Us, 2)} µs`, `|간격 − 기준 ${fmt(a.nominalUs, 2)} µs| (${a.nominalFrom === "declared" ? "선언" : "중앙값"})`),
+          mtile("건너뜀 간격 (≈ k × 기준)", a.skipped === null ? "고대역: 분류 안 함" : `${a.skipped}개`, a.skipped === null ? "" : `빠진 리포트 약 ${a.missedReports}개`, a.skipped > 0),
+          mtile("중복 간격 (≈ 0)", a.duplicated === null ? "고대역: 분류 안 함" : `${a.duplicated}개`, a.offNominal === null ? "" : `기준 밖 그 밖의 간격 ${a.offNominal}개`, a.duplicated > 0),
+        );
+      } else box.append(mtile("간격 통계", "계산 안 함", a.reason, true));
+      box.append(
+        mtile("움직임 0 리포트", `${a.zeroMotion}개`, pct(a.zeroShare)),
+        mtile("통계에서 뺀 간격", `${(a.idleGaps || 0) + (a.lossExcluded || 0)}개`, `멈춤 ${a.idleGaps || 0} · 손실 가능 ${a.lossExcluded || 0}`),
+        mtile("이동 거리", `${fmt(m.path.distance, 0)} counts`, `순 이동 ${fmt(m.path.net, 0)} counts`),
+      );
+      // what the board or the link lost: never hidden
+      const drop = b ? b.drop : null, lost = b ? b.lost : null;
+      box.append(
+        mtile("보드 버퍼 넘침 (버린 리포트)", drop === null ? "—" : `${drop}개`, "CDC가 느려 보드가 버림", drop > 0),
+        mtile("USB 손실 가능 표시", lost === null ? "—" : `${lost}개`, "보드 USB 호스트의 손실 플래그", lost > 0),
+        mtile("링크 구멍 (PC가 못 받음)", `${l.gaps || 0}곳`, `줄 ${l.missingLines} · 리포트 ${l.missingSamples}개${l.badLines ? ` · 깨진 줄 ${l.badLines}` : ""}${l.tailLost ? " · 끝 잘림" : ""}`, MO.linkLoss(l)),
+      );
+      if (b && b.clip) box.append(mtile("값 잘림 (int16/int8)", `${b.clip}개`, "dx·dy ±32767, 휠 ±127 밖", true));
+    }
+    drawMotion();
+  }
+  function motionMetaText(m) {
+    const mt = m.meta, d = mt.dut || {}, b = m.cap.board;
+    const src = mt.source === "csv" ? `CSV 불러옴 (${mt.fileName || "파일"})` : "보드 기록";
+    const nom = m.nom || {};
+    const ifText = m.cap.ifc !== "" ? ` · 인터페이스 ${m.cap.ifc}` : "";
+    const dut = d.vid ? `DUT ${d.vid}:${d.pid}${d.speed ? ` ${d.speed}` : ""}${ifText}${nom.periodUs ? ` · 선언 리포트 주기 ${fmt(Number(nom.periodUs), 2)} µs${Number(nom.hb) > 1 ? ` (고대역 ${nom.hb}×)` : ""}` : ""}` : `DUT 정보 없음${ifText}`;
+    const why = b ? { time: "시간 끝", max: "샘플 한도", off: "중단(OFF)", dut: "DUT 빠짐" }[b.why] || b.why : "끝 표시 없음";
+    return `${src} · ${mt.device || "기기 이름 없음"} · ${dut} · FW ${mt.fw || "?"} · ${mt.measuredAt ? new Date(mt.measuredAt).toLocaleString("ko-KR") : ""} · 끝: ${why}${mt.mock ? " · 가상 보드 (실측 아님)" : ""} · 보조 측정: 기본 폴링 지표는 결과의 실 폴링레이트`;
+  }
+  function drawMotion() {
+    if ($("motionForm").hidden) return;
+    const css = getComputedStyle(document.documentElement);
+    const c = (n) => css.getPropertyValue(n).trim();
+    const theme = { text: c("--text"), muted: c("--muted"), line: c("--line"), card: c("--card") };
+    const m = app.motion;
+    const none = app.phase === "motion" ? "기록 중…" : "기록하거나 CSV를 불러오면 여기에 그려집니다.";
+    if (!m) {
+      for (const id of ["mpInterval", "mpHist", "mpXY", "mpPath"]) MP.timeSeries($(id), theme, [], { empty: none });
+      return;
+    }
+    const a = m.an;
+    const iv = MO.intervalSeries(m.cap);
+    const nominal = a.ok ? a.nominalUs : null;
+    const yMax = a.ok ? Math.max(3 * nominal, a.p99Us * 1.5) : undefined;
+    MP.timeSeries($("mpInterval"), theme, [{ x: iv.x, y: iv.y, color: c("--accent"), label: "간격 (µs)" }], { xLabel: "시간 (s)", yLabel: "간격 (µs)", yMin: 0, yMax, refs: nominal ? [{ v: nominal, label: `기준 ${fmt(nominal, 1)} µs` }] : [], empty: "간격이 없습니다." });
+    const outside = a.ok ? a.hist.below + a.hist.above : 0;
+    MP.bars($("mpHist"), theme, a.ok ? a.hist : null, { color: c("--accent"), xLabel: `간격 (µs, 멈춤·손실 구간 제외${outside ? ` · 범위 밖 ${outside}개: 짧음 ${a.hist.below} / 김 ${a.hist.above}` : ""})`, refs: a.ok ? [{ v: a.meanUs, label: `평균 ${fmt(a.meanUs, 1)}` }, { v: a.medianUs, label: `중앙값 ${fmt(a.medianUs, 1)}`, dash: [1.5, 3] }] : [], empty: a.reason || "값이 없습니다." });
+    const ts = Array.from(m.cap.t, (t) => t / 1e6);
+    MP.timeSeries($("mpXY"), theme, [{ x: ts, y: m.cap.dx, color: c("--press"), label: "dx" }, { x: ts, y: m.cap.dy, color: c("--release"), label: "dy" }], { xLabel: "시간 (s)", yLabel: "counts / 리포트" });
+    MP.trail($("mpPath"), theme, m.path.x, m.path.y, { color: c("--accent") });
+    $("mpInterval").setAttribute("aria-label", a.ok ? `리포트 간격 대 시간: 평균 ${fmt(a.meanUs, 1)} µs, σ ${fmt(a.stdUs, 2)} µs` : "리포트 간격 대 시간");
+  }
+
   // ------------------------------------------------------------ export
   function download(name, type, body) {
     const blob = new Blob([body], { type });
@@ -1182,10 +1418,12 @@
   const fmt = (v, d = 1) => (v === null || v === undefined || !Number.isFinite(v) ? "—" : v.toLocaleString("ko-KR", { minimumFractionDigits: d, maximumFractionDigits: d }));
 
   function setPhase(p) {
+    const was = app.phase;
     app.phase = p;
     syncControls();
     renderBoard();
     render();
+    if ((was === "motion") !== (p === "motion")) renderMotion(); // the 모션 플롯 status line follows the capture
   }
 
   // The only place that enables or disables controls: a pure function of link, phase and board state.
@@ -1193,12 +1431,14 @@
     const L = app.link;
     const p = app.phase;
     const connected = L === "connected";
-    const busy = connected && (p === "configuring" || p === "running" || p === "stopping" || p === "unconfirmed" || p === "polling");
+    const busy = connected && (p === "configuring" || p === "running" || p === "stopping" || p === "unconfirmed" || p === "polling" || p === "motion");
     $("connectBtn").disabled = L !== "off";
     $("useMock").disabled = L !== "off";
     $("disconnectBtn").disabled = !connected;
-    $("startBtn").disabled = !canStart();
+    $("startBtn").disabled = !canStart() || app.view === "motion";
     $("pollBtn").disabled = !canPoll();
+    $("motionBtn").disabled = !canMotion();
+    $("motionCsv").disabled = !app.motion || busy;
     $("pollBtn").title = connected && app.board.fw && !P.hasPollrate(app.board.fw) ? noPollrateNote() : "";
     // Stop: always while connecting or connected (STOP on an idle board is harmless); while disconnecting the
     // disconnect itself sends STOP and nothing is enabled
@@ -1206,6 +1446,7 @@
     const lock = busy || L === "disconnecting";
     $("tabClick").disabled = lock;
     $("tabSensor").disabled = lock;
+    $("tabMotion").disabled = lock;
     const stimKind = $("stimMode").value;
     const stimOff = !stimAvailable();
     const stimDisabled = { stimMode: stimOff, stimSpread: stimOff || stimKind === "fixed", stimSeed: stimOff || stimKind === "fixed", stimBlock: stimOff || stimKind !== "ab" };
@@ -1221,7 +1462,8 @@
     pill.textContent = { off: "연결 안 됨", connecting: "연결 중…", disconnecting: "연결 해제 중…", connected: kind === "mock" ? "가상 보드 연결됨" : "보드 연결됨" }[L];
     // why a control is off, next to it (title for hover, inline text where there is room)
     const blocked = startBlockedReason();
-    $("startBtn").title = connected && p === "idle" ? blocked : busy ? "측정이 끝나거나 정지한 뒤에 시작할 수 있습니다." : blocked;
+    $("startBtn").title = app.view === "motion" ? MOTION_VIEW_NOTE : connected && p === "idle" ? blocked : busy ? "측정이 끝나거나 정지한 뒤에 시작할 수 있습니다." : blocked;
+    $("motionWhy").textContent = !connected ? "보드를 연결하면 기록할 수 있습니다 (CSV 불러오기는 언제나 가능)." : busy ? "" : app.board.fw && !P.hasMcap(app.board.fw) ? noMcapNote() : app.dut.state !== "configured" ? "DUT가 준비되어야 기록할 수 있습니다." : blocked;
     $("pollWhy").textContent = !connected ? "" : busy ? "" : !P.hasPollrate(app.board.fw) && app.board.fw ? noPollrateNote() : app.dut.state !== "configured" ? "DUT가 준비되어야 잴 수 있습니다." : blocked;
     $("lockHint").hidden = !busy;
     $("resetSettings").disabled = lock;
@@ -1233,12 +1475,13 @@
     $("runState").textContent = !connected
       ? { off: "보드를 연결하세요.", connecting: "연결 중…", disconnecting: "연결 해제 중 (STOP 확인 대기)…" }[L]
       : {
-          idle: startBlockedReason() || "준비됨. 설정을 확인하고 측정을 시작하세요.",
+          idle: startBlockedReason() || (app.view === "motion" ? MOTION_VIEW_NOTE : "준비됨. 설정을 확인하고 측정을 시작하세요."),
           configuring: "보드 설정 중…",
           running: "측정 중…",
           stopping: "STOP 보냄, STOPPED 기다리는 중…",
           unconfirmed: "STOP 확인 없음: 보드가 아직 움직일 수 있습니다. 다시 중지하세요.",
           polling: "리포트 간격 측정 중: 마우스를 계속 움직이세요 (최대 8초)…",
+          motion: "모션 기록 중: 마우스를 움직이세요 (정지는 STOP)…",
         }[p];
   }
 
@@ -1454,7 +1697,7 @@
       $("resultMeta").textContent = `${s.deviceName} · ${what} · ${stimText(s)} · FW ${s.board.fw}${s.mock ? " · 가상 보드 (실측 아님)" : ""}`;
     } else $("resultMeta").textContent = "아직 측정 결과가 없습니다.";
     const has = !!(s && s.samples.length);
-    const busy = app.phase === "running" || app.phase === "configuring" || app.phase === "stopping" || app.phase === "unconfirmed" || app.phase === "polling";
+    const busy = app.phase === "running" || app.phase === "configuring" || app.phase === "stopping" || app.phase === "unconfirmed" || app.phase === "polling" || app.phase === "motion";
     $("exportCsv").disabled = !has || busy;
     $("exportJson").disabled = !has || busy;
     const exportWhy = !has ? "측정 결과가 생기면 저장할 수 있습니다." : busy ? "측정이 끝나거나 정지한 뒤에 저장할 수 있습니다." : "";
@@ -1931,14 +2174,20 @@
   }
 
   // ------------------------------------------------------------ form
+  // mode: click | sensor (latency runs, remembered) | motion (the supplementary 모션 플롯 tab; app.mode stays)
   function setMode(mode) {
-    app.mode = mode;
-    for (const [id, m] of [["tabClick", "click"], ["tabSensor", "sensor"]]) {
-      $(id).setAttribute("aria-selected", String(mode === m));
-      $(id).tabIndex = mode === m ? 0 : -1; // roving tabindex: arrow keys move between the tabs
+    app.view = mode === "motion" ? "motion" : "latency";
+    if (mode !== "motion") app.mode = mode;
+    const shown = app.view === "motion" ? "motion" : app.mode;
+    for (const [id, m] of [["tabClick", "click"], ["tabSensor", "sensor"], ["tabMotion", "motion"]]) {
+      $(id).setAttribute("aria-selected", String(shown === m));
+      $(id).tabIndex = shown === m ? 0 : -1; // roving tabindex: arrow keys move between the tabs
     }
-    $("clickForm").hidden = mode !== "click";
-    $("sensorForm").hidden = mode !== "sensor";
+    $("clickForm").hidden = shown !== "click";
+    $("sensorForm").hidden = shown !== "sensor";
+    $("motionForm").hidden = shown !== "motion";
+    $("stimBox").hidden = shown === "motion";
+    if (shown === "motion") renderMotion();
     renderEstimates();
     if (!app.session) {
       renderTable(null);
@@ -2005,11 +2254,16 @@
       setMode("sensor");
       saveSettings();
     });
+    $("tabMotion").addEventListener("click", () => {
+      setMode("motion");
+      syncControls();
+    });
     $("setupCard").querySelector('[role="tablist"]').addEventListener("keydown", (ev) => {
-      const tabs = [$("tabClick"), $("tabSensor")];
+      const tabs = [$("tabClick"), $("tabSensor"), $("tabMotion")];
       const i = tabs.indexOf(document.activeElement);
       if (i < 0) return;
-      const next = { ArrowRight: (i + 1) % 2, ArrowLeft: (i + 1) % 2, Home: 0, End: 1 }[ev.key];
+      const k = tabs.length;
+      const next = { ArrowRight: (i + 1) % k, ArrowLeft: (i + k - 1) % k, Home: 0, End: k - 1 }[ev.key];
       if (next === undefined || tabs[next].disabled) return;
       ev.preventDefault();
       tabs[next].focus();
@@ -2038,6 +2292,9 @@
     $("disconnectBtn").addEventListener("click", disconnect);
     $("startBtn").addEventListener("click", start);
     $("pollBtn").addEventListener("click", pollStart);
+    $("motionBtn").addEventListener("click", motionStart);
+    $("motionCsv").addEventListener("click", motionExport);
+    $("motionImport").addEventListener("change", motionImport);
     $("stopBtn").addEventListener("click", stop);
     $("exportCsv").addEventListener("click", () => exportSession("csv"));
     $("exportJson").addEventListener("click", () => exportSession("json"));
@@ -2105,6 +2362,7 @@
       requestAnimationFrame(() => {
         resizePending = false;
         drawHistogram(lastHist);
+        if (app.view === "motion") drawMotion();
       });
     });
     setMode(savedMode);

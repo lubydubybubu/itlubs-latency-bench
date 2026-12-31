@@ -198,6 +198,8 @@ void port_marker(int on) { pin_set(P_MARKER, on, now_t); }
 void port_stop_board(void) { closers_open_calls++; }
 int dut_ready = 1;
 int port_dut_ready(void) { return dut_ready; }
+static int capture_busy; /* MCAP busy (main.c mcap_busy) */
+int port_capture_busy(void) { return capture_busy; }
 static uint32_t rng_next = 0xc0ffee01u; /* port_rng_seed: what the "hardware RNG" returns next */
 uint32_t port_rng_seed(int *hw)
 {
@@ -2233,7 +2235,23 @@ static int closer_cases(void)
                          "ERR;cmd=SOLRUN;reason=guard|") || !strstr(log_buf, "ERR;cmd=CLICKRUN;reason=guard|") ||
         closer_state || any_pin() || ctl_run_active())
         fail("closer guard latched", "%s", log_buf);
-    n += 4;
+    fake_latched = 0;
+    /* MCAP busy (0.11.7): runs are refused while the motion stream owns the CDC */
+    reset();
+    capture_busy = 1;
+    log_buf[0] = 0;
+    cmd("SOLRUN 300 50 3");
+    cmd("CLICKCH b1 gnd act");
+    cmd("CLICKRUN 100 40 3");
+    if (!strstr(log_buf, "ERR;cmd=SOLRUN;reason=busy|") || !strstr(log_buf, "ERR;cmd=CLICKRUN;reason=busy|") ||
+        ctl_run_active() || any_pin() || closer_state)
+        fail("mcap busy refuses runs", "%s", log_buf);
+    capture_busy = 0;
+    log_buf[0] = 0;
+    cmd("CLICKRUN 100 40 3");
+    if (!strstr(log_buf, "RUN;") || !ctl_run_active()) fail("run after mcap", "%s", log_buf);
+    reset();
+    n += 5;
     return n;
 }
 

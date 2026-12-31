@@ -38,6 +38,7 @@ uint32_t port_guard_latched(void);
 uint64_t tb_now(void);
 void ev_push(const struct event *e);
 int port_dut_ready(void);          /* DUT enumerated and its HID endpoints polled */
+int port_capture_busy(void);       /* MCAP capture or stream active (0.11.7): SOLRUN / CLICKRUN refused (busy) */
 /* The closer (CTRL1, J7 "클릭·키 직결") on/off; returns the command timestamp
  * (taken with the pin write in one critical section, like the solenoid gate).
  * The pin is written by guard.c (ISR-guarded like MARKER since 0.11.5: the

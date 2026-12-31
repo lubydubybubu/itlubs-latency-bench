@@ -3,7 +3,8 @@
  * Source of truth: the comment block at the top of firmware/h743/src/main.c, the out() format
  * strings in src/ctl.c, src/main.c, src/usbh.c, src/pollrate.c and src/guard.c, and the expected lines in
  * test/test_ctl.c and test/test_pollrate.c. Nothing here invents a command: the page sends only
- *   STATUS, CLICKCH, CLICKRUN, SOLRUN, DUTPOLL, POLLRATE (0.11.1+), STIM (0.11.3+), CLOSERLIM SWITCH|HALL|<max_ms> <duty_pct> (0.11.5+), STOP
+ *   STATUS, CLICKCH, CLICKRUN, SOLRUN, DUTPOLL, POLLRATE (0.11.1+), STIM (0.11.3+), CLOSERLIM SWITCH|HALL|<max_ms> <duty_pct> (0.11.5+),
+ *   MCAP <ms>|OFF (0.11.7+, 모션 플롯 tab, src/mcap.c), STOP
  * (never SOLLIM: the page reads the board's solenoid limits from STATE and keeps every sensor run inside them)
  * and every one of them passes checkCommand() (firmware limits) before it is written.
  *
@@ -31,6 +32,9 @@
   // on every SOLRUN pulse, ERR;cmd=SOLRUN;reason=hold|duty;max_ms=;duty_pct=) arrived in 0.11.6. Older firmware has no
   // solenoid limit at all: the page keeps the 0.11.6 default limits for it too (hardware/sensor-jig/README.md 4.1).
   const SOL_SINCE_PATCH = 6;
+  // Motion capture stream (MCAP <ms>|OFF -> MCAP;state=... and packed MCD lines, src/mcap.c, include/mcap.h) arrived
+  // in 0.11.7: the 모션 플롯 tab. Older firmware answers ERR;cmd=MCAP;reason=unknown.
+  const MCAP_SINCE_PATCH = 7;
 
   // Firmware limits (src/ctl.h, src/ctl.c command()).
   //   CTL_MAX_ON_MS 500: hardware guard (guard.c) cuts every actuator output after 500 ms on.
@@ -50,6 +54,7 @@
     click: { maxHoldMs: 498, maxDutyPct: 50, maxCount: 100000, minIntervalMs: 1, maxIntervalMs: 60000 },
     lineMax: 63, // CMDQ_LINE_MAX 64 incl. the terminator
     pollrate: { min: 10, max: 4000 }, // PR_MIN, PR_MAX (src/pollrate.h)
+    mcap: { minMs: 100, maxMs: 20000 }, // MCAP_MIN_MS, MCAP_MAX_MS (include/mcap.h)
     // STIM ranges (include/stim.h): hold 1..498 ms (STIM_HOLD_MAX_MS), interval <= 60000 ms (STIM_IV_MAX_MS) and
     // iv_min > hold_max (every cycle >= 1 ms off), block 1..100000 (STIM_BLOCK_MAX), phase U(0..999) µs, seed 32 bit
     stim: { maxHoldMs: 498, maxIntervalMs: 60000, maxBlock: 100000, phaseMaxUs: 999, maxSeed: 0xffffffff },
@@ -206,6 +211,11 @@
     const fw = parseFw(raw);
     return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= CLOSER_SINCE_PATCH;
   }
+  // Does this (supported) firmware have the motion capture stream (MCAP, 0.11.7+)?
+  function hasMcap(raw) {
+    const fw = parseFw(raw);
+    return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= MCAP_SINCE_PATCH;
+  }
   function hasSolLimits(raw) {
     const fw = parseFw(raw);
     return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= SOL_SINCE_PATCH;
@@ -344,13 +354,22 @@
       case "DUTIF":
         // period_us = report period polled for (svc_us / hb, may have decimals), svc_us = service interval,
         // hb = 1 | 2 | 3 | unsupported (0.11.2+; older firmware: period_us only)
-        return { type: "dutif", fields: f, periodUs: num(f.period_us), svcUs: num(f.svc_us), hb: f.hb || "", mult: num(f.mult), mps: num(f.mps), binterval: num(f.binterval), polled: f.polled === "1" };
+        return { type: "dutif", fields: f, ifc: f.if || "", periodUs: num(f.period_us), svcUs: num(f.svc_us), hb: f.hb || "", mult: num(f.mult), mps: num(f.mps), binterval: num(f.binterval), polled: f.polled === "1" };
       case "DUTRATE":
         return { type: "dutrate", ifc: f.if || "", n: num(f.n), meanUs: num(f.mean_us), minUs: num(f.min_us), maxUs: num(f.max_us), periodUs: num(f.period_us), hb: f.hb || "", reportPeriodUs: num(f.report_period_us) };
       case "DUTPOLL":
         return { type: "dutpoll", mode: f.mode || "" };
       case "POLLRATE":
         return { type: "pollrate", state: f.state || "", n: num(f.n), want: num(f.want), skipped: num(f.skipped) || 0, ifc: f.if || "", tbHz: num(f.tb_hz) };
+      case "MCAP":
+        // MCAP;state=armed;ms=;max=;tb_hz= | state=capture;if=;tb_hz=;period_ns=;hb= | state=ending|idle |
+        // state=done;n=;lines=;drop=;lost=;clip=;if=;tb_hz=;period_ns=;hb=;dur_us=;why=<time|max|off|dut>   (0.11.7+, src/mcap.c)
+        return { type: "mcap", state: f.state || "", ms: num(f.ms), max: num(f.max), tbHz: num(f.tb_hz), ifc: f.if || "", periodNs: num(f.period_ns), hb: num(f.hb), n: num(f.n), lines: num(f.lines), drop: num(f.drop) || 0, lost: num(f.lost) || 0, clip: num(f.clip) || 0, durUs: num(f.dur_us), why: f.why || "" };
+      case "MCD": {
+        // MCD;s=<line seq>;i=<first sample>;n=<samples>;t=<ticks of the first sample since sample 0>;b=<base64>   (decoded by lib/motion.js)
+        const sq = num(f.s), i = num(f.i), n = num(f.n), t = num(f.t);
+        return Number.isInteger(sq) && sq >= 0 && Number.isInteger(i) && i >= 0 && Number.isInteger(n) && n > 0 && Number.isInteger(t) && t >= 0 && (f.b || "").length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(f.b || "") ? { type: "mcd", s: sq, i, n, t, b: f.b } : { type: "other" };
+      }
       case "PRD": {
         // PRD;i=<first index>;d=<ticks>,<ticks>,...
         const d = String(f.d || "").split(",").filter((v) => /^\d+$/.test(v)).map(Number);
@@ -775,6 +794,9 @@
       case "POLLRATE":
         if (args.length === 1 && args[0] === "OFF") return "";
         return args.length === 1 && isInt(ints[0]) && ints[0] >= LIMITS.pollrate.min && ints[0] <= LIMITS.pollrate.max ? "" : "POLLRATE 인자 오류";
+      case "MCAP":
+        if (args.length === 1 && args[0] === "OFF") return "";
+        return args.length === 1 && isInt(ints[0]) && ints[0] >= LIMITS.mcap.minMs && ints[0] <= LIMITS.mcap.maxMs ? "" : "MCAP 인자 오류";
       case "CLICKCH":
         if (args.length === 1 && args[0] === "off") return "";
         return args.length === 3 && checkTarget(args[0]) && WIRINGS.includes(args[1]) && ONSETS.includes(args[2]) ? "" : "CLICKCH 인자 오류";
@@ -856,5 +878,5 @@
     motion: "MOTION 엣지 (J13)",
   };
 
-  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
+  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, MCAP_SINCE_PATCH, hasMcap, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
 });

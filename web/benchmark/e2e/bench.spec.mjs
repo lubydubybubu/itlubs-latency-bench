@@ -22,7 +22,7 @@ async function open(page, mockOptions = {}) {
   return errors;
 }
 
-async function connectMock(page, fw = "0.11.6") {
+async function connectMock(page, fw = "0.11.7") {
   await page.check("#useMock");
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
@@ -91,7 +91,7 @@ test("click/key mode: connect, run, stats, histogram, CSV and JSON export", asyn
   const csv = await download(page, "#exportCsv");
   expect(csv.name).toMatch(/^itlubs-h743_click_.+_virtual\.csv$/);
   expect(csv.text).toContain("# device_name,가상 유선 마우스");
-  expect(csv.text).toContain("# firmware,0.11.6");
+  expect(csv.text).toContain("# firmware,0.11.7");
   expect(csv.text).toContain("# virtual_board,yes");
   expect(csv.text).toContain("# hold_ms,15");
   const rows = csvBody(csv.text);
@@ -294,7 +294,7 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("보드 연결됨");
   await expect(page.locator("#infoLink")).toHaveText("Web Serial · CONTROL CDC");
-  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.6 · 지원");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.7 · 지원");
   const serial = await page.evaluate(() => window.__serial);
   expect(serial.filters).toEqual([{ usbVendorId: 0x1209, usbProductId: 0x0001 }]);
   await page.fill("#deviceName", "serial path");
@@ -881,7 +881,7 @@ test("step flow and status bar follow connect, DUT, name, run and results; disab
   await page.fill("#deviceName", "");
   await connectMock(page);
   await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "ok");
-  await expect(page.locator("#chipFw")).toContainText("0.11.6");
+  await expect(page.locator("#chipFw")).toContainText("0.11.7");
   await expect(page.locator("#chipDut")).toHaveAttribute("data-kind", "ok");
   await expect(page.locator("#chipDut")).toContainText("1209:");
   await expect(page.locator("#chipGuard")).toContainText("정상");
@@ -1850,3 +1850,145 @@ for (const [why, act, text] of [
     expect(await page.evaluate(() => window.benchApp.t.board.run)).toBeNull();
   });
 }
+
+// ------------------------------------------------------------ 모션 플롯 tab (MCAP, firmware 0.11.7+; supplementary)
+test("모션 플롯 tab: record on the virtual board, stats and plots, CSV export and import, latency start stays off", async ({ page }) => {
+  const errors = await open(page, { preset: "hs-8k" });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 8 kHz 마우스");
+  await page.click("#tabMotion");
+  await expect(page.locator("#tabMotion")).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("#motionForm")).toBeVisible();
+  await expect(page.locator("#clickForm")).toBeHidden();
+  await expect(page.locator("#stimBox")).toBeHidden();
+  await expect(page.locator("#motionForm")).toContainText("기본 지표는 결과의 ‘실 폴링레이트’");
+  // the latency Start is off in this tab, with the reason
+  await expect(page.locator("#startBtn")).toBeDisabled();
+  await expect(page.locator("#startBtn")).toHaveAttribute("title", /모션 플롯 탭/);
+  await page.fill("#motionSecs", "2");
+  await page.click("#motionBtn");
+  await expect(page.locator("#runState")).toContainText("모션 기록 중");
+  await expect(page.locator("#motionBtn")).toBeDisabled();
+  await expect(page.locator("#tabClick")).toBeDisabled();
+  await expect(page.locator("#motionStats .mtile")).not.toHaveCount(0, { timeout: 15_000 });
+  await expect(page.locator("#runState")).not.toContainText("모션 기록 중");
+  const rate = page.locator("#motionStats .mtile", { hasText: "리포트율" });
+  await expect(rate.locator("b")).toHaveText(/^[78],\d{3} Hz$/);
+  await expect(page.locator("#motionStats .mtile", { hasText: "건너뜀 간격" })).toBeVisible();
+  await expect(page.locator("#motionStats .mtile", { hasText: "링크 구멍" }).locator("b")).toHaveText("0곳");
+  await expect(page.locator('.alert[data-key="motion"]')).toHaveCount(0);
+  await expect(page.locator("#motionMeta")).toContainText("보드 기록");
+  await expect(page.locator("#motionMeta")).toContainText("가상 보드 (실측 아님)");
+  for (const id of ["mpInterval", "mpHist", "mpXY", "mpPath"]) expect(await page.locator(`#${id}`).evaluate((c) => c.width > 0 && c.height > 0)).toBe(true);
+  expect(await page.locator("#log").textContent()).not.toContain("MCD;"); // thousands of packed lines are not logged
+  const csv = await download(page, "#motionCsv");
+  expect(csv.name).toMatch(/^itlubs-motion-.+\.csv$/);
+  const body = csv.text.replace(/^﻿/, "");
+  expect(body.split("\n")[0]).toMatch(/^# itlubs-bench motion capture/);
+  expect(body.split("\n")[2]).toBe("index,t_us,dt_us,dx,dy,buttons,wheel,flags");
+  // import it back: same numbers
+  const before = await rate.locator("b").textContent();
+  await page.setInputFiles("#motionImport", { name: "back.csv", mimeType: "text/csv", buffer: Buffer.from(csv.text) });
+  await expect(page.locator("#motionMeta")).toContainText("CSV 불러옴 (back.csv)");
+  await expect(rate.locator("b")).toHaveText(before);
+  await page.setInputFiles("#motionImport", { name: "bad.csv", mimeType: "text/csv", buffer: Buffer.from("index,latency\n") });
+  await expect(page.locator('.alert[data-key="motion"]')).toContainText("CSV 불러오기 실패");
+  // back to the latency tabs: Start works again
+  await page.click("#tabClick");
+  await expect(page.locator("#stimBox")).toBeVisible();
+  await expect(page.locator("#startBtn")).toBeEnabled();
+  expect(errors).toEqual([]);
+  if (shots) {
+    await page.click("#tabMotion");
+    await page.addStyleTag({ content: ".top, .dock { display: none !important; }" }); // sticky bars would cover the panel
+    await page.locator("#motionForm").screenshot({ path: path.join(shots, "motion-plot.png") });
+  }
+});
+
+test("모션 플롯 tab: STOP discards the recording; firmware before 0.11.7 says why; CSV import works without a board", async ({ page }) => {
+  await open(page, { mcapDeliverMs: 4000 });
+  await page.click("#tabMotion");
+  await expect(page.locator("#motionWhy")).toContainText("CSV 불러오기는 언제나 가능");
+  await connectMock(page);
+  await page.fill("#motionSecs", "5");
+  await page.click("#motionBtn");
+  await expect(page.locator("#runState")).toContainText("모션 기록 중");
+  await page.click("#stopBtn");
+  await expect(page.locator("#runState")).not.toContainText("모션 기록 중");
+  await expect(page.locator("#motionMeta")).toHaveText("아직 기록이 없습니다.");
+  expect(await page.evaluate(() => window.benchApp.t.board.mc)).toBeNull();
+  await page.click("#disconnectBtn");
+  await expect(page.locator("#connPill")).toHaveText("연결 안 됨");
+});
+
+for (const [order, preset, hz] of [
+  ["kbd-first", "hs-8k", 8000],
+  ["mouse-first", "hs-8k", 8000],
+  ["kbd-first", "hs-hb2", 16000],
+]) {
+  test(`모션 플롯 tab: composite DUT (${order}, ${preset}): statistics use the mouse interface the board recorded`, async ({ page }) => {
+    const errors = await open(page, { preset, dutComposite: order });
+    await connectMock(page);
+    // re-plug: DUT + one DUTIF per interface (the keyboard's 1 ms must not become the mouse's reference)
+    await page.evaluate(() => window.benchApp.t.board.attachDut());
+    await expect(page.locator("#infoDut")).toContainText("준비됨");
+    await expect(page.locator("#infoDut")).toContainText(order === "kbd-first" ? "(1000 µs)" : preset === "hs-8k" ? "(125 µs)" : "(62.5 µs)");
+    await page.click("#tabMotion");
+    await page.fill("#motionSecs", "2");
+    await page.click("#motionBtn");
+    await expect(page.locator("#motionStats .mtile")).not.toHaveCount(0, { timeout: 15_000 });
+    const mi = order === "kbd-first" ? 1 : 0;
+    await expect(page.locator("#motionMeta")).toContainText(`인터페이스 ${mi}`);
+    await expect(page.locator("#motionMeta")).toContainText(preset === "hs-8k" ? "선언 리포트 주기 125" : "선언 리포트 주기 62.5");
+    const tile = (t) => page.locator("#motionStats .mtile", { hasText: t });
+    const rateText = await tile("리포트율").locator("b").textContent();
+    const rate = Number(rateText.replace(/[^\d]/g, ""));
+    expect(Math.abs(rate - hz) / hz).toBeLessThan(0.05);
+    await expect(tile("지터 p99")).toContainText("(선언)");
+    if (preset === "hs-hb2") {
+      await expect(tile("건너뜀 간격").locator("b")).toHaveText("고대역: 분류 안 함");
+      await expect(tile("중복 간격").locator("b")).toHaveText("고대역: 분류 안 함");
+    } else {
+      await expect(tile("중복 간격").locator("b")).toHaveText(/^[0-2]개$/);
+      await expect(tile("지터 p99")).toContainText("기준 125");
+    }
+    // CSV keeps the interface and its reference
+    const csv = await download(page, "#motionCsv");
+    await page.setInputFiles("#motionImport", { name: "back.csv", mimeType: "text/csv", buffer: Buffer.from(csv.text) });
+    await expect(page.locator("#motionMeta")).toContainText("CSV 불러옴 (back.csv)");
+    await expect(page.locator("#motionMeta")).toContainText(`인터페이스 ${mi}`);
+    await expect(tile("리포트율").locator("b")).toHaveText(rateText);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("모션 플롯 tab: lines lost at the end are a gap and a warning, never 0", async ({ page }) => {
+  await open(page, { preset: "hs-8k", mcapCutTail: 2, mcapHoldLines: 3 });
+  await connectMock(page);
+  await page.click("#tabMotion");
+  await page.fill("#motionSecs", "2");
+  await page.click("#motionBtn");
+  await expect(page.locator("#motionStats .mtile")).not.toHaveCount(0, { timeout: 15_000 });
+  const gaps = page.locator("#motionStats .mtile", { hasText: "링크 구멍" });
+  await expect(gaps.locator("b")).toHaveText("2곳");
+  await expect(gaps).toContainText("줄 5");
+  await expect(gaps).toContainText("끝 잘림");
+  await expect(gaps).toHaveAttribute("data-warn", "true");
+  const al = page.locator('.alert[data-key="motion"]');
+  await expect(al).toContainText("PC가 기록 일부를 받지 못했습니다");
+  await expect(al).toContainText("끝부분 잘림");
+  // the CSV keeps the loss: imported, it still warns
+  const csv = await download(page, "#motionCsv");
+  await page.setInputFiles("#motionImport", { name: "lost.csv", mimeType: "text/csv", buffer: Buffer.from(csv.text) });
+  await expect(page.locator("#motionMeta")).toContainText("CSV 불러옴 (lost.csv)");
+  await expect(al).toContainText("끝부분 잘림");
+  await expect(gaps.locator("b")).toHaveText("2곳");
+});
+
+test("모션 플롯 tab: firmware 0.11.6 has no MCAP", async ({ page }) => {
+  await open(page, { fw: "0.11.6" });
+  await connectMock(page, "0.11.6");
+  await page.click("#tabMotion");
+  await expect(page.locator("#motionBtn")).toBeDisabled();
+  await expect(page.locator("#motionWhy")).toContainText("0.11.7 이상 필요");
+});

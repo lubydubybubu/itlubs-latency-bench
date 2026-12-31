@@ -219,6 +219,17 @@ fieldset.stim legend small { font-weight: 400; color: var(--muted); font-size: 1
 .seg button { padding: 3px 10px; font-size: 13px; }
 .seg button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 600; }
 canvas { width: 100%; height: 240px; display: block; margin-top: 6px; }
+/* 모션 플롯 tab */
+.motion-stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin: 10px 0; }
+.motion-stats:empty { display: none; }
+.motion-stats .mtile { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; background: var(--card); }
+.motion-stats .mtile b { display: block; font-size: 1.15em; font-variant-numeric: tabular-nums; }
+.motion-stats .mtile small { color: var(--muted); }
+.motion-stats .mtile[data-warn="true"] { border-color: var(--warn-line); background: var(--warn-bg); }
+.motion-plots { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 12px; }
+.motion-plots figure { margin: 0; min-width: 0; }
+.motion-plots figcaption { font-weight: 600; font-size: 0.95em; }
+.motion-plots canvas { height: 230px; }
 details.samples { margin-top: 12px; }
 details.samples > summary, details > summary { cursor: pointer; font-weight: 600; }
 #sampleCount { font-weight: 400; color: var(--muted); font-size: 13px; }

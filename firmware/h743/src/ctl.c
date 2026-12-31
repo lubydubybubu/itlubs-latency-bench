@@ -966,6 +966,8 @@ static void command(char *s)
             out("ERR;cmd=%s;reason=guard", cmd);
         else if (em_driven(tb_now())) /* EM OUT and SOL share TIM1: EMOUT OFF first */
             out("ERR;cmd=%s;reason=em_on", cmd);
+        else if (port_capture_busy()) /* MCAP streams on the same CDC: never during a run */
+            out("ERR;cmd=%s;reason=busy", cmd);
         else
             run_start(iv, du, n); /* still turns every actuator off first */
     } else if (!strcmp(cmd, "CLICKCH")) {
@@ -996,6 +998,8 @@ static void command(char *s)
             out("ERR;cmd=CLICKRUN;reason=duty;duty_pct=%lu;max_ms=%lu", (unsigned long)cl.duty, (unsigned long)cl.max_ms);
         else if (port_guard_latched())
             out("ERR;cmd=CLICKRUN;reason=guard");
+        else if (port_capture_busy()) /* MCAP streams on the same CDC: never during a run */
+            out("ERR;cmd=CLICKRUN;reason=busy");
         else
             click_start(iv, du, n);
     } else if (!strcmp(cmd, "STIM")) {

@@ -12,6 +12,10 @@
  *     occasional poll with nothing to send (pollMissRate: that interval is two periods). A stand-alone capture
  *     simulates a user moving the mouse in strokes with idle gaps between them; during SOLRUN each solenoid push
  *     makes one short burst of reports. The dump waits while a run is active, STOP discards the capture.
+ *   MCAP <ms>|OFF (fw 0.11.7+, src/mcap.c, include/mcap.h) -> MCAP;state=armed;..  then, after a simulated hand
+ *     movement (strokes of reports at the DUT's report interval, pauses, some zero-motion reports, a button press),
+ *     MCAP;state=capture, packed MCD lines (the firmware's encoding) and MCAP;state=done  | ERR;cmd=MCAP;reason=
+ *     args|busy|nodut. Runs and POLLRATE are refused (busy) while it is busy; STOP discards it.
  *   STIM [OFF|FIXED | RAND a b c d [seed] | AB|ABX block a b c d [seed]] (fw 0.11.3+, src/stim.c): same parsing,
  *     clamp, one-shot arming, STOP disarm and busy rule; the same splitmix64 / xorshift64* draws in the same order,
  *     so a seed replays the firmware's schedule. RES lines get ;stim=;blk=;iv_us=;hold_us=;phase_us=;dt_us=, RUN and
@@ -215,13 +219,47 @@
   }
   // include/ctl.h CTL_SOL_MAX_MS / CTL_SOL_DUTY_PCT (0.11.6)
   const SOL_DEFAULT = { prof: "default", maxMs: 100, duty: 20 };
+  // include/mcap.h packed sample: flags, uvarint dt, [zigzag dx, dy], [buttons], [zigzag wheel]
+  function mcapPack(s, withBtn) {
+    const uv = (v, o) => {
+      while (v >= 0x80) {
+        o.push((v & 0x7f) | 0x80);
+        v = Math.floor(v / 128);
+      }
+      o.push(v);
+    };
+    const zz = (v) => (v < 0 ? -2 * v - 1 : 2 * v);
+    let f = s.flags & 0x03;
+    if (withBtn) f |= 0x04;
+    if (s.wheel) f |= 0x08;
+    if (s.dx || s.dy) f |= 0x10;
+    const o = [f];
+    uv(s.dt, o);
+    if (f & 0x10) {
+      uv(zz(s.dx), o);
+      uv(zz(s.dy), o);
+    }
+    if (f & 0x04) o.push(s.buttons & 0xff);
+    if (f & 0x08) uv(zz(s.wheel), o);
+    return o;
+  }
+  const B64C = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  function base64(bytes) {
+    let s = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+      const v = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+      s += B64C[(v >> 18) & 63] + B64C[(v >> 12) & 63] + (i + 1 < bytes.length ? B64C[(v >> 6) & 63] : "=") + (i + 2 < bytes.length ? B64C[v & 63] : "=");
+    }
+    return s;
+  }
+
   const hex8 = (n) => `0x${(n >>> 0).toString(16).padStart(8, "0")}`;
 
   class MockBoard {
     constructor(opts = {}) {
       const preset = PRESETS[opts.preset] || {};
       this.o = {
-        fw: "0.11.6",
+        fw: "0.11.7",
         reset: "por", // STATE reset= (0.11.5+)
         linkFailsafe: true, // 0.11.5+: detach() while a run or closure is active = DTR drop -> FAILSAFE port
         seed: 1,
@@ -242,6 +280,11 @@
         pollMissRate: 0.01, // share of polls with nothing new to send (that interval is two periods)
         latencyJitterUs: 4, // extra MCU jitter on top of the U(0, poll period) wait (µs, uniform 0..x)
         pollStandaloneMs: 1200, // stand-alone capture: deliver the dump after at most this long (a test double)
+        mcapDeliverMs: 1500, // MCAP: deliver the stream after at most this long (a test double)
+        mcapHoldLines: 0, // tests: MCD lines (by order) the "host" never receives: the page must count them as missing
+        mcapDrop: 0, // tests: samples the board reports as dropped (ring full) in its done line, flagged on one sample
+        mcapCutTail: 0, // tests: the last MCD lines the "host" never receives (lost tail; the done line still arrives)
+        dutComposite: "", // "kbd-first" | "mouse-first": a composite DUT with a 1 ms keyboard interface next to the mouse
         ...preset,
         ...opts,
       };
@@ -262,6 +305,7 @@
       this.guardLatched = 0;
       this.lost = 0;
       this.pr = null; // POLLRATE capture { state: armed|capture|dump, want, d: ticks[], lastUs, pending }
+      this.mc = null; // MCAP capture { ms }
       this.sent = []; // every line received (tests)
       this.stim = null; // armed STIM config (one-shot), null = fixed
       this.hbSlot = 0;
@@ -511,8 +555,8 @@
       this.o.dut = "configured";
       this.emit("DUT;state=attached");
       this.at(this.sched.now() + 200, () => {
-        this.emit(`DUT;state=configured;vid=${this.o.dutVid};pid=${this.o.dutPid};speed=${this.o.dutSpeed};ifaces=1;poll=${this.dutPoll}`);
-        this.emit(this.dutif());
+        this.emit(`DUT;state=configured;vid=${this.o.dutVid};pid=${this.o.dutPid};speed=${this.o.dutSpeed};ifaces=${this.o.dutComposite ? 2 : 1};poll=${this.dutPoll}`);
+        for (const l of this.dutifs()) this.emit(l);
       });
     }
     detachDut() {
@@ -578,12 +622,31 @@
     reportPeriodUs() {
       return this.dutPoll === "frame" && this.o.dutSpeed !== "high" ? 1000 : this.dutPoll === "frame" ? 125 / this.hb() : this.o.dutPeriodUs;
     }
+    // composite DUT (dutComposite): interface number of the mouse; the keyboard (1 ms, hb 1) takes the other one
+    mouseIf() {
+      return this.o.dutComposite === "kbd-first" ? 1 : 0;
+    }
+    // STATE describes the first polled interface (src/main.c): the keyboard when it comes first
+    kbdFirst() {
+      return this.o.dutComposite === "kbd-first";
+    }
     dutif() {
       const hb = this.o.dutHb === "unsupported" ? "unsupported" : String(this.hb());
       const mult = this.o.dutHb === "unsupported" ? 1 : this.hb() - 1;
+      const n = this.mouseIf();
       if (this.fwPatch() < 2)
-        return `DUTIF;if=0;ep=0x81;mps=${this.o.dutMps};mult=${mult};binterval=${this.o.dutBinterval};period_us=${this.o.dutPeriodUs};proto=report;polled=1;xy=1;buttons=1;keys=0;ids=0`;
-      return `DUTIF;if=0;ep=0x81;mps=${this.o.dutMps};mult=${mult};binterval=${this.o.dutBinterval};period_us=${fmtUs(this.o.dutPeriodUs)};svc_us=${this.svcUs()};hb=${hb};proto=report;polled=1;xy=1;buttons=1;keys=0;ids=0`;
+        return `DUTIF;if=${n};ep=0x8${n + 1};mps=${this.o.dutMps};mult=${mult};binterval=${this.o.dutBinterval};period_us=${this.o.dutPeriodUs};proto=report;polled=1;xy=1;buttons=1;keys=0;ids=0`;
+      return `DUTIF;if=${n};ep=0x8${n + 1};mps=${this.o.dutMps};mult=${mult};binterval=${this.o.dutBinterval};period_us=${fmtUs(this.o.dutPeriodUs)};svc_us=${this.svcUs()};hb=${hb};proto=report;polled=1;xy=1;buttons=1;keys=0;ids=0`;
+    }
+    kbdif() {
+      const n = this.mouseIf() ? 0 : 1;
+      const bi = this.o.dutSpeed === "high" ? 4 : 1;
+      return `DUTIF;if=${n};ep=0x8${n + 1};mps=8;mult=0;binterval=${bi};period_us=1000;svc_us=1000;hb=1;proto=report;polled=1;xy=0;buttons=0;keys=1;ids=0`;
+    }
+    // DUTIF lines in interface order
+    dutifs() {
+      if (!this.o.dutComposite) return [this.dutif()];
+      return this.kbdFirst() ? [this.kbdif(), this.dutif()] : [this.dutif(), this.kbdif()];
     }
 
     state() {
@@ -591,10 +654,10 @@
       let line =
         `STATE;fw=itlubs-bench-${this.o.fw};tb_hz=200000000;ctl=3;run=${this.run ? 1 : 0};drops=0;guard_latched=${this.guardLatched};guard_crit_cyc=21;` +
         `dut=${this.o.dut};dut_vid=${ok ? this.o.dutVid : "0000"};dut_pid=${ok ? this.o.dutPid : "0000"};dut_speed=${ok ? this.o.dutSpeed : "none"};` +
-        `dut_binterval=${ok ? this.o.dutBinterval : 0};dut_period_us=${ok ? this.svcUs() : 0};dut_lost=${this.lost};dut_resync=0`;
+        `dut_binterval=${ok ? (this.kbdFirst() ? (this.o.dutSpeed === "high" ? 4 : 1) : this.o.dutBinterval) : 0};dut_period_us=${ok ? (this.kbdFirst() ? 1000 : this.svcUs()) : 0};dut_lost=${this.lost};dut_resync=0`;
       if (this.fwPatch() >= 2) {
-        const hb = !ok ? "0" : this.o.dutHb === "unsupported" ? "unsupported" : String(this.hb());
-        line += `;dut_hb=${hb};dut_report_period_us=${ok ? fmtUs(this.o.dutPeriodUs) : "0"};dut_pid_odd=0;dut_q_max=3;usbh_isr_max_cyc=900;usbh_isr_mean_cyc=310;rpt_max_cyc=1200;rptlog_skipped=0;tx_refused=0`;
+        const hb = !ok ? "0" : this.kbdFirst() ? "1" : this.o.dutHb === "unsupported" ? "unsupported" : String(this.hb());
+        line += `;dut_hb=${hb};dut_report_period_us=${ok ? (this.kbdFirst() ? "1000" : fmtUs(this.o.dutPeriodUs)) : "0"};dut_pid_odd=0;dut_q_max=3;usbh_isr_max_cyc=900;usbh_isr_mean_cyc=310;rpt_max_cyc=1200;rptlog_skipped=0;tx_refused=0`;
       }
       if (this.hasCloser()) {
         const c = this.cl, f = this.fs;
@@ -619,6 +682,7 @@
           if (!this.hasSol()) return this.emit(`ERR;cmd=${cmd};reason=hold`);
           return this.emit(`ERR;cmd=${cmd};reason=${lim || "hold"};max_ms=${this.sl.maxMs};duty_pct=${this.sl.duty}`);
         }
+        if (this.mc) return this.emit(`ERR;cmd=${cmd};reason=busy`);
         return this.startSensor(iv, du, n);
       }
       if (cmd === "CLICKCH") {
@@ -640,6 +704,7 @@
         if (!this.stimBaseOk(du) || lim === "hold") return this.emit("ERR;cmd=CLICKRUN;reason=hold");
         if (lim) return this.emit(`ERR;cmd=CLICKRUN;reason=duty;duty_pct=${this.cl.duty};max_ms=${this.cl.maxMs}`);
         if (this.hasCloser() && this.guardLatched) return this.emit("ERR;cmd=CLICKRUN;reason=guard");
+        if (this.mc) return this.emit("ERR;cmd=CLICKRUN;reason=busy");
         return this.startClick(iv, du, n);
       }
       if (cmd === "EMOUT") {
@@ -654,7 +719,11 @@
         this.dutPoll = a1 === "FRAME" ? "frame" : "binterval";
         return this.emit(`DUTPOLL;mode=${this.dutPoll}`);
       }
-      if (cmd === "POLLRATE" && this.hasPollrate()) return this.pollrate(a1, a2);
+      if (cmd === "MCAP" && this.fwPatch() >= 7) return this.mcap(a1, a2);
+      if (cmd === "POLLRATE" && this.hasPollrate()) {
+        if (this.mc && a1 !== "OFF") return this.emit("ERR;cmd=POLLRATE;reason=busy");
+        return this.pollrate(a1, a2);
+      }
       if (cmd === "RPTLOG") {
         this.rptLog = a1 === "ON";
         return this.emit(`RPTLOG;on=${this.rptLog ? 1 : 0}`);
@@ -744,6 +813,7 @@
       for (const id of this.timers) this.sched.clearTimeout(id);
       this.timers.clear();
       this.pr = null; // STOP discards a POLLRATE capture or dump
+      this.mc = null; // ... and an MCAP capture or its stream
       const r = this.run;
       this.run = null;
       const now = this.sched.now();
@@ -864,6 +934,87 @@
       for (let i = 0; i < n; i += 20) this.emit(`PRD;i=${i};d=${pr.d.slice(i, Math.min(n, i + 20)).join(",")}`);
       this.emit(`POLLRATE;state=done;n=${n};want=${pr.want};skipped=0;if=0;tb_hz=200000000`);
       this.pr = null;
+    }
+
+    // ---- MCAP (src/mcap.c): the stream is built here with the firmware's encoding (include/mcap.h)
+    mcap(a1, a2) {
+      if (a1 === "OFF" && a2 === undefined) {
+        const mc = this.mc;
+        if (mc && !mc.started) this.mc = null;
+        else if (mc) mc.off = true; // the simulated movement is already in: it is delivered as it is
+        return this.emit(`MCAP;state=${this.mc ? "ending" : "idle"}`);
+      }
+      const ms = a1 !== undefined && /^\d+$/.test(a1) ? parseInt(a1, 10) : NaN;
+      if (!(ms >= 100 && ms <= 20000) || a2 !== undefined) return this.emit("ERR;cmd=MCAP;reason=args");
+      if (this.run || this.pr) return this.emit("ERR;cmd=MCAP;reason=busy");
+      if (!this.dutReady()) return this.emit("ERR;cmd=MCAP;reason=nodut");
+      const mc = { ms, started: false, off: false };
+      this.mc = mc;
+      this.emit(`MCAP;state=armed;ms=${ms};max=400000;tb_hz=200000000`);
+      // a person starts moving the mouse a moment later
+      this.at(this.sched.now() + 300, () => this.mc === mc && this.mcapUser(mc));
+    }
+    // simulated hand movement for ms of board time: strokes (a loop at a varying speed) and pauses (no reports:
+    // the device NAKs), about 2 % zero-motion reports while moving, button 1 held in the middle third
+    mcapUser(mc) {
+      mc.started = true;
+      const tick = 200; // TIM2 ticks per µs
+      const endUs = mc.ms * 1000;
+      const samples = [];
+      let t = 0, phase = 0;
+      while (t < endUs && samples.length < 400000) {
+        const strokeEnd = t + this.uniform(250e3, 900e3);
+        const speed = this.uniform(0.3, 1.5); // counts per µs scale
+        for (; t < strokeEnd && t < endUs; t += this.reportIntervalUs()) {
+          phase += 0.00002 * this.reportPeriodUs();
+          const zero = this.rng() < 0.02;
+          const k = speed * this.reportPeriodUs() * 0.05;
+          samples.push({
+            tUs: t,
+            dx: zero ? 0 : Math.round(k * Math.cos(phase)) || 1,
+            dy: zero ? 0 : Math.round(k * Math.sin(phase * 1.3)),
+            wheel: this.rng() < 0.002 ? (this.rng() < 0.5 ? -1 : 1) : 0,
+            buttons: t > endUs / 3 && t < (2 * endUs) / 3 ? 1 : 0,
+          });
+        }
+        t += this.uniform(60e3, 300e3);
+      }
+      const dropAt = this.o.mcapDrop ? Math.floor(samples.length / 2) : -1;
+      // pack like src/mcap.c (whole samples per line, <= 528 bytes, buttons on the first sample of a line)
+      const lines = [];
+      let i = 0, prevT = 0;
+      while (i < samples.length) {
+        const bytes = [];
+        const first = i;
+        let prevBtn = -1, tFirst = 0;
+        for (; i < samples.length; i++) {
+          const s = samples[i];
+          const dt = i ? Math.round((s.tUs - samples[i - 1].tUs) * tick) : 0;
+          const b = mcapPack({ ...s, dt, flags: i === dropAt ? 0x02 : 0 }, s.buttons !== prevBtn);
+          if (bytes.length + b.length > 528) break;
+          if (i === first) tFirst = prevT + dt;
+          prevT += dt;
+          bytes.push(...b);
+          prevBtn = s.buttons;
+        }
+        lines.push(`MCD;s=${lines.length};i=${first};n=${i - first};t=${tFirst};b=${base64(bytes)}`);
+      }
+      const durUs = Math.round(prevT / tick);
+      this.at(this.sched.now() + Math.min(mc.ms, this.o.mcapDeliverMs), () => {
+        if (this.mc !== mc) return;
+        // the captured interface (the mouse of a composite DUT) with its period and hb, like src/mcap.c
+        const ifc = `if=${this.mouseIf()};tb_hz=200000000;period_ns=${Math.round(this.o.dutPeriodUs * 1000)};hb=${this.hb()}`;
+        this.emit(`MCAP;state=capture;${ifc}`);
+        const hold = this.o.mcapHoldLines || 0;
+        const cut = this.o.mcapCutTail || 0;
+        lines.forEach((l, k) => {
+          if (k > 0 && k <= hold) return; // lost on the host side (tests)
+          if (k >= lines.length - cut) return; // lost tail (tests)
+          this.emit(l);
+        });
+        this.emit(`MCAP;state=done;n=${samples.length};lines=${lines.length};drop=${this.o.mcapDrop || 0};lost=0;clip=0;${ifc};dur_us=${durUs};why=${mc.off ? "off" : "time"}`);
+        this.mc = null;
+      });
     }
 
     // DUTRATE once a second while a run keeps the DUT reporting
@@ -1076,5 +1227,5 @@
     };
   }
 
-  return { MockBoard, manualScheduler, parseClick, PRESETS, stimParse, stimPlanner, fmtUs };
+  return { MockBoard, manualScheduler, parseClick, PRESETS, stimParse, stimPlanner, fmtUs, mcapPack, base64 };
 });

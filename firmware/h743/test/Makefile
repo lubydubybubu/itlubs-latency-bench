@@ -34,6 +34,12 @@
 #   test_pollrate  src/pollrate.c: POLLRATE capture (start at the first motion report, one
 #                  interface, lost reports skipped), interval dump retried while the CDC is
 #                  busy, held while a run is active, OFF, STOP discards
+#   test_mcap      src/mcap.c: MCAP motion stream (0.11.7): packing (flags, LEB128, zigzag, base64
+#                  vectors), start at the first motion report of one interface, every sample of
+#                  1/4/8/16 kHz streams with jitter decoded exactly once (dt, dx, dy, buttons, wheel),
+#                  refused writes retried with the same samples, a stalled host overflows the ring
+#                  (drop counted and flagged), usbh gaps of either interface, clamping, end on time /
+#                  sample limit (24 kHz) / OFF / DUT loss, STOP silent, every line fits out()
 #   test_dutrate   src/dutrate.c: DUTRATE lines of several interfaces stay pending while the
 #                  CDC is busy and go out round-robin as it frees (no interface starves)
 #   test_stim      src/stim.c: STIM parsing and clamping to the guard limits, unbiased range
@@ -46,13 +52,14 @@ CC ?= cc
 CFLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
 CTL_SRC = ../src/ctl.c ../src/cmdq.c ../src/match.c ../src/hidparse.c ../src/loop.c ../src/stim.c
 CTL_H = ../include/ctl.h ../include/cmdq.h ../include/events.h ../include/match.h ../include/hidparse.h ../include/loop.h ../include/stim.h
-test: test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_dutrate test_stim test_rngseed
+test: test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_mcap test_dutrate test_stim test_rngseed
 	./test_ctl
 	./test_guard
 	./test_hidparse
 	./test_match
 	./test_usbh
 	./test_pollrate
+	./test_mcap
 	./test_dutrate
 	./test_stim
 	./test_rngseed
@@ -70,6 +77,8 @@ test_usbh: test_usbh.c $(USBH_SRC) ../src/hidparse.c ../src/txpace.c ../include/
 	$(CC) $(CFLAGS) -Ifake -I../include -o $@ test_usbh.c $(USBH_SRC) ../src/hidparse.c ../src/txpace.c
 test_pollrate: test_pollrate.c ../src/pollrate.c ../include/pollrate.h ../include/ctl.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_pollrate.c ../src/pollrate.c
+test_mcap: test_mcap.c ../src/mcap.c ../include/mcap.h ../include/ctl.h
+	$(CC) $(CFLAGS) -I../include -o $@ test_mcap.c ../src/mcap.c
 test_dutrate: test_dutrate.c ../src/dutrate.c ../include/dutrate.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_dutrate.c ../src/dutrate.c
 test_stim: test_stim.c ../src/stim.c ../include/stim.h ../include/ctl.h
@@ -77,5 +86,5 @@ test_stim: test_stim.c ../src/stim.c ../include/stim.h ../include/ctl.h
 test_rngseed: test_rngseed.c ../src/rngseed.c ../include/rngseed.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_rngseed.c ../src/rngseed.c
 clean:
-	rm -f test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_dutrate test_stim test_rngseed
+	rm -f test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_mcap test_dutrate test_stim test_rngseed
 .PHONY: test clean
