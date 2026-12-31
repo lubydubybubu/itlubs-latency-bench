@@ -131,12 +131,26 @@ test("sensor mode: connect, run, latency and MOTION stats, CSV and JSON export",
   expect(json.stats.motion.count).toBe(30);
   expect(json.samples.every((s) => s.motionUs > 0)).toBe(true);
   // 0.11.8 slide-start contact (J21): end-to-end card next to the MOTION-based one, with the difference
-  await expect(page.locator('.stat-card[data-series="latency"] .t')).toHaveText("MOTION → HID 리포트 (센서 출력 기준 지연)");
+  // owner decision 2026-12-31: the end-to-end card is the headline (first), MOTION -> report the breakdown value
+  await expect(page.locator('.stat-card[data-series="latency"] .t')).toHaveText("MOTION → HID 리포트 (센서 감지 이후 지연 · 보조: MCU·USB 쪽)");
   const e2e = page.locator('.stat-card[data-series="e2e"]');
-  await expect(e2e.locator(".t")).toHaveText("슬라이드 시작 → HID 리포트 (종단 지연)");
+  await expect(page.locator(".stat-card").first()).toHaveAttribute("data-series", "e2e");
+  await expect(e2e).toHaveAttribute("data-headline", "end_to_end");
+  await expect(e2e.locator(".t")).toHaveText("슬라이드 시작 → HID 리포트 (종단 지연 · 대표값)");
   await expect(e2e.locator('[data-key="mean"]')).toContainText("µs");
+  // the 실 폴링레이트 (report period) comes from MOTION -> report only; the end-to-end card shows its spread, no polling rate
+  await expect(e2e.locator('[data-eff="hz"]')).toHaveCount(0);
+  await expect(e2e.locator(".keynum").nth(1).locator(".k")).toHaveText("종단 지연 산포 (표준편차, 폴링레이트 아님)");
+  await expect(page.locator('.stat-card[data-series="latency"] .eff-key .k')).toHaveText("실 폴링레이트 (MOTION 기준)");
   await expect(e2e.locator('[data-key="diff"]')).toContainText("µs");
-  await expect(e2e.locator('[data-e2e="detail"]')).toContainText("차이 = 종단 − MOTION 기준");
+  await expect(e2e.locator('[data-key="mcu"]')).toContainText("µs");
+  await expect(e2e.locator('[data-e2e="detail"]')).toContainText("= 센서 쪽 (슬라이드 시작 → MOTION");
+  await expect(page.locator("#resultMeta")).toContainText("센서 지연 대표값: 종단 지연");
+  await expect(page.locator("#sampleHead th").nth(1)).toHaveText("종단 지연 (µs)");
+  expect(json.meta.headline_kind).toBe("end_to_end");
+  expect(json.meta.eff_poll_primary_series).toBe("latency");
+  expect(json.meta.e2e_eff_poll_hz).toBeUndefined();
+  expect(csv.text).toContain("# headline_kind,end_to_end\r\n");
   expect(json.samples.every((s) => s.slide === "contact")).toBe(true);
   const ok = json.samples.filter((s) => s.flag === 0);
   expect(ok.length).toBeGreaterThan(20);
@@ -159,6 +173,16 @@ test("sensor mode on a 0.11.7 board: no slide-start fields, no end-to-end card",
   await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
   await expect(page.locator('.stat-card[data-series="latency"]')).toHaveCount(1);
   await expect(page.locator('.stat-card[data-series="e2e"]')).toHaveCount(0);
+  // no J21 rows: the MOTION-based value stands in, labelled 센서 감지 이후 and not end-to-end
+  const lat = page.locator('.stat-card[data-series="latency"]');
+  await expect(lat).toHaveAttribute("data-headline", "motion_after_detect");
+  await expect(lat.locator(".t")).toHaveText("MOTION → HID 리포트 (센서 감지 이후 지연 · 대표값 대신 표시)");
+  await expect(lat.locator('[data-headline="note"]')).toContainText("종단 지연이 아닙니다");
+  await expect(page.locator("#resultMeta")).toContainText("종단 지연 없음 (J21 측정 없음)");
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.meta.headline_kind).toBe("motion_after_detect");
+  expect(json.meta.eff_poll_primary_series).toBe("latency");
+  await expect(lat.locator(".eff-key .k")).toHaveText("실 폴링레이트 (MOTION 기준)");
   expect(errors).toEqual([]);
 });
 

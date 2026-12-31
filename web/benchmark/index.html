@@ -163,7 +163,7 @@
       </div>
 
       <div id="sensorForm" class="mode-form" role="tabpanel" aria-labelledby="tabSensor" hidden>
-        <p class="hint">J16 솔레노이드가 센서 아래 판을 밀고, J13 <b>센서 MOTION 직결</b>(PAW3950/3395: MOTION = 9번, GND = 3번)이 MOTION 하강을 찍습니다. 지연 = 첫 HID 움직임 리포트 − MOTION 엣지(센서 출력 기준). 보드 v1.1의 J21 <b>슬라이드 시작</b>에 지그의 홈 스톱 접점을 연결하면 판이 실제로 움직이기 시작한 순간부터의 <b>종단 지연</b>(모션 싱크 대기·센서 깨어남 포함)과 두 값의 차이도 따로 봅니다(펌웨어 0.11.8 이상). 구동 → MOTION 시간도 따로 봅니다. 12 V 어댑터가 필요합니다.</p>
+        <p class="hint">J16 솔레노이드가 센서 아래 판을 밀고, J13 <b>센서 MOTION 직결</b>(PAW3950/3395: MOTION = 9번, GND = 3번)이 MOTION 하강을 찍습니다. 리뷰 <b>대표값은 종단 지연</b>: 보드 v1.1의 J21 <b>슬라이드 시작</b>에 지그의 홈 스톱 접점을 연결하면 판이 실제로 움직이기 시작한 순간 → 첫 HID 움직임 리포트(모션 싱크 대기·센서 깨어남 포함)를 재고, 센서 쪽(슬라이드 → MOTION)과 MCU·USB 쪽(MOTION → 리포트)으로 나눠 보여 줍니다(펌웨어 0.11.8 이상). MOTION 기준 지연(첫 HID 움직임 리포트 − MOTION 엣지)은 분해용 보조값이며, J21 값이 없으면 ‘센서 감지 이후 지연’(종단 지연 아님)으로 표시합니다. 구동 → MOTION 시간도 따로 봅니다. 12 V 어댑터가 필요합니다.</p>
         <div class="grid">
           <div class="field"><label for="solInterval">간격 (ms)</label>
             <input id="solInterval" type="number" min="2" max="60000" value="300"></div>

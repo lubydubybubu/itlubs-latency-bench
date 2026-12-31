@@ -27,6 +27,16 @@
  * counts cycles (row index <= N, rows of index N+1 on count): a click cycle is two raw rows (press + release), so the
  * click warm-up of 10 clicks is 20 raw rows, a sensor cycle one row; measure_warmup_unit says so and
  * measure_warmup_raw_rows is the number of raw rows of this session it left out.
+ * Sensor headline (owner decision 2026-12-31, sensorHeadline): the review value of a sensor run is the end-to-end
+ * latency (series e2e: J21 slide start -> first motion report) whenever the run has valid end-to-end rows; the
+ * MOTION-based latency (series latency: MOTION -> report) is then a breakdown value (MCU / USB side, next to the
+ * sensor side slide start -> MOTION = wake). Without J21 rows (board v1.0, J21 not wired, firmware < 0.11.8) the
+ * MOTION-based latency is shown instead, labelled "after sensor detection" (not end-to-end). Metadata headline_kind
+ * (end_to_end | motion_after_detect), headline_series, headline_label, headline_note, breakdown_*. The owner decision
+ * is about the latency headline only: the 실 폴링레이트 estimates the report period, so it always comes from the
+ * MOTION-based latency (latency_eff_poll_*, eff_poll_primary_series = latency, with the phase-lock warning), with or
+ * without J21. The end-to-end std mixes in the sensor frame / wake jitter and reads low, so it is never shown as a
+ * polling rate: only as the reference spread e2e_std_us (e2e_spread_note). The A/B test stays on the MOTION-based latency.
  * Wireless DUT (session.wireless, marked by the user): the 실 폴링레이트 is shown without any comparison to the advertised /
  * declared (host) polling rate: no eff_poll_bound_hz, no <s>_eff_poll_warn; wireless = yes.
  *
@@ -101,6 +111,7 @@
       ["end", session.end || ""],
       ["latency", s.mode === "sensor" ? "first HID motion report - MOTION edge (us)" : "first HID report with the target changed - onset (us)"],
     );
+    if (s.mode === "sensor") append(out, headlineMeta(session));
     append(out, stimMeta(session));
     append(out, effPollingMeta(session));
     append(out, pollingMeta(session.polling));
@@ -203,6 +214,66 @@
     ];
     const neg = (sr.wake || []).filter((v) => v < 0).length;
     if (neg) out.push(["wake_negative_rows", `${neg} row(s) with MOTION before the slide start: check the contact and the sensor`]);
+    return out;
+  }
+
+  // ------------------------------------------------------------ sensor headline (owner decision 2026-12-31)
+  // end_to_end: J21 slide start -> first motion report (series e2e), the review value. motion_after_detect: MOTION ->
+  // first motion report (series latency), only when the run has no valid end-to-end row; it leaves out the sensor side
+  // (slide start -> MOTION: sensor wake, frame, motion sync wait), so it is never called end-to-end.
+  const HEADLINE = {
+    end_to_end: {
+      series: "e2e",
+      label: "end-to-end latency: J21 slide start -> first HID motion report (us), the review headline",
+      note: "latency_us (MOTION -> report) is a breakdown value: MCU / USB side; the sensor side is slide start -> MOTION (breakdown_sensor_side_*)",
+    },
+    motion_after_detect: {
+      series: "latency",
+      label: "latency after sensor detection: MOTION edge -> first HID motion report (us)",
+      note: "NOT end-to-end: no valid J21 slide-start rows (board v1.0, J21 not wired, or firmware < 0.11.8), so the sensor side (slide start -> MOTION: sensor wake, motion sync wait) is not included",
+    },
+  };
+  // click sessions: null. Counts the same rows as the statistics (warm-up and continuous-use gaps out).
+  function sensorHeadline(session) {
+    if ((session.settings || {}).mode !== "sensor") return null;
+    const kind = (seriesOf(session).e2e || []).length > 0 ? "end_to_end" : "motion_after_detect";
+    return { kind, series: HEADLINE[kind].series, label: HEADLINE[kind].label, note: HEADLINE[kind].note };
+  }
+  // the split of the end-to-end latency on the same rows: sensor side (slide start -> MOTION = wake) + MCU / USB side
+  // (MOTION -> report = latency); rows with both valid (flag 0, latency, e2e and wake measured), as the wake series
+  function sensorBreakdown(session) {
+    const has = (v) => v !== null && v !== undefined;
+    const rows = (session.samples || []).filter((x) => rowCounts(session, x) && x.flag === 0 && has(x.latencyUs) && has(x.e2eUs) && has(x.wakeUs));
+    return {
+      sensor: Stats.summarize(rows.map((x) => x.wakeUs)),
+      mcuUsb: Stats.summarize(rows.map((x) => x.latencyUs)),
+      e2e: Stats.summarize(rows.map((x) => x.e2eUs)),
+    };
+  }
+  function headlineMeta(session) {
+    const h = sensorHeadline(session);
+    const out = [
+      ["headline_kind", h.kind],
+      ["headline_series", h.series],
+      ["headline_label", h.label],
+      ["headline_note", h.note],
+      // the 실 폴링레이트 estimates the report period: always MOTION -> report, whatever the headline is
+      ["eff_poll_primary_series", "latency"],
+      ["eff_poll_primary_source", "std of the MOTION-based latency (latency_us, MOTION -> report); the end-to-end std mixes in the sensor frame / wake jitter and reads low, so it is not used as a polling rate"],
+    ];
+    if (h.kind === "end_to_end") out.push(["e2e_spread_note", "e2e_std_us is the end-to-end spread (reference only): it includes the sensor side jitter and is not a polling rate"]);
+    if (h.kind === "end_to_end") {
+      const b = sensorBreakdown(session);
+      out.push(
+        ["breakdown_rows", b.e2e.count],
+        ["breakdown_sensor_side", "slide start -> MOTION (us): sensor wake, frame, motion sync wait (= wake_us)"],
+        ["breakdown_sensor_side_mean_us", r3(b.sensor.mean)],
+        ["breakdown_sensor_side_median_us", r3(b.sensor.median)],
+        ["breakdown_mcu_usb_side", "MOTION -> first HID motion report (us): DUT MCU, USB polling (= latency_us)"],
+        ["breakdown_mcu_usb_side_mean_us", r3(b.mcuUsb.mean)],
+        ["breakdown_mcu_usb_side_median_us", r3(b.mcuUsb.median)],
+      );
+    }
     return out;
   }
 
@@ -327,8 +398,10 @@
     return t.pFaster <= a || t.pNarrower <= a ? "suspect" : t.pSlower <= a || t.pWider <= a ? "differs" : "none";
   }
 
-  // series that carry a 실 폴링레이트 (latency-derived): click -> press, release; sensor -> latency (not motion)
+  // series that carry a 실 폴링레이트 (latency-derived): click -> press, release; sensor -> the MOTION-based latency
+  // only, also when the latency headline is end-to-end (e2e std carries sensor jitter, reads low); never motion
   const EFF_SERIES = { click: ["press", "release"], sensor: ["latency"] };
+  const effKeys = (session) => EFF_SERIES[(session.settings || {}).mode === "sensor" ? "sensor" : "click"];
   // the host polling rate of the run: the latency-derived 실 폴링레이트 cannot honestly exceed it (Stats.effectivePolling `over`)
   function effBoundHz(session) {
     if (session.wireless) return null; // wireless: no comparison with the advertised / declared rate
@@ -336,7 +409,7 @@
   }
   function effPolling(session) {
     const series = seriesOf(session, { effective: true });
-    const keys = EFF_SERIES[(session.settings || {}).mode === "sensor" ? "sensor" : "click"];
+    const keys = effKeys(session);
     const maxHz = effBoundHz(session);
     return Object.fromEntries(keys.map((k) => [k, Stats.effectivePolling(series[k] || [], undefined, { maxHz })]));
   }
@@ -466,6 +539,7 @@
         board: session.board || {},
         dut: session.dut || {},
         stim: session.stim || null,
+        headline: sensorHeadline(session),
         ab: ab ? { verdict: ab.verdict, text: ab.text, reason: ab.reason || "", m: ab.m, alphaPerTest: ab.alphaPerTest, minPairs: ab.minPairs, methods: Object.fromEntries(Object.entries(ab.series).map(([k, t]) => [k, { method: t.method, pairs: t.pairs }])) } : null,
         polling: session.polling || null,
         stats,
@@ -486,5 +560,5 @@
     return `itlubs-h743_${mode}${isContinuous(session) ? "_continuous" : ""}_${slug}_${stamp}${session.mock ? "_virtual" : ""}.${ext}`;
   }
 
-  return { COLUMNS, isContinuous, warmupRows, rowCounts, gapCheck, toCsv, toJson, seriesOf, effPolling, filename, metadata, abResult, abRows, abGroups, isAb, AB_VERDICT_TEXT, AB_REASON_TEXT };
+  return { COLUMNS, HEADLINE, sensorHeadline, sensorBreakdown, isContinuous, warmupRows, rowCounts, gapCheck, toCsv, toJson, seriesOf, effPolling, filename, metadata, abResult, abRows, abGroups, isAb, AB_VERDICT_TEXT, AB_REASON_TEXT };
 });

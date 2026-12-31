@@ -200,11 +200,64 @@ test("sensor export: e2e (slide start) next to the MOTION-based latency, and the
   assert.deepEqual(row.slice(-6), ["contact", "5000", String(s.samples[0].e2eUs), String(s.samples[0].wakeUs), "", ""]);
   const j = JSON.parse(X.toJson(s));
   assert.equal(j.stats.e2e.count, 60);
+  // the 실 폴링레이트 estimates the report period: MOTION-based only, also when the latency headline is end-to-end
   assert.ok(j.stats.latency.effPolling && !j.stats.e2e.effPolling, "실 폴링레이트 stays on the MOTION-based latency");
   // older firmware: no slide rows, the series are empty
   const old = sensorSession();
   old.samples = old.samples.map((x) => ({ ...x, slide: "", slideUs: null, e2eUs: null, wakeUs: null }));
   assert.match(Object.fromEntries(X.metadata(old)).slide_rows, /^none/);
+});
+
+test("sensor headline (owner decision 2026-12-31): end-to-end with J21 rows, MOTION-based 'after sensor detection' without", () => {
+  const s = sensorSession();
+  const h = X.sensorHeadline(s);
+  assert.equal(h.kind, "end_to_end");
+  assert.equal(h.series, "e2e");
+  const meta = X.metadata(s);
+  const m = Object.fromEntries(meta);
+  assert.equal(m.headline_kind, "end_to_end");
+  assert.equal(m.headline_series, "e2e");
+  assert.equal(m.eff_poll_primary_series, "latency", "polling rate from MOTION -> report, not from the headline");
+  assert.match(m.eff_poll_primary_source, /^std of the MOTION-based latency/);
+  assert.match(m.e2e_spread_note, /not a polling rate/);
+  assert.match(m.headline_label, /^end-to-end latency: J21 slide start/);
+  // breakdown on the same rows: sensor side (wake) + MCU / USB side (latency) = end-to-end
+  close(Number(m.breakdown_sensor_side_mean_us) + Number(m.breakdown_mcu_usb_side_mean_us), Number(m.e2e_mean_us), 1e-3);
+  assert.equal(m.breakdown_rows, 60);
+  // no e2e polling-rate keys (the end-to-end std is only the reference spread e2e_std_us), no key appears twice
+  assert.equal(m.e2e_eff_poll_hz, undefined);
+  assert.equal(m.e2e_t_eff_us, undefined);
+  assert.ok(Number(m.e2e_std_us) > 0);
+  assert.ok(Number(m.latency_eff_poll_hz) > 0);
+  assert.deepEqual(Object.keys(X.effPolling(s)), ["latency"]);
+  const keys = meta.map(([k]) => k);
+  assert.deepEqual(keys.filter((k, i) => keys.indexOf(k) !== i), [], "duplicate metadata keys");
+  assert.equal(JSON.parse(X.toJson(s)).headline.kind, "end_to_end");
+
+  // no J21 rows (old firmware, J21 not wired, every row ambiguous): the MOTION-based value, labelled as such
+  for (const mut of [
+    (x) => ({ ...x, slide: "", slideUs: null, e2eUs: null, wakeUs: null }),
+    (x) => ({ ...x, slide: "none", slideUs: null, e2eUs: null, wakeUs: null }),
+    (x) => ({ ...x, slide: "ambiguous", slideUs: null, e2eUs: null, wakeUs: null }),
+  ]) {
+    const o = sensorSession();
+    o.samples = o.samples.map(mut);
+    const mo = Object.fromEntries(X.metadata(o));
+    assert.equal(X.sensorHeadline(o).kind, "motion_after_detect");
+    assert.equal(mo.headline_kind, "motion_after_detect");
+    assert.equal(mo.headline_series, "latency");
+    assert.equal(mo.eff_poll_primary_series, "latency");
+    assert.match(mo.headline_label, /after sensor detection/);
+    assert.match(mo.headline_note, /^NOT end-to-end/);
+    assert.equal(mo.breakdown_rows, undefined);
+    assert.equal(mo.e2e_spread_note, undefined);
+    assert.equal(mo.e2e_eff_poll_hz, undefined);
+    assert.deepEqual(Object.keys(X.effPolling(o)), ["latency"]);
+    assert.equal(JSON.parse(X.toJson(o)).headline.kind, "motion_after_detect");
+  }
+  // click sessions have no sensor headline
+  assert.equal(X.sensorHeadline(clickSession()), null);
+  assert.equal(Object.fromEntries(X.metadata(clickSession())).headline_kind, undefined);
 });
 
 test("continuous-use sessions: measure_mode, warm-up rows out of the statistics, own file name", () => {

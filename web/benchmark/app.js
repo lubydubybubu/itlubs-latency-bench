@@ -1644,7 +1644,7 @@
     const c = (v) => css.getPropertyValue(v).trim();
     return app.mode === "sensor"
       ? [
-          { key: "latency", label: "MOTION → HID 리포트 (지연)", color: c("--press"), basis: "", values: [], total: 0, eff: true },
+          { key: "latency", label: "센서 지연 대표값 (J21 있으면 종단 지연, 없으면 센서 감지 이후 지연)", color: c("--press"), basis: "", values: [], total: 0, eff: true },
           { key: "motion", label: "솔레노이드 구동 → MOTION", color: c("--release"), basis: "", values: [], total: 0 },
         ]
       : [
@@ -1660,12 +1660,21 @@
     const v = X.seriesOf(s);
     const ev = X.seriesOf(s, { effective: true });
     const set = s.settings;
-    if (set.mode === "sensor")
-      return [
-        { key: "latency", label: `MOTION → HID 리포트 (센서 출력 기준 지연)${contTag(s)}`, color: css.getPropertyValue("--press").trim(), basis: P.BASIS_LABEL.motion, values: v.latency, effValues: ev.latency, total: s.samples.length, eff: true },
-        ...(hasSlideData(s) ? [{ key: "e2e", label: `슬라이드 시작 → HID 리포트 (종단 지연)${contTag(s)}`, color: css.getPropertyValue("--accent").trim(), basis: `${P.BASIS_LABEL.slide}: 판이 실제로 움직이기 시작한 순간, 센서 깨어남·모션 싱크 대기 포함`, values: v.e2e, diff: v.wake, total: s.samples.length }] : []),
-        { key: "motion", label: "솔레노이드 구동 → MOTION", color: css.getPropertyValue("--release").trim(), basis: "구동 시작(SW 엣지 또는 명령) 기준, 참고값", values: v.motion, total: s.samples.length },
-      ];
+    if (set.mode === "sensor") {
+      // owner decision 2026-12-31: the review headline is the end-to-end latency (J21 slide start -> first report);
+      // MOTION -> report is a breakdown value (MCU·USB side). Without J21 rows it is shown, labelled 센서 감지 이후.
+      // The 실 폴링레이트 (report period estimate) always comes from MOTION -> report: the end-to-end card has none,
+      // its 표준편차 is labelled as the end-to-end spread (sensor jitter included, not a polling rate)
+      const e2eHead = X.sensorHeadline(s).kind === "end_to_end";
+      const latency = e2eHead
+        ? { key: "latency", label: `MOTION → HID 리포트 (센서 감지 이후 지연 · 보조: MCU·USB 쪽)${contTag(s)}`, color: css.getPropertyValue("--press").trim(), basis: P.BASIS_LABEL.motion, values: v.latency, effValues: ev.latency, total: s.samples.length, eff: true, effSrc: "MOTION 기준" }
+        : { key: "latency", label: `MOTION → HID 리포트 (센서 감지 이후 지연 · 대표값 대신 표시)${contTag(s)}`, color: css.getPropertyValue("--press").trim(), basis: P.BASIS_LABEL.motion, values: v.latency, effValues: ev.latency, total: s.samples.length, eff: true, effSrc: "MOTION 기준", headline: "motion_after_detect" };
+      const e2e = hasSlideData(s)
+        ? { key: "e2e", label: `슬라이드 시작 → HID 리포트 (종단 지연${e2eHead ? " · 대표값" : ""})${contTag(s)}`, color: css.getPropertyValue("--accent").trim(), basis: `${P.BASIS_LABEL.slide}: 판이 실제로 움직이기 시작한 순간, 센서 깨어남·모션 싱크 대기 포함`, values: v.e2e, effValues: ev.e2e, diff: v.wake, total: s.samples.length, headline: e2eHead ? "end_to_end" : "" }
+        : null;
+      const motion = { key: "motion", label: "솔레노이드 구동 → MOTION", color: css.getPropertyValue("--release").trim(), basis: "구동 시작(SW 엣지 또는 명령) 기준, 참고값", values: v.motion, total: s.samples.length };
+      return e2eHead ? [e2e, latency, motion] : e2e ? [latency, e2e, motion] : [latency, motion];
+    }
     const basisFor = (edge) => {
       const one = s.samples.find((x) => x.edge === edge);
       if (one) return P.BASIS_LABEL[one.basis];
@@ -1733,7 +1742,8 @@
       const set = s.settings;
       const what = set.mode === "sensor" ? `센서 · 간격 ${set.intervalMs} ms · 구동 ${set.durationMs} ms · ${set.count}회` : `${set.target.startsWith("k") ? `키 usage ${set.target.slice(1)}` : `버튼 ${set.target.slice(1)}`} · ${set.wiring} · 온셋 ${set.onset} · 간격 ${set.intervalMs} ms · 유지 ${set.holdMs} ms · ${set.count}회${set.closer && set.closer.profile !== "switch" ? ` · 클로저 ${P.CLOSER_NAME[set.closer.profile] || set.closer.profile} (${set.closer.maxMs} ms/${set.closer.dutyPct} %)` : ""}`;
       const measure = X.isContinuous(s) ? `측정 방식: 연속 사용 (대표값 아님, 처음 ${P.CONTINUOUS.warmup}회 예열 제외)` : "측정 방식: 휴지 후 입력 (대표값)";
-      $("resultMeta").textContent = `${s.deviceName} · ${what} · ${measure} · ${stimText(s)} · FW ${s.board.fw}${s.wireless ? " · 무선 기기" : ""}${s.mock ? " · 가상 보드 (실측 아님)" : ""}`;
+      const head = set.mode !== "sensor" ? "" : X.sensorHeadline(s).kind === "end_to_end" ? " · 센서 지연 대표값: 종단 지연 (J21 슬라이드 시작 → 리포트)" : " · 센서 지연: 종단 지연 없음 (J21 측정 없음), 센서 감지 이후 지연(MOTION → 리포트)으로 표시";
+      $("resultMeta").textContent = `${s.deviceName} · ${what} · ${measure}${head} · ${stimText(s)} · FW ${s.board.fw}${s.wireless ? " · 무선 기기" : ""}${s.mock ? " · 가상 보드 (실측 아님)" : ""}`;
     } else $("resultMeta").textContent = "아직 측정 결과가 없습니다.";
     renderContCheck(s);
     const has = !!(s && s.samples.length);
@@ -1804,7 +1814,7 @@
       }[r.verdict];
       const grid = document.createElement("div");
       grid.className = "ab-series";
-      const names = { press: "누름 (press)", release: "뗌 (release)", latency: "MOTION → HID 리포트" };
+      const names = { press: "누름 (press)", release: "뗌 (release)", latency: "MOTION → HID 리포트 (센서 감지 이후 지연)" };
       for (const [k, t] of Object.entries(r.series)) {
         const sec = document.createElement("div");
         sec.dataset.abSeries = k;
@@ -1941,6 +1951,32 @@
     return !!prev && Object.keys(v).every((x) => prev[x] === v[x]);
   };
 
+  // end-to-end card: the split of the end-to-end latency on the same rows, sensor side (slide start -> MOTION = wake)
+  // + MCU·USB side (MOTION -> report = the MOTION-based latency): two tiles and a detail line
+  function e2eBreakdown(sr, s, st) {
+    const box = document.createElement("div");
+    box.className = "e2e-breakdown";
+    const b = X.sensorBreakdown(s);
+    const d = S.summarize(sr.diff);
+    const tiles = document.createElement("div");
+    tiles.className = "keynums";
+    tiles.append(
+      keyTile("센서 쪽 (슬라이드 → MOTION)", d.count ? `${fmt(d.mean, 1)} µs` : "—", "", { "data-key": "diff" }),
+      keyTile("MCU·USB 쪽 (MOTION → 리포트)", b.mcuUsb.count ? `${fmt(b.mcuUsb.mean, 1)} µs` : "—", "", { "data-key": "mcu" }),
+    );
+    const dd = document.createElement("div");
+    dd.className = "eff-detail";
+    dd.dataset.e2e = "detail";
+    const neg = sr.diff.filter((x) => x < 0).length;
+    const amb = s.samples.filter((x) => x.slide === "ambiguous").length;
+    dd.textContent = st.count
+      ? `분해 (두 값이 다 있는 ${b.e2e.count}회): 종단 평균 ${fmt(b.e2e.mean, 1)} µs = 센서 쪽 (슬라이드 시작 → MOTION: 센서 깨어남·프레임, 모션 싱크 대기) ${fmt(b.sensor.mean, 1)} µs + MCU·USB 쪽 (MOTION → 리포트) ${fmt(b.mcuUsb.mean, 1)} µs · 센서 쪽 표준편차 ${fmt(d.std, 1)} µs · 중앙값 ${fmt(d.median, 1)} µs${neg ? ` · 경고: ${neg}회는 MOTION이 슬라이드 시작보다 먼저 왔습니다(접점·센서 확인)` : ""}${amb ? ` · 접점 신호가 불확실한 ${amb}행(홈 미확인, 출발 전 튐, 놓친 엣지)은 종단 값 없이 MOTION 기준만 씁니다` : ""}`
+      : "슬라이드 시작 접점 신호가 없습니다: 보드 v1.1 J21(슬라이드 시작)에 지그 홈 스톱 접점을 연결하세요 (hardware/README.md 3.8). 대표값은 종단 지연 대신 MOTION 기준(센서 감지 이후 지연)으로 표시합니다.";
+    if (neg) dd.dataset.warn = "true";
+    box.append(tiles, dd);
+    return box;
+  }
+
   function renderStats(s) {
     if (sameBuild("stats", { s, n: s ? s.samples.length : 0, end: s ? s.end : "", series: app.series, mode: app.mode })) return;
     const placeholder = !s;
@@ -1953,6 +1989,7 @@
       card.className = "stat-card";
       card.dataset.series = sr.key;
       if (placeholder) card.dataset.empty = "true";
+      if (sr.headline) card.dataset.headline = sr.headline;
       const excluded = sr.total - st.count;
       card.innerHTML = `<h3><i></i><span class="t"></span></h3><div class="basis"></div>`;
       card.querySelector(".t").textContent = sr.label;
@@ -1962,7 +1999,7 @@
       // AB / ABX: the headline pools A + B (same as stats.<s> / <s>_mean_us in the exports); the 실 폴링레이트 line is B only
       const pooled = !placeholder && sr.eff && !!sr.effValues && X.isAb(s);
       const pl = pooled ? " (A+B 전체)" : "";
-      keys.append(keyTile(`평균${pl}`, st.count ? `${fmt(st.mean, 1)} µs` : "—", "", { "data-key": "mean" }), keyTile(`표준편차${pl}`, st.count > 1 ? `${fmt(st.std, 1)} µs` : "—", "", { "data-key": "std" }));
+      keys.append(keyTile(`평균${pl}`, st.count ? `${fmt(st.mean, 1)} µs` : "—", "", { "data-key": "mean" }), keyTile(sr.key === "e2e" ? `종단 지연 산포 (표준편차, 폴링레이트 아님)${pl}` : `표준편차${pl}`, st.count > 1 ? `${fmt(st.std, 1)} µs` : "—", "", { "data-key": "std" }));
       const more = moreBox(`stats-${sr.key}`, "상세 통계 (최소·중앙값·p95·p99·최대)");
       if (sr.eff) {
         // wireless DUT: no host / advertised bound, so no phase-lock warning against it either
@@ -1972,7 +2009,7 @@
         const eff = document.createElement("div");
         eff.className = "eff";
         eff.dataset.eff = "block";
-        keys.appendChild(keyTile("실 폴링레이트", placeholder ? "—" : e.ok ? `${fmt(e.hz, 1)} Hz${e.over ? " (위상 고정 의심)" : ""}` : few ? "표본 부족" : "—", "eff-key", { "data-eff": "hz", class: "v eff-hz" }));
+        keys.appendChild(keyTile(sr.effSrc ? `실 폴링레이트 (${sr.effSrc})` : "실 폴링레이트", placeholder ? "—" : e.ok ? `${fmt(e.hz, 1)} Hz${e.over ? " (위상 고정 의심)" : ""}` : few ? "표본 부족" : "—", "eff-key", { "data-eff": "hz", class: "v eff-hz" }));
         eff.appendChild(keys);
         const detail = document.createElement("div");
         detail.className = "eff-detail";
@@ -2010,24 +2047,20 @@
           c.textContent = caveat.join(" ");
           eff.insertBefore(c, detail.nextSibling);
         }
+        if (sr.headline === "motion_after_detect" && !placeholder) {
+          // no J21 rows: the MOTION-based value stands in for the headline, and says it is not end-to-end
+          const hn = document.createElement("div");
+          hn.className = "eff-range";
+          hn.dataset.headline = "note";
+          hn.textContent = "종단 지연이 아닙니다: 센서가 움직임을 감지한(MOTION) 뒤부터 첫 리포트까지만 잽니다. 판이 움직이기 시작한 순간부터 MOTION까지(센서 깨어남·모션 싱크 대기)는 빠져 있어 종단 지연보다 짧게 나옵니다. 종단 지연(대표값)은 보드 v1.1 J21 슬라이드 시작 접점과 펌웨어 0.11.8 이상에서 나옵니다.";
+          eff.insertBefore(hn, detail);
+        }
         eff.appendChild(more);
         more.append(range, note);
         card.appendChild(eff);
+        if (sr.diff) card.insertBefore(e2eBreakdown(sr, s, st), eff.nextSibling);
       } else if (sr.diff) {
-        // end-to-end card: the difference to the MOTION-based latency, row by row (wake = MOTION - slide start)
-        const d = S.summarize(sr.diff);
-        keys.appendChild(keyTile("MOTION 기준과 차이", d.count ? `${fmt(d.mean, 1)} µs` : "—", "", { "data-key": "diff" }));
-        card.append(keys);
-        const dd = document.createElement("div");
-        dd.className = "eff-detail";
-        dd.dataset.e2e = "detail";
-        const neg = sr.diff.filter((x) => x < 0).length;
-        const amb = s.samples.filter((x) => x.slide === "ambiguous").length;
-        dd.textContent = st.count
-          ? `차이 = 종단 − MOTION 기준 = MOTION − 슬라이드 시작 (센서 깨어남·프레임, 모션 싱크 대기): 평균 ${fmt(d.mean, 1)} µs · 표준편차 ${fmt(d.std, 1)} µs · 중앙값 ${fmt(d.median, 1)} µs (${d.count}회)${neg ? ` · 경고: ${neg}회는 MOTION이 슬라이드 시작보다 먼저 왔습니다(접점·센서 확인)` : ""}${amb ? ` · 접점 신호가 불확실한 ${amb}행(홈 미확인, 출발 전 튐, 놓친 엣지)은 종단 값 없이 MOTION 기준만 씁니다` : ""}`
-          : "슬라이드 시작 접점 신호가 없습니다: 보드 v1.1 J21(슬라이드 시작)에 지그 홈 스톱 접점을 연결하세요 (hardware/README.md 3.8).";
-        if (neg) dd.dataset.warn = "true";
-        card.append(dd, more);
+        card.append(keys, e2eBreakdown(sr, s, st), more);
       } else {
         keys.appendChild(keyTile("중앙값", st.count ? `${fmt(st.median, 1)} µs` : "—", "", { "data-key": "median" }));
         card.append(keys, more);
@@ -2194,7 +2227,9 @@
     const head = $("sampleHead");
     const body = $("sampleRows");
     const sensor = s ? s.settings.mode === "sensor" : app.mode === "sensor";
-    const cols = sensor ? ["#", "지연 (µs)", "플래그", "구동 → MOTION (µs)", "전체 (µs)", "구동 기준"] : ["#", "구분", "지연 (µs)", "플래그", "온셋", "명령 → 온셋 (µs)", "전체 (µs)"];
+    // sensor rows: the end-to-end column (the headline, 0.11.8 + J21) next to the MOTION-based latency
+    const slide = sensor && hasSlideData(s);
+    const cols = sensor ? ["#", ...(slide ? ["종단 지연 (µs)"] : []), "MOTION → 리포트 (µs)", "플래그", "구동 → MOTION (µs)", "전체 (µs)", "구동 기준"] : ["#", "구분", "지연 (µs)", "플래그", "온셋", "명령 → 온셋 (µs)", "전체 (µs)"];
     head.innerHTML = `<tr>${cols.map(() => "<th></th>").join("")}</tr>`;
     [...head.querySelectorAll("th")].forEach((th, i) => (th.textContent = cols[i]));
     body.textContent = "";
@@ -2212,7 +2247,7 @@
       if (x.flag) tr.className = "flagged";
       const flag = x.flag ? `${x.flag} ${P.FLAGS[x.flag] || "?"}` : "0";
       const cells = sensor
-        ? [x.index, x.flag ? "—" : fmt(x.latencyUs, 0), flag, fmt(x.motionUs, 3), fmt(x.totalUs, 3), x.drive === "sense" ? "SW 엣지" : x.drive === "cmd" ? "명령" : x.drive]
+        ? [x.index, ...(slide ? [x.flag || x.e2eUs === null || x.e2eUs === undefined ? "—" : fmt(x.e2eUs, 1)] : []), x.flag ? "—" : fmt(x.latencyUs, 0), flag, fmt(x.motionUs, 3), fmt(x.totalUs, 3), x.drive === "sense" ? "SW 엣지" : x.drive === "cmd" ? "명령" : x.drive]
         : [x.index, x.edge === "press" ? "누름" : "뗌", x.flag ? "—" : fmt(x.latencyUs, 0), flag, x.onset, fmt(x.onsetUs, 3), fmt(x.totalUs, 3)];
       for (const [i, c] of cells.entries()) {
         const td = document.createElement("td");

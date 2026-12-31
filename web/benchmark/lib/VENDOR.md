@@ -15,7 +15,7 @@ third-party projects. No external URLs, no inline scripts, no `.mjs` in `lib/`.
 | file | sha256 | origin | notes |
 | --- | --- | --- | --- |
 | `abtest.js` | `ac0f6253fc3fd0e31516af99725c4a41424266de1b08058a0a61ce794eeddd2c` | first-party | |
-| `export.js` | `a68d9adebb3e02e06cbe2e6e1dd15b002585fb2e2d46ba48b411a1c928f62feb` | first-party | |
+| `export.js` | `cdc472f5f01fee9973139fc8eb8e0825bc7ee447787691c3294a64d97f66bfc1` | first-party | |
 | `heartbeat-worker.js` | `1d94fa20e06532d653ed8719c9e450278b21b5de175a417cca97b870494e1174` | first-party | |
 | `heartbeat.js` | `7061e20b127da1591a12c6ab952906d8f9c16fe27ae11b04f6339c418e397194` | first-party | |
 | `mock-board.js` | `6b66c76718dbb6aeeb3ea32b27487cbfd990ab2f4a42ef0967021b1fceaf8580` | first-party | |
