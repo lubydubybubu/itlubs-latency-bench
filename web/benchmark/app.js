@@ -2298,7 +2298,7 @@
     else return;
     saveSettings();
   }
-  // the 기기 설정 field in the format of docs/review-standard-settings.md (a proposal: only a prefill, nothing enforced)
+  // the 기기 설정 field in the format of docs/review-standard-settings.md (approved 2026-12-31: only a prefill, nothing enforced)
   function fillDeviceSettings() {
     const el = $("deviceSettings");
     if (el.value.trim()) {
@@ -2310,10 +2310,12 @@
     el.dispatchEvent(new Event("change"));
     el.focus();
   }
-  // docs/review-standard-settings.md 3 (proposal): fixed order, "?" where the reviewer fills in the device's value
+  // docs/review-standard-settings.md 3 (owner-approved 2026-12-31): fixed order, "?" where the reviewer fills in the
+  // device's value. Every polling value and connection is its own run: 폴링 = this run's value, 최대 = the device's
+  // highest (the run where they match, on the best connection, is the reference); DPI fixed at 1600.
   const STANDARD_SETTINGS = {
-    wired: "연결 유선, 펌웨어 ?, 폴링 최대(? Hz), DPI 1600, 모션 싱크 끔, LOD 낮음(? mm), 디바운스 최소(? ms), 성능 모드 ?, 경기 모드 ?",
-    wireless: "연결 2.4G 동글, 펌웨어 ?(동글 ?), 폴링 최대(? Hz), DPI 1600, 모션 싱크 끔, LOD 낮음(? mm), 디바운스 최소(? ms), 성능 모드 ?, 경기 모드 ?, 무선 모드 ?",
+    wired: "연결 유선, 펌웨어 ?, 폴링 ? Hz(최대 ? Hz), DPI 1600, 모션 싱크 끔, LOD 낮음(? mm), 디바운스 최소(? ms), 성능 모드 ?, 경기 모드 ?",
+    wireless: "연결 2.4G 동글, 펌웨어 ?(동글 ?), 폴링 ? Hz(최대 ? Hz), DPI 1600, 모션 싱크 끔, LOD 낮음(? mm), 디바운스 최소(? ms), 성능 모드 ?, 경기 모드 ?, 무선 모드 ?",
   };
 
   // ------------------------------------------------------------ remembered settings (this browser only)

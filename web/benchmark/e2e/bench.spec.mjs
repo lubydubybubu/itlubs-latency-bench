@@ -1016,9 +1016,14 @@ test("wireless DUT: prefilled from 기기 설정, no 위상 고정 warning or bo
   await page.fill("#deviceName", "가상 무선 마우스");
   await expect(page.locator("#dutWireless")).not.toBeChecked();
   await page.click("#deviceSettingsFill");
-  await expect(page.locator("#deviceSettings")).toHaveValue(/^연결 유선, 펌웨어 \?/);
+  await expect(page.locator("#deviceSettings")).toHaveValue(/^연결 유선, 펌웨어 \?, 폴링 \? Hz\(최대 \? Hz\), DPI 1600, /);
   await page.fill("#deviceSettings", "무선 2.4G, 폴링 1000 Hz, 모션 싱크 켬");
   await expect(page.locator("#dutWireless")).toBeChecked();
+  // with 무선 기기 checked the fill uses the wireless template (polling value per run, dongle firmware, wireless mode)
+  await page.fill("#deviceSettings", "");
+  await page.click("#deviceSettingsFill");
+  await expect(page.locator("#deviceSettings")).toHaveValue("연결 2.4G 동글, 펌웨어 ?(동글 ?), 폴링 ? Hz(최대 ? Hz), DPI 1600, 모션 싱크 끔, LOD 낮음(? mm), 디바운스 최소(? ms), 성능 모드 ?, 경기 모드 ?, 무선 모드 ?");
+  await page.fill("#deviceSettings", "무선 2.4G, 폴링 1000 Hz(최대 4000 Hz), 모션 싱크 켬");
   await page.click("#tabSensor");
   await page.uncheck("#solPollrate");
   await page.fill("#solInterval", "40");
