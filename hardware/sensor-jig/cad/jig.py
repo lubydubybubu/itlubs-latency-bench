@@ -134,6 +134,8 @@ def track_body():
     t = t.union(box(-WING_X, WING_X, TRACK_Y[0], -WING_Y0, 0, TRACK_TOP_Z))
     t = t.cut(box(-c, c, FRONT_WALL_Y[1], TRACK_Y[1] + 1, -1, TRACK_TOP_Z + 1))
     t = t.union(home_stop())
+    # slide-start contact: M3 heat-set insert through the bridge (pressed from the rear)
+    t = t.cut(cyl_y(M3_INSERT_D, HOME_STOP_Y[0] - 0.01, HOME_STOP_Y[1] + 0.01, CONTACT_X, CONTACT_Z))
     for x, y in TRACK_SCREWS:
         t = t.cut(cbore_hole(x, y, 0, TRACK_TOP_Z, 4.0))
     for x, y in WING_SCREWS:
@@ -175,7 +177,30 @@ def slide_bar(dy=0.0):
     b = b.cut(cyl_y(PIN_D + 0.1, CPL_Y[0] - 1, CPL_Y[1] + 1, 0, SOL_AXIS_Z))           # pin bore
     b = b.cut(cyl_z(M3_CLEAR, SOL_AXIS_Z, top + 1, 0, CPL_SET_Y))                      # set screw path
     b = b.cut(insert_hole(0, CPL_SET_Y, top, M3_INSERT_D, M3_SHORT_L))
+    b = b.cut(contact_foil_box())                                                     # slide-start contact pad pocket
     return b.translate((0, dy, 0))
+
+
+def contact_foil_box():
+    ty = BAR_Y[0] + TAB_Y                                                             # tab rear face (home: bridge face)
+    return box(CONTACT_FOIL_X[0], CONTACT_FOIL_X[1], ty - CONTACT_FOIL_T, ty, CONTACT_FOIL_Z[0], CONTACT_FOIL_Z[1])
+
+
+@cache
+def buy_contact_foil(dy=0.0):
+    """Slide-start contact, tab side: copper foil pad flush in the tab's rear face (to J21 GND)."""
+    return contact_foil_box().translate((0, dy, 0))
+
+
+@cache
+def buy_contact_screw():
+    """Slide-start contact, bridge side: M3 x 5 brass pan head from the rear, tip flush with the
+    bridge face, lug + washer (CONTACT_SPACER) under the head (to J21 SIG)."""
+    d, L, hd, hh = CONTACT_SCREW
+    y0 = HOME_STOP_Y[0]
+    under = HOME_STOP_Y[1] + CONTACT_SPACER                                           # underside of the head
+    s = cyl_y(d, y0, under, CONTACT_X, CONTACT_Z)
+    return s.union(cyl_y(hd, under, under + hh, CONTACT_X, CONTACT_Z))
 
 
 @cache
@@ -533,6 +558,8 @@ def build(inner=CLOSED_INNER, dy=0.0, mouse="ref62", jaw=None):
     add("buy_mgn7h_carriage", buy_carriage(dy), "rail", "buy", 8)
     s, n = buy_stop_screw()
     add("buy_stop_screw_m4", s, "steel", "buy", 0)
+    add("buy_contact_screw_m3_brass", buy_contact_screw(), "steel", "buy", 0)
+    add("buy_contact_foil", buy_contact_foil(dy), "steel", "buy", 22)
     add("buy_nut_m4", n, "steel", "buy", 0)
     add("made_cradle", cradle(), "print_black", "printed", 0, "made_cradle")
     add("made_strap", strap(), "print_black", "printed", 60, "made_strap")
@@ -735,6 +762,30 @@ def checks(verbose=True):
             fails.append(f"[{name}] guide carriage off the rail")
         if bb(bar).ymax - CPL_Y[1] - dy > 1e-6:
             fails.append("bar longer than the coupling block")
+    # --- slide-start contact (J21): closed at home, open by the full stroke at the end, tip flush
+    log("slide-start contact")
+    cs = buy_contact_screw()
+    csb = bb(cs)
+    if abs(csb.ymin - HOME_STOP_Y[0]) > 1e-6:
+        fails.append(f"contact screw tip {csb.ymin:.3f} not flush with the bridge face {HOME_STOP_Y[0]}")
+    d_c_home = dist(buy_contact_foil(0.0), cs)
+    d_c_end = dist(buy_contact_foil(-STROKE), cs)
+    report["contact_gap_home_end_mm"] = (round(d_c_home, 3), round(d_c_end, 3))
+    if d_c_home > 1e-3 or abs(d_c_end - STROKE) > 1e-3:
+        fails.append(f"slide-start contact: gap {d_c_home:.3f} at home (want 0), {d_c_end:.3f} at the end (want {STROKE})")
+    d_rail, d_track = dist(cs, buy_rail()), dist(cs, track_body())
+    report["contact_screw_to_rail_track_mm"] = (round(d_rail, 3), round(d_track, 3))
+    if d_rail < 0.3 or d_track < 0.3:
+        fails.append(f"contact screw {d_rail:.3f} mm from the rail, {d_track:.3f} mm from the track (want >= 0.3)")
+    if csb.zmax > CARR[2] - 0.3:
+        fails.append("contact screw head under the bar: too high")
+    fb = bb(buy_contact_foil(0.0))
+    if not (fb.xmin <= CONTACT_X - CONTACT_SCREW[0] / 2 and fb.xmax >= CONTACT_X + CONTACT_SCREW[0] / 2
+            and fb.zmin <= CONTACT_Z - CONTACT_SCREW[0] / 2 and fb.zmax >= CONTACT_Z + CONTACT_SCREW[0] / 2):
+        fails.append("contact foil does not cover the screw tip")
+    sl, clamp = CONTACT_SCREW[1], CONTACT_SPACER
+    if abs(sl - clamp - (HOME_STOP_Y[1] - HOME_STOP_Y[0])) > 1e-6:
+        fails.append("contact screw length - spacer != bridge depth (tip not flush)")
     # solenoid captive front and back (front wall, shim, rear wall), strap preload
     s_sol, s_shim, s_cr = buy_solenoid(), buy_shim(), cradle()
     if dist(s_sol, s_shim) > 1e-3 or dist(s_shim, s_cr) > 1e-3 or SOL_FRONT_Y != CRADLE_FRONT + 4.0:

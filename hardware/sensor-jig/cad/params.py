@@ -86,6 +86,19 @@ TAB_Y = 8.0                      # bar front tab (takes the stop screw and the h
 TAB_Z = (1.0, 8.0)               # below the bar (bar Z 8..11): tab + bar = Z 1..11
 HOME_STOP_Y = (BAR_Y[0] + TAB_Y, BAR_Y[0] + TAB_Y + 4.0)     # bridge -58..-54 (rail starts at -52.5)
 HOME_STOP_TOP = TAB_Z[1] - 0.4   # the bar passes 0.4 mm over it
+# slide-start contact (board v1.1 J21 "슬라이드 시작", end-to-end sensor latency, README 1.3) [chosen]:
+# closed while the tab rests on the home stop, open from the first micrometres of travel. Bridge side:
+# M3 x 5 brass pan-head screw from the rear into an M3 heat-set insert through the bridge, solder
+# lug + washer (CONTACT_SPACER) under the head; the flat tip is flush with the bridge face (set with
+# washers / 0.1 mm shims). Tab side: a copper-foil pad (conductive adhesive) in a 0.1 mm pocket of
+# the tab's rear face, wrapped under the tab to a flexible GND wire. Beside the rail (x 6.75): the
+# head clears the rail and the channel wall by 0.5 mm.
+CONTACT_X, CONTACT_Z = 6.75, STOP_Z
+CONTACT_SCREW = (3.0, 5.0, 5.5, 2.4)    # M3 x 5 pan head (ISO 7045): d, length, head d, head height
+CONTACT_SPACER = 1.0                    # solder lug 0.5 + washer 0.5 under the head
+CONTACT_FOIL_T = 0.1                    # copper foil tape incl. adhesive (pocket depth)
+CONTACT_FOIL_X = (CONTACT_X - 2.25, BAR_W / 2)   # to the tab's side edge (wraps under the tab)
+CONTACT_FOIL_Z = (TAB_Z[0] + 0.5, TAB_Z[1] - 0.5)
 
 # --- solenoid TSN0101B [label: 12 VDC, 1.2 A, 3 kg, stroke 10 mm] --------------------------
 # Push and return [owner]: the slide is coupled rigidly to the plunger. Energised, the plunger is

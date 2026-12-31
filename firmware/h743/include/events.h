@@ -7,6 +7,8 @@ enum ev_kind {
     EV_ACT,     /* closer command edge */
     EV_SOL,     /* solenoid gate command edge (sensor jig) */
     EV_SOLSENSE, /* solenoid drain (SW) edge: level 0 = SW low = drive started */
+    EV_SLIDE,   /* sensor jig slide-start contact edge (v1.1 J21, PA1 TIM2_CH2): level 1 = open = slide moved;
+                 * ch 1 = ambiguous (overcapture / missed edge, timebase.c capture_slide) */
 };
 
 struct event {

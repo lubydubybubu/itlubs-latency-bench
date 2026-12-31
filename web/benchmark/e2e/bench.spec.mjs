@@ -22,7 +22,7 @@ async function open(page, mockOptions = {}) {
   return errors;
 }
 
-async function connectMock(page, fw = "0.11.7") {
+async function connectMock(page, fw = "0.11.8") {
   await page.check("#useMock");
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
@@ -91,11 +91,11 @@ test("click/key mode: connect, run, stats, histogram, CSV and JSON export", asyn
   const csv = await download(page, "#exportCsv");
   expect(csv.name).toMatch(/^itlubs-h743_click_.+_virtual\.csv$/);
   expect(csv.text).toContain("# device_name,가상 유선 마우스");
-  expect(csv.text).toContain("# firmware,0.11.7");
+  expect(csv.text).toContain("# firmware,0.11.8");
   expect(csv.text).toContain("# virtual_board,yes");
   expect(csv.text).toContain("# hold_ms,15");
   const rows = csvBody(csv.text);
-  expect(rows[0]).toBe("index,edge,latency_us,flag,flag_text,basis,onset,onset_us,motion_us,total_us,drive,drive_us,target,stim,blk,iv_us,hold_us,phase_us,dt_us");
+  expect(rows[0]).toBe("index,edge,latency_us,flag,flag_text,basis,onset,onset_us,motion_us,total_us,drive,drive_us,target,stim,blk,iv_us,hold_us,phase_us,dt_us,slide,slide_us,e2e_us,wake_us,gap_us,gap_check");
   expect(rows.length).toBe(61);
   const json = JSON.parse((await download(page, "#exportJson")).text);
   expect(json.samples.length).toBe(60);
@@ -130,6 +130,35 @@ test("sensor mode: connect, run, latency and MOTION stats, CSV and JSON export",
   const json = JSON.parse((await download(page, "#exportJson")).text);
   expect(json.stats.motion.count).toBe(30);
   expect(json.samples.every((s) => s.motionUs > 0)).toBe(true);
+  // 0.11.8 slide-start contact (J21): end-to-end card next to the MOTION-based one, with the difference
+  await expect(page.locator('.stat-card[data-series="latency"] .t')).toHaveText("MOTION → HID 리포트 (센서 출력 기준 지연)");
+  const e2e = page.locator('.stat-card[data-series="e2e"]');
+  await expect(e2e.locator(".t")).toHaveText("슬라이드 시작 → HID 리포트 (종단 지연)");
+  await expect(e2e.locator('[data-key="mean"]')).toContainText("µs");
+  await expect(e2e.locator('[data-key="diff"]')).toContainText("µs");
+  await expect(e2e.locator('[data-e2e="detail"]')).toContainText("차이 = 종단 − MOTION 기준");
+  expect(json.samples.every((s) => s.slide === "contact")).toBe(true);
+  const ok = json.samples.filter((s) => s.flag === 0);
+  expect(ok.length).toBeGreaterThan(20);
+  // latency_us is whole µs on the RES line; e2e_us / wake_us carry three decimals
+  expect(ok.every((s) => s.e2eUs > s.latencyUs && Math.abs(s.e2eUs - s.latencyUs - s.wakeUs) <= 1)).toBe(true);
+  expect(csvBody(csv.text)[0]).toMatch(/,slide,slide_us,e2e_us,wake_us,gap_us,gap_check$/);
+  expect(csv.text).toContain(`# e2e_count,${ok.length}\r\n`);
+  expect(errors).toEqual([]);
+});
+
+test("sensor mode on a 0.11.7 board: no slide-start fields, no end-to-end card", async ({ page }) => {
+  const errors = await open(page, { fw: "0.11.7" });
+  await connectMock(page, "0.11.7");
+  await page.fill("#deviceName", "가상 센서 지그 (옛 펌웨어)");
+  await page.click("#tabSensor");
+  await page.fill("#solInterval", "90");
+  await page.fill("#solDuration", "15");
+  await page.fill("#solCount", "10");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  await expect(page.locator('.stat-card[data-series="latency"]')).toHaveCount(1);
+  await expect(page.locator('.stat-card[data-series="e2e"]')).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
@@ -294,7 +323,7 @@ test("Web Serial path: fake navigator.serial backed by the mock board", async ({
   await page.click("#connectBtn");
   await expect(page.locator("#connPill")).toHaveText("보드 연결됨");
   await expect(page.locator("#infoLink")).toHaveText("Web Serial · CONTROL CDC");
-  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.7 · 지원");
+  await expect(page.locator("#infoFw")).toHaveText("itlubs-bench-0.11.8 · 지원");
   const serial = await page.evaluate(() => window.__serial);
   expect(serial.filters).toEqual([{ usbVendorId: 0x1209, usbProductId: 0x0001 }]);
   await page.fill("#deviceName", "serial path");
@@ -863,6 +892,91 @@ test("ordinary DUT: no 위상 고정 warning on the 실 폴링레이트", async 
   expect(errors).toEqual([]);
 });
 
+test("continuous-use mode: preset timings, separate label, warm-up rows left out, _continuous export; rest restores the timings", async ({ page }) => {
+  const errors = await open(page);
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 연속 사용");
+  const before = { iv: await page.inputValue("#clickInterval"), hold: await page.inputValue("#clickHold") };
+  await page.selectOption("#measureMode", "continuous");
+  await expect(page.locator("#clickInterval")).toHaveValue("45");
+  await expect(page.locator("#clickHold")).toHaveValue("20");
+  await expect(page.locator("#stimSpread")).toHaveValue("10");
+  await expect(page.locator("#measureHint")).toContainText("50 ms 미만");
+  await page.fill("#clickCount", "30");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  await expect(page.locator('.stat-card[data-series="press"] .t')).toHaveText("누름 (press) · 연속 사용");
+  await expect(page.locator("#resultMeta")).toContainText("측정 방식: 연속 사용");
+  await expect(page.locator("#contCheck")).toHaveAttribute("data-cont", "ok");
+  const csv = await download(page, "#exportCsv");
+  expect(csv.name).toMatch(/^itlubs-h743_click_continuous_.+_virtual\.csv$/);
+  expect(csv.text).toMatch(/# measure_mode,continuous/);
+  expect(csvBody(csv.text).length).toBe(61); // every row exported; only the statistics leave the warm-up out
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.settings.measure).toBe("continuous");
+  expect(json.stats.press.count).toBe(20);
+  await page.selectOption("#measureMode", "rest");
+  await expect(page.locator("#clickInterval")).toHaveValue(before.iv);
+  await expect(page.locator("#clickHold")).toHaveValue(before.hold);
+  expect(errors).toEqual([]);
+});
+
+test("continuous-use mode: a delayed cycle (measured gap over 50 ms) is flagged and left out of the statistics", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0, lateCycles: { 20: 40 } });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 연속 사용 (늦은 주기)");
+  await page.selectOption("#measureMode", "continuous");
+  await page.fill("#clickCount", "30");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const check = page.locator("#contCheck");
+  await expect(check).toHaveAttribute("data-cont", "flagged");
+  await expect(check).toHaveAttribute("data-warn", "true");
+  await expect(check).toContainText("50 ms 이상 1행");
+  const csv = await download(page, "#exportCsv");
+  expect(csv.text).toContain("# continuous_gap_over_rows,1\r\n");
+  expect(csv.text).toMatch(/# continuous_qualified,no/);
+  const over = csvBody(csv.text).filter((l) => l.endsWith(",over"));
+  expect(over.length).toBe(1);
+  expect(over[0]).toMatch(/^20,press,/);
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.stats.press.count).toBe(19); // 30 - 10 warm-up - the late press
+  expect(json.stats.release.count).toBe(20);
+  expect(json.samples.length).toBe(60);
+  expect(errors).toEqual([]);
+});
+
+test("wireless DUT: prefilled from 기기 설정, no 위상 고정 warning or bound, standard-settings fill", async ({ page }) => {
+  const errors = await open(page, { flagRate: 0, motionSync: true });
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 무선 마우스");
+  await expect(page.locator("#dutWireless")).not.toBeChecked();
+  await page.click("#deviceSettingsFill");
+  await expect(page.locator("#deviceSettings")).toHaveValue(/^연결 유선, 펌웨어 \?/);
+  await page.fill("#deviceSettings", "무선 2.4G, 폴링 1000 Hz, 모션 싱크 켬");
+  await expect(page.locator("#dutWireless")).toBeChecked();
+  await page.click("#tabSensor");
+  await page.uncheck("#solPollrate");
+  await page.fill("#solInterval", "40");
+  await page.fill("#solDuration", "5");
+  await page.fill("#solCount", "60");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 15_000 });
+  const card = page.locator('.stat-card[data-series="latency"]');
+  await expect(card.locator('[data-eff="hz"]')).toHaveText(/ Hz$/);
+  await expect(card.locator('[data-eff="over"]')).toHaveCount(0);
+  await expect(page.locator("#resultMeta")).toContainText("무선 기기");
+  const json = JSON.parse((await download(page, "#exportJson")).text);
+  expect(json.meta.wireless).toBe("yes");
+  expect(json.meta.eff_poll_bound_hz).toBe("");
+  expect(json.meta.latency_eff_poll_warn).toBeUndefined();
+  // the user's own choice wins over the prefill
+  await page.uncheck("#dutWireless");
+  await page.fill("#deviceSettings", "무선 동글");
+  await expect(page.locator("#dutWireless")).not.toBeChecked();
+  expect(errors).toEqual([]);
+});
+
 // ---------------------------------------------------------------- usability (step flow, dock, settings, messages)
 
 const stepState = (page, key) => page.locator(`#steps li[data-step="${key}"]`);
@@ -881,7 +995,7 @@ test("step flow and status bar follow connect, DUT, name, run and results; disab
   await page.fill("#deviceName", "");
   await connectMock(page);
   await expect(page.locator("#chipFw")).toHaveAttribute("data-kind", "ok");
-  await expect(page.locator("#chipFw")).toContainText("0.11.7");
+  await expect(page.locator("#chipFw")).toContainText("0.11.8");
   await expect(page.locator("#chipDut")).toHaveAttribute("data-kind", "ok");
   await expect(page.locator("#chipDut")).toContainText("1209:");
   await expect(page.locator("#chipGuard")).toContainText("정상");

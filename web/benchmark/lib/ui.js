@@ -124,6 +124,8 @@
     stimBlock: /^\d{1,6}$/,
     stimSeed: /^(|0x[0-9a-fA-F]{1,8}|\d{1,10})$/,
     closerMode: /^(switch|hall)$/,
+    measureMode: /^(rest|continuous)$/,
+    dutWireless: /^(true|false)$/,
   };
 
   // stored JSON text -> { mode, fields: { id: string } } with only well-formed entries (never throws)

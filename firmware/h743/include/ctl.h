@@ -207,4 +207,6 @@ void ctl_report(const struct dut_report *r);
 void ctl_dut_lost(uint64_t t); /* a report was lost (ring overflow, transfer error) */
 void ctl_dut_reset(void);      /* device attached/detached: forget its last state */
 int ctl_run_active(void);
+/* boot (main.c, after ctl_reset): the SLIDE level from timebase at t, so the first stroke can prove home */
+void ctl_slide_line(int level, uint64_t t);
 void ctl_reset(void);                  /* boot (main.c, after guard_init) and host test: limits, fail-safe state */

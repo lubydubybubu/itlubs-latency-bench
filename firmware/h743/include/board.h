@@ -1,4 +1,4 @@
-/* STM32H743VIT6 pin map for the itlubs-bench v0.9 / v1.0 board (v1.0 only adds REF_TRIG).
+/* STM32H743VIT6 pin map for the itlubs-bench v0.9 / v1.0 / v1.1 board (v1.0 adds REF_TRIG, v1.1 SLIDE).
  * Must match MCU_NETS in hardware/kicad/tools/gen_schematic.py. */
 #pragma once
 #include "stm32h7xx_hal.h"
@@ -11,6 +11,8 @@
 /* timestamp inputs (comparator outputs: HIGH = node below threshold)
  *   SENSE1     PA15   TIM2_CH1 hardware capture (32-bit, 200 MHz): closer node A
  *   MOTION     PA2    TIM2_CH3 hardware capture (sensor MOTION, active low)
+ *   SLIDE      PA1    TIM2_CH2 hardware capture (v1.1 J21: sensor jig slide-start contact,
+ *                     pulled up on the board; low = contact closed = slide on its home stop)
  *   SOL_SENSE  PD15   EXTI15 (TODO: TIM4_CH4): solenoid drain SW / 4.3, low = drive on */
 #define SOL_SENSE_PORT GPIOD
 #define SOL_SENSE_PIN GPIO_PIN_15

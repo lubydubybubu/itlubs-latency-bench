@@ -169,3 +169,115 @@ test("site DB adapter is disabled and never touches the network", async () => {
   assert.equal(p.samples[2].latencyUs, null, "a flagged sample is never a 0 µs value");
   assert.equal(p.click.wiring, "gnd");
 });
+
+// ------------------------------------------------------------ 0.11.8 slide start, continuous use, wireless DUTs
+// gap(i): the measured idle gap (gap_us) of row i, -1 = not measured; row(i): override the RES line's flag / fields
+function sensorSession(extra = {}, n = 60, gap = (i) => (i === 1 ? -1 : 35000), row = null) {
+  const cyc = "stim=rand;blk=0;iv_us=300000;hold_us=50000;phase_us=10;dt_us=-1.000";
+  const samples = [];
+  for (let i = 1; i <= n; i++) {
+    const lat = 500 + ((i * 37) % 1000); // spread over the 1000 us report period
+    const wake = 100 + (i % 5) * 20;
+    const line = (row && row(i, lat, wake)) || `RES;${i},${lat},0;motion_us=${5000 + wake}.000;total_us=${5000 + wake + lat}.000;drive=sense;drive_us=1.000;${cyc};slide=contact;slide_us=5000.000;e2e_us=${lat + wake}.000;wake_us=${wake}.000`;
+    samples.push(P.parseRes(`${line};gap_us=${gap(i)}.000`));
+  }
+  return { deviceName: "t", board: { fw: "0.11.8" }, dut: { state: "configured", speed: "full", binterval: 1, periodUs: 1000 }, settings: { mode: "sensor", intervalMs: 300, durationMs: 50, count: n, measure: "rest" }, samples, ...extra };
+}
+
+test("sensor export: e2e (slide start) next to the MOTION-based latency, and their difference", () => {
+  const s = sensorSession();
+  const sr = X.seriesOf(s);
+  assert.equal(sr.e2e.length, 60);
+  sr.e2e.forEach((v, i) => assert.equal(v, sr.latency[i] + sr.wake[i]));
+  const meta = Object.fromEntries(X.metadata(s));
+  close(Number(meta.e2e_minus_latency_mean_us), S.summarize(sr.wake).mean, 1e-3);
+  close(Number(meta.e2e_mean_us) - S.summarize(sr.latency).mean, Number(meta.e2e_minus_latency_mean_us), 1e-3);
+  assert.equal(meta.slide_rows, "60 of 60 with the contact");
+  const csv = X.toCsv(s).split("\r\n");
+  const head = csv.find((l) => l.startsWith("index,"));
+  assert.ok(head.endsWith(",slide,slide_us,e2e_us,wake_us,gap_us,gap_check"));
+  const row = csv[csv.indexOf(head) + 1].split(",");
+  assert.deepEqual(row.slice(-6), ["contact", "5000", String(s.samples[0].e2eUs), String(s.samples[0].wakeUs), "", ""]);
+  const j = JSON.parse(X.toJson(s));
+  assert.equal(j.stats.e2e.count, 60);
+  assert.ok(j.stats.latency.effPolling && !j.stats.e2e.effPolling, "실 폴링레이트 stays on the MOTION-based latency");
+  // older firmware: no slide rows, the series are empty
+  const old = sensorSession();
+  old.samples = old.samples.map((x) => ({ ...x, slide: "", slideUs: null, e2eUs: null, wakeUs: null }));
+  assert.match(Object.fromEntries(X.metadata(old)).slide_rows, /^none/);
+});
+
+test("continuous-use sessions: measure_mode, warm-up rows out of the statistics, own file name", () => {
+  const rest = sensorSession();
+  const cont = sensorSession({ settings: { ...rest.settings, measure: "continuous" } });
+  const w = P.CONTINUOUS.warmup;
+  assert.equal(X.seriesOf(rest).latency.length, 60);
+  assert.equal(X.seriesOf(cont).latency.length, 60 - w);
+  assert.equal(X.seriesOf(cont).e2e.length, 60 - w);
+  const m = Object.fromEntries(X.metadata(cont));
+  assert.match(m.measure_mode, /^continuous/);
+  assert.equal(m.measure_warmup_rows, w);
+  assert.match(Object.fromEntries(X.metadata(rest)).measure_mode, /^rest .*headline/);
+  assert.match(X.filename(cont, "csv"), /^itlubs-h743_sensor_continuous_t_/);
+  assert.match(X.filename(rest, "csv"), /^itlubs-h743_sensor_t_/);
+  // every row is still in the CSV (the warm-up rows are only left out of the statistics)
+  assert.equal(X.toCsv(cont).split("\r\n").filter((l) => /^\d+,/.test(l)).length, 60);
+});
+
+test("paired wake difference: only rows where both latencies are valid (timeout, failure, -1 placeholder out)", () => {
+  const cyc = "stim=rand;blk=0;iv_us=300000;hold_us=50000;phase_us=10;dt_us=-1.000";
+  const s = sensorSession({}, 60, undefined, (i) =>
+    i === 5 ? `RES;5,0,2;motion_us=5100.000;total_us=-1.000;drive=sense;drive_us=1.000;${cyc};slide=contact;slide_us=5000.000;e2e_us=-1.000;wake_us=99999.000` // timeout
+    : i === 6 ? `RES;6,0,3;motion_us=-1.000;total_us=-1.000;drive=sense;drive_us=1.000;${cyc};slide=contact;slide_us=5000.000;e2e_us=-1.000;wake_us=-1.000` // NO_DUT over NO_ONSET
+    : i === 7 ? `RES;7,800,0;motion_us=5100.000;total_us=5900.000;drive=sense;drive_us=1.000;${cyc};slide=ambiguous;slide_us=-1.000;e2e_us=-1.000;wake_us=-1.000`
+    : null);
+  const sr = X.seriesOf(s);
+  assert.equal(sr.wake.length, 57);
+  assert.equal(sr.e2e.length, 57);
+  assert.equal(sr.latency.length, 58, "the ambiguous row keeps its MOTION-based latency");
+  assert.ok(!sr.wake.includes(-1) && !sr.wake.includes(99999));
+  assert.equal(Object.fromEntries(X.metadata(s)).slide_ambiguous_rows, 1);
+});
+
+test("continuous-use: rows whose measured gap was >= 50 ms or not measured leave the statistics; flagged in the exports", () => {
+  const base = { settings: { mode: "sensor", intervalMs: 40, durationMs: 5, count: 60, measure: "continuous" } };
+  const ok = sensorSession(base);
+  const late = sensorSession(base, 60, (i) => (i === 1 ? -1 : i === 30 ? 56000 : i === 31 ? -1 : 35000));
+  const w = P.CONTINUOUS.warmup;
+  assert.equal(X.seriesOf(ok).latency.length, 60 - w);
+  assert.equal(X.seriesOf(late).latency.length, 60 - w - 2);
+  const m = Object.fromEntries(X.metadata(late));
+  assert.equal(m.continuous_gap_over_rows, 1);
+  assert.equal(m.continuous_gap_unverified_rows, 1);
+  assert.equal(m.continuous_rows_used, 60 - w - 2);
+  assert.match(m.continuous_qualified, /^no/);
+  assert.equal(m.continuous_gap_max_us, 56000);
+  assert.equal(Object.fromEntries(X.metadata(ok)).continuous_qualified, "yes");
+  const csv = X.toCsv(late).split("\r\n").filter((l) => /^\d+,/.test(l));
+  assert.equal(csv.length, 60, "raw rows all exported");
+  assert.ok(csv[29].endsWith(",56000,over") && csv[30].endsWith(",,unverified") && csv[31].endsWith(",35000,ok"));
+  // rest-then-press sessions are not checked
+  assert.equal(X.gapCheck(sensorSession()), null);
+  assert.equal(X.seriesOf(sensorSession({}, 60, () => 99000)).latency.length, 60);
+});
+
+test("wireless DUT: 실 폴링레이트 without any comparison to the advertised / declared rate", () => {
+  // latencies phase-locked to the reports: tiny spread -> hz far above the 1 kHz bound
+  const locked = (extra) => {
+    const s = sensorSession(extra);
+    s.samples = s.samples.map((x, i) => ({ ...x, latencyUs: 200 + (i % 3) }));
+    return s;
+  };
+  const wired = Object.fromEntries(X.metadata(locked()));
+  assert.ok(wired.latency_eff_poll_warn, "wired: warned against the host polling rate");
+  assert.equal(wired.eff_poll_bound_hz, 1000);
+  assert.equal(wired.wireless, "no");
+  const wl = Object.fromEntries(X.metadata(locked({ wireless: true })));
+  assert.equal(wl.latency_eff_poll_warn, undefined, "wireless: no warning");
+  assert.equal(wl.eff_poll_bound_hz, "");
+  assert.equal(wl.wireless, "yes");
+  assert.ok(Number(wl.latency_eff_poll_hz) > 0, "the value itself is still shown");
+  const j = JSON.parse(X.toJson(locked({ wireless: true })));
+  assert.equal(j.stats.latency.effPolling.over, false);
+  assert.equal(j.stats.latency.effPolling.maxHz, null);
+});

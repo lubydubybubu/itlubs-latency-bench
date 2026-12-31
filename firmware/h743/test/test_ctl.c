@@ -37,7 +37,7 @@
 /* ------------------------------------------------------------ fake board */
 static int pin_sol, pin_em1, pin_em2, pin_marker, closers_open_calls;
 static uint64_t now_t;
-static char log_buf[8192];
+static char log_buf[131072]; /* 300 sensor RES lines with the 0.11.8 slide fields */
 static int ack_fail; /* STOPPED writes to fail before one succeeds */
 static int stopped_count, stopped_bad;
 
@@ -234,6 +234,8 @@ uint32_t port_guard_trips(void) { return (uint32_t)guard_trips; }
 uint32_t port_guard_latched(void) { return (uint32_t)fake_latched; }
 uint64_t tb_now(void) { return now_t; }
 
+static uint32_t ev_drop_n; /* event-queue drops (ctl.c: a lost SLIDE edge makes the sample ambiguous) */
+uint32_t ev_drops(void) { return ev_drop_n; }
 static struct event evq[64];
 static int ev_n;
 void ev_push(const struct event *e)
@@ -1002,7 +1004,136 @@ static int dut_cases(void)
     report(t_cmd + 11000 * US, 0, -1, 1, 0);
     edge(EV_MOTION, 0, 1, t_cmd + 10000 * US);
     EXPECT("RES;1,1000,0;motion_us=10000.000;total_us=11000.000;drive=cmd;drive_us=-1.000;stim=fixed;");
+    /* no slide-start contact edge (board v1.0, or J21 not wired): slide=none, fields -1 */
+    EXPECT("dt_us=-1.000;slide=none;slide_us=-1.000;e2e_us=-1.000;wake_us=-1.000;gap_us=-1.000|");
     n++;
+
+    /* sensor run, slide-start contact (0.11.8, board v1.1 J21): a spike right after the gate
+     * command (solenoid switching) is discarded, the slide leaves the stop at +8 ms with contact
+     * bounce (the first opening edge counts), MOTION at +10 ms, the report at +11 ms:
+     * latency 1000 (MOTION-based), e2e 3000 (from the slide start), wake 2000 (the difference) */
+    reset();
+    log_buf[0] = 0;
+    ctl_slide_line(0, now_t); /* boot read: contact closed (slide on the home stop) */
+    feed("SOLRUN 300 50 1\r\n");
+    loop_pass();
+    advance_ms(10);
+    loop_pass();
+    t_cmd = now_t;
+    edge(EV_SLIDE, 0, 1, t_cmd + 3 * US);       /* spike: open 1 us */
+    edge(EV_SLIDE, 0, 0, t_cmd + 4 * US);       /* closed again for > 500 us */
+    edge(EV_SLIDE, 0, 1, t_cmd + 8000 * US);    /* the slide leaves the home stop */
+    edge(EV_SLIDE, 0, 0, t_cmd + 8002 * US);    /* bounce */
+    edge(EV_SLIDE, 0, 1, t_cmd + 8005 * US);
+    edge(EV_MOTION, 0, 1, t_cmd + 10000 * US);
+    report(t_cmd + 11000 * US, 0, -1, 1, 0);
+    EXPECT("RES;1,1000,0;motion_us=10000.000;total_us=11000.000;drive=cmd;drive_us=-1.000;stim=fixed;");
+    EXPECT(";slide=contact;slide_us=8000.000;e2e_us=3000.000;wake_us=2000.000;gap_us=-1.000|");
+    n++;
+    {
+        /* timeout: the slide opens, MOTION follows, no report: flag 2, slide and wake known, e2e -1;
+         * the slide returning to the stop after the pulse does not undo the onset */
+        reset();
+        log_buf[0] = 0;
+        ctl_slide_line(0, now_t); /* boot read: contact closed (slide on the home stop) */
+        feed("SOLRUN 300 50 1\r\n");
+        loop_pass();
+        advance_ms(10);
+        loop_pass();
+        t_cmd = now_t;
+        edge(EV_SLIDE, 0, 1, t_cmd + 7000 * US);
+        edge(EV_MOTION, 0, 1, t_cmd + 9500 * US);
+        edge(EV_SLIDE, 0, 0, t_cmd + 70000 * US); /* back on the stop after the pulse */
+        run_ms(300);
+        EXPECT("RES;1,0,2;motion_us=9500.000;total_us=-1.000;");
+        EXPECT(";slide=contact;slide_us=7000.000;e2e_us=-1.000;wake_us=2500.000;gap_us=-1.000|");
+        n++;
+    }
+
+    {
+        /* slide=ambiguous keeps the MOTION-based result (latency 1000) and reports no e2e:
+         *   0 review trace: a 60 us lift-off at +100 us, closed for 2840 us, departure at +3000 us
+         *   1 an overcapture on the departure edge (timebase.c ch = 1)
+         *   2 the contact was open at the command (never home), bounces closed and reopens
+         *   3 an event-queue drop inside the window */
+        for (int k = 0; k < 4; k++) {
+            reset();
+            log_buf[0] = 0;
+            ctl_slide_line(k == 2 ? 1 : 0, now_t);
+            feed("SOLRUN 300 50 1\r\n");
+            loop_pass();
+            advance_ms(10);
+            loop_pass();
+            t_cmd = now_t;
+            if (k == 0) {
+                edge(EV_SLIDE, 0, 1, t_cmd + 100 * US);
+                edge(EV_SLIDE, 0, 0, t_cmd + 160 * US);
+                edge(EV_SLIDE, 0, 1, t_cmd + 3000 * US);
+            } else if (k == 1) {
+                edge(EV_SLIDE, 1, 1, t_cmd + 3000 * US);
+            } else if (k == 2) {
+                edge(EV_SLIDE, 0, 0, t_cmd + 200 * US);
+                edge(EV_SLIDE, 0, 1, t_cmd + 1000 * US);
+            } else {
+                edge(EV_SLIDE, 0, 1, t_cmd + 3000 * US);
+                ev_drop_n++;
+            }
+            edge(EV_MOTION, 0, 1, t_cmd + 10000 * US);
+            report(t_cmd + 11000 * US, 0, -1, 1, 0);
+            EXPECT("RES;1,1000,0;motion_us=10000.000;total_us=11000.000;");
+            if (!strstr(log_buf, ";slide=ambiguous;slide_us=-1.000;e2e_us=-1.000;wake_us=-1.000;gap_us=-1.000|"))
+                fail("slide ambiguous", "case %d: %s", k, log_buf);
+            n++;
+        }
+        /* home not proven: closed only 1 ms before the command (return chatter just ended) */
+        reset();
+        log_buf[0] = 0;
+        feed("SOLRUN 300 50 1\r\n");
+        loop_pass();
+        advance_ms(10);
+        edge(EV_SLIDE, 0, 0, now_t - 1000 * US); /* seen between runs: the line tracker keeps it */
+        loop_pass();
+        t_cmd = now_t;
+        edge(EV_SLIDE, 0, 1, t_cmd + 3000 * US);
+        edge(EV_MOTION, 0, 1, t_cmd + 10000 * US);
+        report(t_cmd + 11000 * US, 0, -1, 1, 0);
+        EXPECT(";slide=ambiguous;");
+        n++;
+    }
+
+    {
+        /* gap_us (0.11.8): the measured idle time before each push. SOLRUN 40 5 2: the second push
+         * is due 35 ms after the first went off, but the main loop stalls 55 ms: gap_us shows the
+         * real 56 ms (off at +5, push at +61; the page then takes the row out of a continuous-use run's statistics) */
+        reset();
+        log_buf[0] = 0;
+        feed("SOLRUN 40 5 2\r\n");
+        loop_pass();
+        advance_ms(10);
+        loop_pass(); /* push 1 */
+        run_ms(6);   /* off at +5 ms */
+        advance_ms(55);
+        loop_pass(); /* push 2, late */
+        run_ms(100);
+        const char *r2 = strstr(log_buf, "RES;2,");
+        const char *g = r2 ? strstr(r2, ";gap_us=") : NULL;
+        double gap = g ? atof(g + 8) : -1;
+        if (!strstr(log_buf, ";gap_us=-1.000|") || gap < 55900.0 || gap > 56100.0)
+            fail("gap_us", "first -1, second 56000: %s", log_buf);
+        n++;
+        /* click: the release row carries the hold as it happened */
+        reset();
+        log_buf[0] = 0;
+        feed("CLICKCH b1\r\n");
+        loop_pass();
+        feed("CLICKRUN 100 40 1\r\n");
+        run_ms(400);
+        const char *rel = strstr(log_buf, "edge=release");
+        g = rel ? strstr(rel, ";gap_us=") : NULL;
+        gap = g ? atof(g + 8) : -1;
+        if (gap < 40000.0 || gap > 40200.0) fail("gap_us click", "release gap ~40000: %s", log_buf);
+        n++;
+    }
 
     /* arguments */
     const char *bad[] = {"CLICKRUN 100 100 1", "CLICKRUN 100 40 0", "CLICKRUN 70000 40 1", "CLICKRUN 100 40",
@@ -1596,7 +1727,7 @@ static int stim_limits(void)
         tr_on[1] - tr_on[0] < 60000000ull * US || tr_on[1] - tr_on[0] > 60000000ull * US + 100 * US)
         fail("stim limits", "fixed 60000/498: %d pulses, on %.3f ms off %.3f ms", k, tms(tr_off[0] - tr_on[0]),
              tms(tr_on[1] - tr_off[0]));
-    EXPECT(";stim=fixed;blk=0;iv_us=60000000;hold_us=498000;phase_us=0;dt_us=-1.000|");
+    EXPECT(";stim=fixed;blk=0;iv_us=60000000;hold_us=498000;phase_us=0;dt_us=-1.000;slide=none;");
     EXPECT(";iv_us=60000000;hold_us=498000;phase_us=0;dt_us=600");
     if (guard_trips || on_over) fail("stim limits", "fixed: guard trips %d over %d", guard_trips, on_over);
     n++;
@@ -1922,8 +2053,8 @@ static int stim_cases(void)
         loop_pass();
     }
     /* seed 3: pair 0 runs A first */
-    EXPECT(";stim=fixed;blk=0;iv_us=50000;hold_us=20000;phase_us=0;dt_us=-1.000|");
-    EXPECT(";stim=fixed;blk=0;iv_us=50000;hold_us=20000;phase_us=0;dt_us=50000.000|");
+    EXPECT(";stim=fixed;blk=0;iv_us=50000;hold_us=20000;phase_us=0;dt_us=-1.000;slide=none;");
+    EXPECT(";stim=fixed;blk=0;iv_us=50000;hold_us=20000;phase_us=0;dt_us=50000.000;slide=none;");
     EXPECT(";stim=rand;blk=1;");
     EXPECT("DONE;count=4;capture=board-host;stim=abx;seed=0x00000003|");
     /* one-shot: the next run is fixed again */

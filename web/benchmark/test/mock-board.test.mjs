@@ -25,7 +25,7 @@ test("STATUS -> STATE in the firmware format", () => {
   const { lines, send } = rig();
   send("STATUS");
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^STATE;fw=itlubs-bench-0\.11\.7;tb_hz=200000000;ctl=\d+;run=0;drops=0;guard_latched=0;guard_crit_cyc=\d+;dut=configured;dut_vid=[0-9a-f]{4};dut_pid=[0-9a-f]{4};dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0;dut_hb=1;dut_report_period_us=1000;dut_pid_odd=\d+;dut_q_max=\d+;usbh_isr_max_cyc=\d+;usbh_isr_mean_cyc=\d+;rpt_max_cyc=\d+;rptlog_skipped=\d+;tx_refused=\d+;closer_lim=switch;closer_max_ms=498;closer_duty_pct=50;closer_waits=0;hb_ms=10000;failsafes=0;failsafe=none;reset=por;sol_lim=default;sol_max_ms=100;sol_duty_pct=20;sol_waits=0$/);
+  assert.match(lines[0], /^STATE;fw=itlubs-bench-0\.11\.8;tb_hz=200000000;ctl=\d+;run=0;drops=0;guard_latched=0;guard_crit_cyc=\d+;dut=configured;dut_vid=[0-9a-f]{4};dut_pid=[0-9a-f]{4};dut_speed=full;dut_binterval=1;dut_period_us=1000;dut_lost=0;dut_resync=0;dut_hb=1;dut_report_period_us=1000;dut_pid_odd=\d+;dut_q_max=\d+;usbh_isr_max_cyc=\d+;usbh_isr_mean_cyc=\d+;rpt_max_cyc=\d+;rptlog_skipped=\d+;tx_refused=\d+;closer_lim=switch;closer_max_ms=498;closer_duty_pct=50;closer_waits=0;hb_ms=10000;failsafes=0;failsafe=none;reset=por;sol_lim=default;sol_max_ms=100;sol_duty_pct=20;sol_waits=0$/);
   const m = P.parseLine(lines[0]);
   assert.ok(P.checkFirmware(m.fw).ok);
   assert.deepEqual([m.closerLim, m.closerMaxMs, m.closerDutyPct, m.closerWaits, m.hbMs, m.failsafes, m.failsafe, m.reset], ["switch", 498, 50, 0, 10000, 0, "none", "por"]);
@@ -200,4 +200,29 @@ test("test options: delayed replies survive STOP, dropped RUN still runs, detach
   send("STOP");
   assert.equal(out.at(-1), "STOPPED");
   assert.equal(b.run, null);
+});
+
+test("sensor run with the slide-start contact (fw 0.11.8): EV;src=slide and RES e2e = latency + wake", async () => {
+  for (const [opts, contact] of [[{}, true], [{ slide: false }, false], [{ fw: "0.11.7" }, null]]) {
+    const { clock, lines, send } = rig(opts);
+    send("SOLRUN 200 40 40"); // 8 s: inside the 10 s heartbeat
+    clock.advance(200 * 41 + 100);
+    const res = lines.filter((l) => l.startsWith("RES;")).map((l) => P.parseRes(l));
+    assert.equal(res.length, 40);
+    if (contact === null) {
+      assert.ok(res.every((x) => x.slide === "" && x.e2eUs === null), "0.11.7: no slide fields");
+      assert.ok(!lines.some((l) => l.startsWith("EV;src=slide")));
+      continue;
+    }
+    if (!contact) {
+      assert.ok(res.every((x) => x.slide === "none" && x.e2eUs === null && x.wakeUs === null));
+      continue;
+    }
+    assert.ok(lines.some((l) => l.startsWith("EV;src=slide;node=open")));
+    for (const x of res.filter((x) => x.flag === 0)) {
+      assert.equal(x.slide, "contact");
+      assert.ok(Math.abs(x.e2eUs - (x.latencyUs + x.wakeUs)) <= 1, `e2e ${x.e2eUs} = latency ${x.latencyUs} + wake ${x.wakeUs}`);
+      assert.ok(x.wakeUs > 0 && x.slideUs > 0 && Math.abs(x.slideUs + x.wakeUs - x.motionUs) < 0.01);
+    }
+  }
 });

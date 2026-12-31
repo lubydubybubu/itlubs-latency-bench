@@ -290,6 +290,7 @@ MCU_NETS = {
     "PE3": "DUT_OC",
     # timestamp inputs: 32-bit input capture on TIM2
     "PA15": "SENSE1", "PA2": "MOTION",                       # TIM2_CH1/CH3 hardware capture
+    "PA1": "SLIDE",                                          # v1.1: slide-start input, TIM2_CH2 capture
     # closer and marker
     "PE8": "CTRL1",
     "PD8": "MARKER",
@@ -624,7 +625,33 @@ def build():
     closer_limit(ch)
     # ------------------------------------------------------------ v1.0 addition (last, same reason)
     reference_device(sheets, ch)
+    # ------------------------------------------------------------ v1.1 addition (last, same reason)
+    slide_start_input(ch)
     return sheets
+
+
+def slide_start_input(ch):
+    """v1.1: slide-start input J21 for the end-to-end sensor latency (slide moves -> HID report).
+
+    The solenoid drive edge is not the start of motion (the solenoid's mechanical delay varies), so
+    the sensor jig closes a contact while the slide rests on its home stop: a brass screw in the
+    home-stop bridge touches a brass insert on the slide's front tab, wired to J21 SIG and GND.
+    The slide is held on the stop by the plunger return force, so the contact is closed at rest
+    and opens at the first micrometres of travel.  R pull-up 5.1k to +3V3 (0.65 mA closed), ESD at
+    the terminal, then 1k + 18 pF into PA1 = TIM2_CH2: the same 32-bit 200 MHz timer as
+    MOTION (CH3) and SENSE1 (CH1), hardware capture of the rising (contact opens) edge: (5.1k + 1k) x 18 pF plus the ESD diode
+    give a rise time constant under 0.2 us, a constant offset far below the latency resolution.  A 3.3 V
+    push-pull sensor output (e.g. a slotted optical switch module) can drive SIG instead; PA1 is
+    5 V tolerant through the 1k.  Added last so every earlier reference and UUID stays unchanged."""
+    ch.text("SLIDE START (J21, SIG GND): jig home-stop contact, closed while the slide rests on the stop,\n"
+            "opens when the slide starts moving. 5.1k pull-up, ESD, 1k + 18pF -> PA1 TIM2_CH2 capture\n"
+            "(same timer as MOTION). A 3.3 V push-pull sensor output may drive SIG instead.", (300, 260))
+    ch.part("Connector_Generic:Conn_01x02", ref("J"), "SLIDE (SIG, GND)", (300, 285), 0, FP_TB2,
+            {"1": "SLIDE_EXT", "2": "GND"})
+    ch.part("Diode:ESD9B5.0ST5G", ref("D"), "ESD9B5.0ST5G", (320, 310), 90, None, {"1": "SLIDE_EXT", "2": "GND"})
+    R(ch, "5.1k", (340, 275), "+3V3", "SLIDE_EXT")
+    R(ch, "1k", (360, 290), "SLIDE_EXT", "SLIDE", rot=90)
+    C(ch, "18pF", (380, 305), "SLIDE", "GND")
 
 
 def closer_limit(ch):

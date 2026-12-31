@@ -97,8 +97,10 @@
       <div class="field wide">
         <label for="deviceSettings">기기 설정 <small>(선택, CSV·JSON에 기록)</small></label>
         <input id="deviceSettings" maxlength="200" placeholder="예: 무선 2.4G, 폴링 1000 Hz, DPI 1600, 경기 모드 켬, 모션 싱크 끔, 디바운스 2 ms, LOD 1 mm" autocomplete="off" aria-describedby="deviceSettingsHint">
-        <small class="field-hint" id="deviceSettingsHint">같은 기기도 폴링레이트·DPI·모드·모션 싱크·디바운스 설정에 따라 펌웨어가 다른 센서 설정과 전송 방식을 씁니다. 결과를 비교하려면 적어 두세요.</small>
+        <small class="field-hint" id="deviceSettingsHint">같은 기기도 폴링레이트·DPI·모드·모션 싱크·디바운스 설정에 따라 펌웨어가 다른 센서 설정과 전송 방식을 씁니다. 결과를 비교하려면 적어 두세요. 리뷰 표준 설정 제안: docs/review-standard-settings.md</small>
+        <button type="button" class="link" id="deviceSettingsFill">표준 설정 형식으로 채우기</button>
       </div>
+      <label class="toggle"><input type="checkbox" id="dutWireless"> 무선 기기 (2.4 GHz 동글·블루투스) <small>— 실 폴링레이트를 광고·선언 폴링레이트와 비교하지 않습니다. 기기 설정에 ‘무선’·‘동글’ 등이 있으면 자동으로 켜집니다.</small></label>
       <div class="tabs" role="tablist" aria-label="측정 모드">
         <button role="tab" id="tabClick" aria-selected="true" aria-controls="clickForm" data-mode="click">클릭·키 지연</button>
         <button role="tab" id="tabSensor" aria-selected="false" aria-controls="sensorForm" data-mode="sensor" tabindex="-1">센서(움직임) 지연</button>
@@ -161,7 +163,7 @@
       </div>
 
       <div id="sensorForm" class="mode-form" role="tabpanel" aria-labelledby="tabSensor" hidden>
-        <p class="hint">J16 솔레노이드가 센서 아래 판을 밀고, J13 <b>센서 MOTION 직결</b>(PAW3950/3395: MOTION = 9번, GND = 3번)이 MOTION 하강을 찍습니다. 지연 = 첫 HID 움직임 리포트 − MOTION 엣지. 구동 → MOTION 시간도 따로 봅니다. 12 V 어댑터가 필요합니다.</p>
+        <p class="hint">J16 솔레노이드가 센서 아래 판을 밀고, J13 <b>센서 MOTION 직결</b>(PAW3950/3395: MOTION = 9번, GND = 3번)이 MOTION 하강을 찍습니다. 지연 = 첫 HID 움직임 리포트 − MOTION 엣지(센서 출력 기준). 보드 v1.1의 J21 <b>슬라이드 시작</b>에 지그의 홈 스톱 접점을 연결하면 판이 실제로 움직이기 시작한 순간부터의 <b>종단 지연</b>(모션 싱크 대기·센서 깨어남 포함)과 두 값의 차이도 따로 봅니다(펌웨어 0.11.8 이상). 구동 → MOTION 시간도 따로 봅니다. 12 V 어댑터가 필요합니다.</p>
         <div class="grid">
           <div class="field"><label for="solInterval">간격 (ms)</label>
             <input id="solInterval" type="number" min="2" max="60000" value="300"></div>
@@ -202,6 +204,15 @@
           <figure><figcaption>누적 경로 (counts)</figcaption><canvas id="mpPath" role="img" aria-label="누적 이동 경로"></canvas></figure>
         </div>
         <p class="hint">간격은 연속한 두 리포트의 보드 시각 차이입니다. 마우스를 멈춘 구간(장치가 NAK만 하고 리포트가 없음, max(8 × 중앙값, 2 ms)보다 긴 간격)과 리포트 손실 가능 구간(보드 USB 호스트의 손실 플래그, 보드 버퍼 넘침, PC가 받지 못한 링크 구멍 — 끝부분 잘림 포함, 있으면 경고)은 통계에서 빼고 개수를 따로 보입니다. 건너뜀 = 기준 주기의 k배(k ≥ 2, ±25 %) 간격, 중복 = 기준 주기의 25 % 미만 간격. 기준 주기는 보드가 기록한 인터페이스가 선언한 리포트 주기(복합 기기에서도 그 인터페이스의 값, 없으면 중앙값)입니다. 고대역(16/24 kHz) 기기는 간격이 마이크로프레임 안팎으로 나뉘어 건너뜀·중복을 분류하지 않습니다.</p>
+      </div>
+
+      <div class="field wide measure" id="measureBox">
+        <label for="measureMode">측정 방식 <small>(클릭·센서 공통)</small></label>
+        <select id="measureMode" aria-describedby="measureHint">
+          <option value="rest" selected>휴지 후 입력 (기본, 대표값)</option>
+          <option value="continuous">연속 사용 (짧은 간격, 따로 보고)</option>
+        </select>
+        <small class="field-hint" id="measureHint"></small>
       </div>
 
       <fieldset class="stim" id="stimBox" aria-describedby="stimHint">
@@ -253,6 +264,7 @@
         </div>
       </div>
       <p class="hint" id="resultMeta">아직 측정 결과가 없습니다.</p>
+      <p class="hint" id="contCheck" hidden></p>
       <div class="stats" id="abPanel"></div>
       <div class="stats" id="stats"></div>
       <div class="hist-head">

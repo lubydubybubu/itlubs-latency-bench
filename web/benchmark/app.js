@@ -785,7 +785,7 @@
     const stim = formStim();
     if (stim && stim.error) return { error: stim.error };
     if (app.mode === "sensor")
-      return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value, pollN: sensorPollN(), stim, stimSpread: Number($("stimSpread").value), sol: solFor() });
+      return P.planSensor({ intervalMs: n("solInterval"), durationMs: n("solDuration"), count: n("solCount"), dutPoll: $("solPoll").value, pollN: sensorPollN(), stim, stimSpread: Number($("stimSpread").value), sol: solFor(), measure: $("measureMode").value });
     let target = $("clickTarget").value;
     if (target === "k") target = `k${$("clickKey").value.trim()}`;
     if ($("closerMode").value === "hall" && app.board.fw && !closerFw())
@@ -797,6 +797,7 @@
       intervalMs: n("clickInterval"),
       holdMs: n("clickHold"),
       count: n("clickCount"),
+      measure: $("measureMode").value,
       dutPoll: $("clickPoll").value,
       stim,
       stimSpread: Number($("stimSpread").value),
@@ -992,6 +993,7 @@
         page: PAGE,
         deviceName: name,
         deviceSettings: $("deviceSettings").value.trim(),
+        wireless: $("dutWireless").checked, // marked by the user (or prefilled from 기기 설정): no comparison with the advertised rate
         mock: app.t.kind === "mock",
         startedAt: new Date().toISOString(),
         finishedAt: "",
@@ -1656,7 +1658,8 @@
     const set = s.settings;
     if (set.mode === "sensor")
       return [
-        { key: "latency", label: "MOTION → HID 리포트 (지연)", color: css.getPropertyValue("--press").trim(), basis: P.BASIS_LABEL.motion, values: v.latency, effValues: ev.latency, total: s.samples.length, eff: true },
+        { key: "latency", label: `MOTION → HID 리포트 (센서 출력 기준 지연)${contTag(s)}`, color: css.getPropertyValue("--press").trim(), basis: P.BASIS_LABEL.motion, values: v.latency, effValues: ev.latency, total: s.samples.length, eff: true },
+        ...(hasSlideData(s) ? [{ key: "e2e", label: `슬라이드 시작 → HID 리포트 (종단 지연)${contTag(s)}`, color: css.getPropertyValue("--accent").trim(), basis: `${P.BASIS_LABEL.slide}: 판이 실제로 움직이기 시작한 순간, 센서 깨어남·모션 싱크 대기 포함`, values: v.e2e, diff: v.wake, total: s.samples.length }] : []),
         { key: "motion", label: "솔레노이드 구동 → MOTION", color: css.getPropertyValue("--release").trim(), basis: "구동 시작(SW 엣지 또는 명령) 기준, 참고값", values: v.motion, total: s.samples.length },
       ];
     const basisFor = (edge) => {
@@ -1666,9 +1669,32 @@
     };
     const n = (edge) => s.samples.filter((x) => x.edge === edge).length;
     return [
-      { key: "press", label: "누름 (press)", color: css.getPropertyValue("--press").trim(), basis: basisFor("press"), values: v.press, effValues: ev.press, total: n("press"), eff: true },
-      { key: "release", label: "뗌 (release)", color: css.getPropertyValue("--release").trim(), basis: basisFor("release"), values: v.release, effValues: ev.release, total: n("release"), eff: true },
+      { key: "press", label: `누름 (press)${contTag(s)}`, color: css.getPropertyValue("--press").trim(), basis: basisFor("press"), values: v.press, effValues: ev.press, total: n("press"), eff: true },
+      { key: "release", label: `뗌 (release)${contTag(s)}`, color: css.getPropertyValue("--release").trim(), basis: basisFor("release"), values: v.release, effValues: ev.release, total: n("release"), eff: true },
     ];
+  }
+
+  // continuous-use sessions are labelled on every card (reported apart from the rest-then-press headline)
+  const contTag = (s) => (s && X.isContinuous(s) ? " · 연속 사용" : "");
+  // sensor sessions from 0.11.8 firmware carry the slide-start fields (contact or none)
+  const hasSlideData = (s) => !!s && s.samples.some((x) => x.slide);
+  // wireless prefill from the 기기 설정 text: 무선 / wireless / 2.4 GHz / 동글 / dongle / 블루투스 / bluetooth
+  const WIRELESS_RE = /무선|wireless|2\.4\s*g|동글|dongle|블루투스|bluetooth|\bbt\b|리시버|receiver/i;
+  const WIRED_RE = /유선|wired/i;
+
+  // continuous-use session: the measured idle gaps (gap_us) of every row past the warm-up, not the plan
+  function renderContCheck(s) {
+    const el = $("contCheck");
+    const g = s && s.samples.length ? X.gapCheck(s) : null;
+    el.hidden = !g;
+    if (!g) return;
+    const max = P.CONTINUOUS.maxGapMs;
+    const maxText = g.maxGapUs === null ? "" : ` · 실제 쉬는 시간 최대 ${fmt(g.maxGapUs / 1000, 1)} ms`;
+    el.dataset.cont = g.qualified ? "ok" : "flagged";
+    el.dataset.warn = String(!g.qualified);
+    el.textContent = g.qualified
+      ? `연속 사용 확인: 예열 뒤 ${g.rows}행 모두 실제(측정) 쉬는 시간이 ${max} ms 미만${maxText}.`
+      : `연속 사용 조건을 못 지킨 행이 있습니다: 실제 쉬는 시간 ${max} ms 이상 ${g.over}행, 측정값 없음(확인 불가) ${g.unverified}행${maxText}. 이 행들은 통계·치팅 검사에서 뺐습니다(${g.used}/${g.rows}행 사용, 원시 행은 내보내기에 그대로). 보드가 늦게 돌았거나 듀티 대기가 끼었을 수 있습니다.`;
   }
 
   // which rows the 실 폴링레이트 of this session uses, and its caveats (stimulus timing, high-bandwidth DUT)
@@ -1679,6 +1705,8 @@
     if (mode === "ab" || mode === "abx") out.push("A/B 실행: 실 폴링레이트는 B(무작위) 블록의 행만으로 계산했습니다.");
     else if (mode === "fixed") out.push("고정 간격: USB 폴링과 위상 고정 가능, 실 폴링레이트가 높게 나올 수 있음. 무작위(RAND)로 측정하면 이 문제가 없습니다.");
     if (Number((s.dut || {}).hb) > 1) out.push(`고대역 DUT (${s.dut.hb}×): 한 마이크로프레임의 리포트가 함께 나가므로 지연 기반 실 폴링레이트는 125 µs 서비스(약 8 kHz)가 상한입니다.`);
+    if (s.wireless) out.push("무선 기기: 실 폴링레이트를 광고·선언 폴링레이트와 비교하지 않습니다. 기기·동글·보드 세 클럭을 지난 값이라 동글의 USB 폴링레이트보다 낮게 나오는 것이 정상입니다.");
+    if (X.isContinuous(s)) out.push(`연속 사용: 처음 ${P.CONTINUOUS.warmup}회(예열)와 실제 쉬는 시간이 ${P.CONTINUOUS.maxGapMs} ms 이상이었거나 측정되지 않은 행은 통계에서 뺐습니다.`);
     return out;
   }
 
@@ -1700,8 +1728,10 @@
     if (s) {
       const set = s.settings;
       const what = set.mode === "sensor" ? `센서 · 간격 ${set.intervalMs} ms · 구동 ${set.durationMs} ms · ${set.count}회` : `${set.target.startsWith("k") ? `키 usage ${set.target.slice(1)}` : `버튼 ${set.target.slice(1)}`} · ${set.wiring} · 온셋 ${set.onset} · 간격 ${set.intervalMs} ms · 유지 ${set.holdMs} ms · ${set.count}회${set.closer && set.closer.profile !== "switch" ? ` · 클로저 ${P.CLOSER_NAME[set.closer.profile] || set.closer.profile} (${set.closer.maxMs} ms/${set.closer.dutyPct} %)` : ""}`;
-      $("resultMeta").textContent = `${s.deviceName} · ${what} · ${stimText(s)} · FW ${s.board.fw}${s.mock ? " · 가상 보드 (실측 아님)" : ""}`;
+      const measure = X.isContinuous(s) ? `측정 방식: 연속 사용 (대표값 아님, 처음 ${P.CONTINUOUS.warmup}회 예열 제외)` : "측정 방식: 휴지 후 입력 (대표값)";
+      $("resultMeta").textContent = `${s.deviceName} · ${what} · ${measure} · ${stimText(s)} · FW ${s.board.fw}${s.wireless ? " · 무선 기기" : ""}${s.mock ? " · 가상 보드 (실측 아님)" : ""}`;
     } else $("resultMeta").textContent = "아직 측정 결과가 없습니다.";
+    renderContCheck(s);
     const has = !!(s && s.samples.length);
     const busy = app.phase === "running" || app.phase === "configuring" || app.phase === "stopping" || app.phase === "unconfirmed" || app.phase === "polling" || app.phase === "motion";
     $("exportCsv").disabled = !has || busy;
@@ -1859,7 +1889,8 @@
     if (p && p.note) notes.push(p.note);
     if (p && p.analysis && !p.analysis.ok) notes.push(p.analysis.reason);
     if (a && a.hb > 1) notes.push(`고대역 DUT (${a.hb}×): 한 마이크로프레임 안의 짧은 간격(~18 µs)과 나머지가 섞여 있어 중앙값은 기준이 아닙니다. 폴링레이트는 평균 간격으로 냅니다.`);
-    if (p && p.declaredHz) notes.push(`참고: 디스크립터 선언값 ${fmt(p.declaredHz, p.declaredHz % 1 ? 1 : 0)} Hz (${p.speed}-speed, bInterval ${p.binterval}${p.hb > 1 ? `, 고대역 ${p.hb}×` : ""}). 실제 값이 아닙니다.`);
+    if (s && s.wireless) notes.push("무선 기기: 선언(광고) 폴링레이트와 비교하지 않습니다.");
+    else if (p && p.declaredHz) notes.push(`참고: 디스크립터 선언값 ${fmt(p.declaredHz, p.declaredHz % 1 ? 1 : 0)} Hz (${p.speed}-speed, bInterval ${p.binterval}${p.hb > 1 ? `, 고대역 ${p.hb}×` : ""}). 실제 값이 아닙니다.`);
     const note = card.querySelector(".poll-note");
     note.dataset.poll = "note";
     note.textContent = notes.join(" ");
@@ -1928,7 +1959,8 @@
       keys.append(keyTile(`평균${pl}`, st.count ? `${fmt(st.mean, 1)} µs` : "—", "", { "data-key": "mean" }), keyTile(`표준편차${pl}`, st.count > 1 ? `${fmt(st.std, 1)} µs` : "—", "", { "data-key": "std" }));
       const more = moreBox(`stats-${sr.key}`, "상세 통계 (최소·중앙값·p95·p99·최대)");
       if (sr.eff) {
-        const bound = placeholder ? null : PR.hostPollHz(s.dut || {}, (s.settings || {}).dutPoll || (s.dut || {}).poll || "");
+        // wireless DUT: no host / advertised bound, so no phase-lock warning against it either
+        const bound = placeholder || s.wireless ? null : PR.hostPollHz(s.dut || {}, (s.settings || {}).dutPoll || (s.dut || {}).poll || "");
         const e = S.effectivePolling(sr.effValues || sr.values, undefined, { maxHz: bound });
         const few = e.count < S.EFF_MIN_COUNT;
         const eff = document.createElement("div");
@@ -1975,6 +2007,21 @@
         eff.appendChild(more);
         more.append(range, note);
         card.appendChild(eff);
+      } else if (sr.diff) {
+        // end-to-end card: the difference to the MOTION-based latency, row by row (wake = MOTION - slide start)
+        const d = S.summarize(sr.diff);
+        keys.appendChild(keyTile("MOTION 기준과 차이", d.count ? `${fmt(d.mean, 1)} µs` : "—", "", { "data-key": "diff" }));
+        card.append(keys);
+        const dd = document.createElement("div");
+        dd.className = "eff-detail";
+        dd.dataset.e2e = "detail";
+        const neg = sr.diff.filter((x) => x < 0).length;
+        const amb = s.samples.filter((x) => x.slide === "ambiguous").length;
+        dd.textContent = st.count
+          ? `차이 = 종단 − MOTION 기준 = MOTION − 슬라이드 시작 (센서 깨어남·프레임, 모션 싱크 대기): 평균 ${fmt(d.mean, 1)} µs · 표준편차 ${fmt(d.std, 1)} µs · 중앙값 ${fmt(d.median, 1)} µs (${d.count}회)${neg ? ` · 경고: ${neg}회는 MOTION이 슬라이드 시작보다 먼저 왔습니다(접점·센서 확인)` : ""}${amb ? ` · 접점 신호가 불확실한 ${amb}행(홈 미확인, 출발 전 튐, 놓친 엣지)은 종단 값 없이 MOTION 기준만 씁니다` : ""}`
+          : "슬라이드 시작 접점 신호가 없습니다: 보드 v1.1 J21(슬라이드 시작)에 지그 홈 스톱 접점을 연결하세요 (hardware/README.md 3.8).";
+        if (neg) dd.dataset.warn = "true";
+        card.append(dd, more);
       } else {
         keys.appendChild(keyTile("중앙값", st.count ? `${fmt(st.median, 1)} µs` : "—", "", { "data-key": "median" }));
         card.append(keys, more);
@@ -2193,6 +2240,7 @@
     $("sensorForm").hidden = shown !== "sensor";
     $("motionForm").hidden = shown !== "motion";
     $("stimBox").hidden = shown === "motion";
+    $("measureBox").hidden = shown === "motion";
     if (shown === "motion") renderMotion();
     renderEstimates();
     if (!app.session) {
@@ -2200,6 +2248,62 @@
       renderStats(null);
     }
   }
+
+  // ------------------------------------------------------------ measurement mode, wireless, 기기 설정
+  // Continuous use (Protocol.CONTINUOUS): choosing it fills the short preset timings and a 10 % random spread, and
+  // keeps the rest-then-press values to put back when the user returns to "rest" (the headline mode).
+  const TIMING_IDS = ["clickInterval", "clickHold", "solInterval", "solDuration", "stimSpread"];
+  function applyMeasureMode() {
+    const cont = $("measureMode").value === "continuous";
+    if (cont) {
+      app.restTiming = Object.fromEntries(TIMING_IDS.map((id) => [id, $(id).value]));
+      const C = P.CONTINUOUS;
+      $("clickInterval").value = String(C.click.intervalMs);
+      $("clickHold").value = String(C.click.holdMs);
+      $("solInterval").value = String(C.sensor.intervalMs);
+      $("solDuration").value = String(C.sensor.durationMs);
+      $("stimSpread").value = String(C.spreadPct);
+    } else {
+      const back = app.restTiming || DEFAULTS;
+      for (const id of TIMING_IDS) if (back[id] !== undefined) setFieldValue(id, back[id]);
+      app.restTiming = null;
+    }
+    saveSettings();
+    renderMeasure();
+    renderEstimates();
+  }
+  function renderMeasure() {
+    const C = P.CONTINUOUS;
+    $("measureHint").textContent =
+      $("measureMode").value === "continuous"
+        ? `연속 사용: 입력 사이 쉬는 시간을 모두 ${C.maxGapMs} ms 미만으로 두어(분석된 펌웨어의 가장 짧은 무활동 문턱 약 50 ms, docs/firmware-behavior-notes.md F5) 기기가 깨어 있는 동안의 지연을 잽니다. 클릭 ${C.click.intervalMs}/${C.click.holdMs} ms, 센서 ${C.sensor.intervalMs}/${C.sensor.durationMs} ms, 무작위 ±${C.spreadPct} %로 채웁니다. 결과는 대표값(휴지 후 입력)과 따로 보고하고, 처음 ${C.warmup}회는 예열로 뺍니다. 횟수는 그대로 1010회입니다.`
+        : "휴지 후 입력: 자극 사이에 기기를 잠깐 쉬게 한 뒤 첫 입력의 지연입니다. 결과의 대표값입니다.";
+  }
+  function wirelessPrefill() {
+    if (app.wirelessTouched) return;
+    const t = $("deviceSettings").value;
+    if (WIRELESS_RE.test(t)) $("dutWireless").checked = true;
+    else if (WIRED_RE.test(t)) $("dutWireless").checked = false;
+    else return;
+    saveSettings();
+  }
+  // the 기기 설정 field in the format of docs/review-standard-settings.md (a proposal: only a prefill, nothing enforced)
+  function fillDeviceSettings() {
+    const el = $("deviceSettings");
+    if (el.value.trim()) {
+      alert("settings", "info", "기기 설정에 이미 내용이 있어 바꾸지 않았습니다. 비운 뒤 누르면 표준 설정 형식으로 채웁니다.");
+      setTimeout(() => alert("settings", "", ""), 4000);
+      return;
+    }
+    el.value = $("dutWireless").checked ? STANDARD_SETTINGS.wireless : STANDARD_SETTINGS.wired;
+    el.dispatchEvent(new Event("change"));
+    el.focus();
+  }
+  // docs/review-standard-settings.md 3 (proposal): fixed order, "?" where the reviewer fills in the device's value
+  const STANDARD_SETTINGS = {
+    wired: "연결 유선, 펌웨어 ?, 폴링 최대(? Hz), DPI 1600, 모션 싱크 끔, LOD 낮음(? mm), 디바운스 최소(? ms), 성능 모드 ?, 경기 모드 ?",
+    wireless: "연결 2.4G 동글, 펌웨어 ?(동글 ?), 폴링 최대(? Hz), DPI 1600, 모션 싱크 끔, LOD 낮음(? mm), 디바운스 최소(? ms), 성능 모드 ?, 경기 모드 ?, 무선 모드 ?",
+  };
 
   // ------------------------------------------------------------ remembered settings (this browser only)
   const DEFAULTS = {};
@@ -2234,7 +2338,9 @@
     try {
       localStorage.removeItem(UI.SETTINGS_KEY);
     } catch (_) { /* storage blocked */ }
+    app.restTiming = null;
     syncControls();
+    renderMeasure();
     renderEstimates();
     alert("settings", "info", "설정을 기본값으로 되돌렸습니다 (횟수 1010회).");
     setTimeout(() => alert("settings", "", ""), 4000);
@@ -2316,6 +2422,12 @@
     $("deviceSettings").addEventListener("change", () => {
       try { localStorage.setItem("itlubs-bench.deviceSettings", $("deviceSettings").value.trim()); } catch (_) { /* storage blocked */ }
     });
+    // wireless: the user marks it; until they touch the box, the 기기 설정 text prefills it
+    $("dutWireless").addEventListener("change", () => (app.wirelessTouched = true));
+    $("deviceSettings").addEventListener("input", wirelessPrefill);
+    $("deviceSettingsFill").addEventListener("click", fillDeviceSettings);
+    $("measureMode").addEventListener("change", applyMeasureMode);
+    renderMeasure();
     $("deviceName").addEventListener("change", () => {
       try { localStorage.setItem("itlubs-bench.deviceName", $("deviceName").value.trim()); } catch (_) { /* storage blocked */ }
     });

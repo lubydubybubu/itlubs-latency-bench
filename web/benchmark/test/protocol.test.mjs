@@ -11,7 +11,7 @@ const P = require("../lib/protocol.js");
 
 test("click RES lines (test_ctl.c expectations)", () => {
   const a = P.parseRes("RES;1,700,0;edge=press;onset=sense;onset_us=2.000;total_us=702.000;target=b1");
-  assert.deepEqual(a, { mode: "click", index: 1, flag: 0, latencyUs: 700, rawLatencyUs: 700, totalUs: 702, edge: "press", onset: "sense", onsetUs: 2, target: "b1", stim: "fixed", blk: null, ivUs: null, holdUs: null, phaseUs: null, dtUs: null });
+  assert.deepEqual(a, { mode: "click", index: 1, flag: 0, latencyUs: 700, rawLatencyUs: 700, totalUs: 702, edge: "press", onset: "sense", onsetUs: 2, target: "b1", stim: "fixed", blk: null, ivUs: null, holdUs: null, phaseUs: null, dtUs: null, gapUs: null });
   const b = P.parseRes("RES;1,1000,0;edge=press;onset=act;onset_us=0.000;total_us=1000.000;target=k4");
   assert.equal(b.onset, "act");
   assert.equal(b.target, "k4");
@@ -29,13 +29,66 @@ test("click RES lines (test_ctl.c expectations)", () => {
 
 test("sensor RES lines (test_ctl.c expectations)", () => {
   const a = P.parseRes("RES;1,1500,0;motion_us=10000.000;total_us=11500.000;drive=sense;drive_us=1.000");
-  assert.deepEqual(a, { mode: "sensor", index: 1, flag: 0, latencyUs: 1500, rawLatencyUs: 1500, totalUs: 11500, edge: "", motionUs: 10000, drive: "sense", driveUs: 1, stim: "fixed", blk: null, ivUs: null, holdUs: null, phaseUs: null, dtUs: null });
+  assert.deepEqual(a, { mode: "sensor", index: 1, flag: 0, latencyUs: 1500, rawLatencyUs: 1500, totalUs: 11500, edge: "", motionUs: 10000, drive: "sense", driveUs: 1, stim: "fixed", blk: null, ivUs: null, holdUs: null, phaseUs: null, dtUs: null, slide: "", slideUs: null, e2eUs: null, wakeUs: null, gapUs: null });
   const b = P.parseRes("RES;1,0,3;motion_us=10000.000;total_us=-1.000;drive=cmd;drive_us=-1.000");
   assert.equal(b.flag, 3);
   assert.equal(b.latencyUs, null);
   assert.equal(b.motionUs, 10000, "MOTION is still measured without a DUT");
   assert.equal(b.driveUs, null);
   assert.equal(b.drive, "cmd");
+});
+
+test("sensor RES slide-start fields (firmware 0.11.8, test_ctl.c expectations)", () => {
+  const cyc = "stim=fixed;blk=0;iv_us=300000;hold_us=50000;phase_us=0;dt_us=-1.000";
+  const a = P.parseRes(`RES;1,1000,0;motion_us=10000.000;total_us=11000.000;drive=cmd;drive_us=-1.000;${cyc};slide=contact;slide_us=8000.000;e2e_us=3000.000;wake_us=2000.000`);
+  assert.deepEqual([a.slide, a.slideUs, a.e2eUs, a.wakeUs, a.latencyUs], ["contact", 8000, 3000, 2000, 1000]);
+  assert.equal(a.e2eUs, a.latencyUs + a.wakeUs, "e2e = MOTION-based latency + wake");
+  // timeout: slide known, no e2e, and no wake (the difference is paired: both latencies valid only)
+  const t = P.parseRes(`RES;1,0,2;motion_us=9500.000;total_us=-1.000;drive=cmd;drive_us=-1.000;${cyc};slide=contact;slide_us=7000.000;e2e_us=-1.000;wake_us=2500.000`);
+  assert.deepEqual([t.slideUs, t.e2eUs, t.wakeUs], [7000, null, null]);
+  // NO_DUT over NO_ONSET: the -1 wake placeholder never becomes a value
+  const nd = P.parseRes(`RES;1,0,3;motion_us=-1.000;total_us=-1.000;drive=cmd;drive_us=-1.000;${cyc};slide=contact;slide_us=7000.000;e2e_us=-1.000;wake_us=-1.000`);
+  assert.equal(nd.wakeUs, null);
+  // slide=ambiguous (no measured home, a transient before the departure, a missed edge): no e2e, latency kept
+  const amb = P.parseRes(`RES;1,1000,0;motion_us=10000.000;total_us=11000.000;drive=cmd;drive_us=-1.000;${cyc};slide=ambiguous;slide_us=-1.000;e2e_us=-1.000;wake_us=-1.000;gap_us=-1.000`);
+  assert.deepEqual([amb.slide, amb.slideUs, amb.e2eUs, amb.wakeUs, amb.latencyUs], ["ambiguous", null, null, null, 1000]);
+  // MOTION before the slide start: wake is signed
+  const n = P.parseRes(`RES;1,500,0;motion_us=100.000;total_us=600.000;drive=cmd;drive_us=-1.000;${cyc};slide=contact;slide_us=150.000;e2e_us=450.000;wake_us=-50.000`);
+  assert.equal(n.wakeUs, -50);
+  // no contact (J21 not wired, board v1.0): all null
+  const z = P.parseRes(`RES;1,1000,0;motion_us=10000.000;total_us=11000.000;drive=cmd;drive_us=-1.000;${cyc};slide=none;slide_us=-1.000;e2e_us=-1.000;wake_us=-1.000`);
+  assert.deepEqual([z.slide, z.slideUs, z.e2eUs, z.wakeUs], ["none", null, null, null]);
+  assert.ok(P.hasSlide("itlubs-bench-0.11.8") && !P.hasSlide("itlubs-bench-0.11.7"));
+});
+
+test("gap_us (0.11.8): measured idle gap per row and the continuous-use check against it", () => {
+  const cyc = "stim=rand;blk=0;iv_us=45000;hold_us=20000;phase_us=0;dt_us=61000.000";
+  const late = P.parseRes(`RES;2,700,0;edge=press;onset=sense;onset_us=1.000;total_us=701.000;target=b1;${cyc};gap_us=56000.000`);
+  assert.equal(late.gapUs, 56000);
+  assert.equal(P.gapStatus(late), "over", "a delayed cycle: the plan said 25 ms, the board measured 56 ms");
+  assert.equal(P.gapStatus({ gapUs: 24999 }), "ok");
+  assert.equal(P.gapStatus({ gapUs: 50000 }), "over");
+  const first = P.parseRes(`RES;1,700,0;edge=press;onset=sense;onset_us=1.000;total_us=701.000;target=b1;${cyc};gap_us=-1.000`);
+  assert.equal(P.gapStatus(first), "unverified");
+  assert.equal(P.gapStatus(P.parseRes("RES;1,700,0;edge=press;onset=sense;onset_us=2.000;total_us=702.000;target=b1")), "unverified", "no field: cannot be verified");
+});
+
+test("continuous-use runs: every idle gap under 50 ms (docs/firmware-behavior-notes.md F5)", () => {
+  const C = P.CONTINUOUS;
+  const click = P.planClick({ target: "b1", wiring: "gnd", onset: "sense", intervalMs: C.click.intervalMs, holdMs: C.click.holdMs, count: 1010, measure: "continuous", stim: { mode: "rand", ...P.stimRanges(C.click.intervalMs, C.click.holdMs, C.spreadPct) } });
+  assert.ok(!click.error, click.error);
+  assert.equal(click.settings.measure, "continuous");
+  assert.equal(click.settings.count, 1010, "count stays 1010 (owner decision)");
+  const sensor = P.planSensor({ intervalMs: C.sensor.intervalMs, durationMs: C.sensor.durationMs, count: 1010, measure: "continuous", sol: P.SOLENOID, stim: { mode: "rand", ...P.stimRanges(C.sensor.intervalMs, C.sensor.durationMs, C.spreadPct, P.SOLENOID) } });
+  assert.ok(!sensor.error, sensor.error);
+  assert.ok(P.solWaitFree(C.sensor.intervalMs, C.sensor.durationMs, P.SOLENOID.dutyPct), "sensor preset never waits for solenoid credit");
+  // the default rest-then-press settings are refused as continuous, and stay "rest" otherwise
+  assert.match(P.planSensor({ intervalMs: 300, durationMs: 50, count: 1010, measure: "continuous", stim: null }).error, /50 ms/);
+  assert.match(P.planClick({ target: "b1", wiring: "gnd", onset: "sense", intervalMs: 45, holdMs: 20, count: 1010, measure: "continuous", stim: { mode: "rand", ...P.stimRanges(45, 20, 40) } }).error, /50 ms/);
+  assert.equal(P.planSensor({ intervalMs: 300, durationMs: 50, count: 1010, stim: null }).settings.measure, "rest");
+  // the press itself counts as a gap in click runs
+  assert.equal(P.idleGapMs("click", 200, 60, null), 140);
+  assert.equal(P.idleGapMs("click", 70, 55, null), 55);
 });
 
 test("malformed RES lines are rejected", () => {

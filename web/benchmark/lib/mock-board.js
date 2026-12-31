@@ -41,6 +41,9 @@
  * (2 or 3 transactions per microframe: reports in pairs / triples ~18 µs apart, latency U(0, 125 µs)).
  * opts.detect = a "benchmark-detecting" DUT: after DETECT_RUN cycles with the same whole-ms interval and hold it
  * answers faster and tighter (as if it switched to a faster mode); randomized cycles never trigger it.
+ * opts.slide (fw 0.11.8+, default true) = the sensor jig's slide-start contact on J21: sensor runs emit EV;src=slide and
+ *   the RES slide / slide_us / e2e_us / wake_us fields (wake = sensor wake + frame, or the wait for the DUT's own report
+ *   tick with motionSync); false = no contact (slide=none, -1).
  * opts.motionSync = a DUT whose MOTION edge is timed to its own report (motion sync / frame sync): sensor runs then see
  * a near-constant MOTION -> report wait (40 ± 15 µs) instead of U(0, period), so the 실 폴링레이트 reads far above
  * the polling rate (the page flags it: docs/firmware-behavior-notes.md). Click runs are unchanged.
@@ -259,7 +262,7 @@
     constructor(opts = {}) {
       const preset = PRESETS[opts.preset] || {};
       this.o = {
-        fw: "0.11.7",
+        fw: "0.11.8",
         reset: "por", // STATE reset= (0.11.5+)
         linkFailsafe: true, // 0.11.5+: detach() while a run or closure is active = DTR drop -> FAILSAFE port
         seed: 1,
@@ -273,6 +276,7 @@
         dutMps: 8,
         detect: false, // benchmark-detecting DUT (see DETECT_RUN)
         motionSync: false, // sensor runs: MOTION edge phase-locked to the report (see the header)
+        slide: true, // fw 0.11.8+: the jig's slide-start contact is wired to J21 (EV;src=slide, RES slide fields); false = slide=none
         flagRate: 0.04, // share of windows that time out (flag 2)
         replyDelayMs: {}, // tests: { CLICKCH: 800 } delivers lines with that tag late (already sent, STOP cannot recall them)
         dropReplies: [], // tests: ["RUN"] loses lines with that tag on the way (the board still does the work)
@@ -789,6 +793,14 @@
       if (!this.hasStim()) return "";
       return `;stim=${cy.rnd ? "rand" : "fixed"};blk=${cy.blk};iv_us=${cy.ivUs};hold_us=${cy.holdUs};phase_us=${cy.phaseUs};dt_us=${cy.dtUs === null ? "-1.000" : f3(cy.dtUs)}`;
     }
+    // 0.11.8 gap_us (last RES field): measured idle time before the window's actuator edge (-1 on the first cycle)
+    gapTail(us) {
+      return this.fwPatch() >= 8 ? `;gap_us=${us === null || us === undefined ? "-1.000" : f3(us)}` : "";
+    }
+    // test hook (o.lateCycles = { <cycle>: <ms> }): that cycle starts late by ms, like a stalled main loop
+    lateMs(i) {
+      return (this.o.lateCycles && Number(this.o.lateCycles[i])) || 0;
+    }
     // benchmark-detecting DUT: after DETECT_RUN identical whole-ms cycles it answers in its fast mode
     detected(r, cy) {
       if (!this.o.detect) return false;
@@ -1075,17 +1087,19 @@
           this.at(T, () => this.run === r && this.clClose(T, hold));
           this.at(T + hold, () => this.run === r && this.clOpen(T + hold));
         }
-        this.clickPhase(r, c, i, "press", T, hold, cy);
-        this.clickPhase(r, c, i, "release", T + hold, next - hold, cy);
+        const gapPress = r.tOffPrev === undefined ? null : (T - r.tOffPrev) * 1000;
+        r.tOffPrev = T + hold;
+        this.clickPhase(r, c, i, "press", T, hold, cy, gapPress);
+        this.clickPhase(r, c, i, "release", T + hold, next - hold, cy, hold * 1000);
         if (hold >= MAX_ON_MS) this.at(T + MAX_ON_MS, () => this.run === r && (this.guardLatched = 1, this.tripGuard("max_on")));
-        if (i < n) this.at(T + next, () => cycle(T + next));
+        if (i < n) this.at(T + next + this.lateMs(i + 1), () => cycle(T + next + this.lateMs(i + 1)));
         else this.finish(r, T + next);
       };
       this.at(first, () => cycle(first));
     }
 
     // one window: command at T (ms), window length win (ms)
-    clickPhase(r, c, i, edge, T, win, cy) {
+    clickPhase(r, c, i, edge, T, win, cy, gapUs) {
       const press = edge === "press";
       const act = c.onset === "act" || (c.wiring === "matrix" && !press);
       // SENSE node level after the edge: gnd/matrix nodes go low when closed, vcc nodes high
@@ -1111,13 +1125,13 @@
         const tr = onsetUs + lat;
         this.at(this.boot + tr / 1000, () => {
           if (this.run !== r) return;
-          this.emit(`RES;${i},${Math.round(tr - onsetUs)},0;edge=${edge};onset=${onsetName};onset_us=${f3(onsetUs - actUs)};total_us=${f3(tr - actUs)};${target}${this.resCycle(cy)}`);
+          this.emit(`RES;${i},${Math.round(tr - onsetUs)},0;edge=${edge};onset=${onsetName};onset_us=${f3(onsetUs - actUs)};total_us=${f3(tr - actUs)};${target}${this.resCycle(cy)}${this.gapTail(gapUs)}`);
         });
       } else {
         const flag = this.dutReady() ? 2 : 3;
         this.at(T + win, () => {
           if (this.run !== r) return;
-          this.emit(`RES;${i},0,${flag};edge=${edge};onset=${onsetName};onset_us=${f3(onsetUs - actUs)};total_us=-1.000;${target}${this.resCycle(cy)}`);
+          this.emit(`RES;${i},0,${flag};edge=${edge};onset=${onsetName};onset_us=${f3(onsetUs - actUs)};total_us=-1.000;${target}${this.resCycle(cy)}${this.gapTail(gapUs)}`);
         });
       }
     }
@@ -1146,12 +1160,26 @@
         const du = cy.holdUs / 1000, iv = (cy.ivUs + cy.phaseUs) / 1000;
         const cmdUs = this.tUs(T);
         const driveUs = 0.8 + this.uniform(0, 0.6); // gate -> drain SW low
-        // plate travel + sensor detection: a few ms, always inside the window
-        const mechUs = Math.min(iv * 1000 * 0.6, 4000 + this.uniform(0, 3000));
-        const motionUs = cmdUs + driveUs + mechUs;
-        const timeout = this.rng() < this.o.flagRate || !this.dutReady();
         const lat = this.o.motionSync ? 180 + 25 + this.uniform(0, 30) : this.reportDelayUs(0, cy.fast);
+        // plate travel + sensor detection: a few ms, always inside the window. 0.11.8: the slide starts after the
+        // solenoid's mechanical delay; MOTION follows after the sensor wake / frame (or, motion sync, the DUT's own
+        // report tick): wake = MOTION - slide start
+        const wakeUs = this.o.motionSync ? 40 + this.uniform(0, this.o.dutPeriodUs || 1000) : 30 + this.uniform(0, 220);
+        const mechUs = Math.min(iv * 1000 * 0.6, 3800 + this.uniform(0, 3000) + wakeUs);
+        const slideRel = Math.max(0, mechUs - wakeUs); // drive start -> slide start
+        const motionUs = cmdUs + driveUs + mechUs;
+        const slideAt = cmdUs + driveUs + slideRel;
+        const slideOn = this.fwPatch() >= 8 && this.o.slide;
+        const slideTail = (ok) => (this.fwPatch() < 8 ? "" : slideOn ? `;slide=contact;slide_us=${f3(slideRel)};e2e_us=${ok ? f3(motionUs + lat - slideAt) : "-1.000"};wake_us=${f3(motionUs - slideAt)}` : ";slide=none;slide_us=-1.000;e2e_us=-1.000;wake_us=-1.000");
+        if (slideOn) {
+          this.at(this.boot + slideAt / 1000, () => this.run === r && this.emit(`EV;src=slide;node=open;t_us=${f3(slideAt)}`));
+          // back on the home stop a few ms after the pulse
+          this.at(T + du + 3, () => this.run === r && this.emit(`EV;src=slide;node=closed;t_us=${f3(this.tUs(T + du + 3))}`));
+        }
+        const timeout = this.rng() < this.o.flagRate || !this.dutReady();
         const reportUs = motionUs + lat;
+        const gap = this.gapTail(r.tOffPrev === undefined ? null : (T - r.tOffPrev) * 1000);
+        r.tOffPrev = T + du;
         this.at(T, () => {
           if (this.run !== r) return;
           r.solOn = true;
@@ -1164,12 +1192,12 @@
           this.at(this.boot + reportUs / 1000, () => {
             if (this.run !== r) return;
             this.prBurst(reportUs);
-            this.emit(`RES;${i},${Math.round(lat)},0;motion_us=${f3(mechUs)};total_us=${f3(reportUs - cmdUs - driveUs)};${tail}`);
+            this.emit(`RES;${i},${Math.round(lat)},0;motion_us=${f3(mechUs)};total_us=${f3(reportUs - cmdUs - driveUs)};${tail}${slideTail(true)}${gap}`);
             this.at(this.boot + (reportUs + 300) / 1000, () => this.run === r && this.emit(`EV;src=motion;node=high;t_us=${f3(reportUs + 300)}`));
           });
         } else {
           const flag = this.dutReady() ? 2 : 3;
-          this.at(T + iv, () => this.run === r && this.emit(`RES;${i},0,${flag};motion_us=${f3(mechUs)};total_us=-1.000;${tail}`));
+          this.at(T + iv, () => this.run === r && this.emit(`RES;${i},0,${flag};motion_us=${f3(mechUs)};total_us=-1.000;${tail}${slideTail(false)}${gap}`));
         }
         this.at(T + du, () => {
           if (this.run !== r) return;
@@ -1177,7 +1205,7 @@
           this.emit(`SOL;n=${Math.min(i, 255)};on=0;t_us=${f3(this.tUs(T + du))}`);
           this.emit(`EV;src=sol;node=high;t_us=${f3(this.tUs(T + du) + 2)}`);
         });
-        if (i < n) this.at(T + iv, () => cycle(T + iv));
+        if (i < n) this.at(T + iv + this.lateMs(i + 1), () => cycle(T + iv + this.lateMs(i + 1)));
         else this.finish(r, T + iv);
       };
       this.at(first, () => cycle(first));

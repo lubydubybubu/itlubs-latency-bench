@@ -35,6 +35,31 @@
   // Motion capture stream (MCAP <ms>|OFF -> MCAP;state=... and packed MCD lines, src/mcap.c, include/mcap.h) arrived
   // in 0.11.7: the 모션 플롯 tab. Older firmware answers ERR;cmd=MCAP;reason=unknown.
   const MCAP_SINCE_PATCH = 7;
+  // Slide-start contact (board v1.1 J21 -> PA1 TIM2_CH2, src/slide.c) and the sensor RES fields slide / slide_us /
+  // e2e_us / wake_us arrived in 0.11.8: the end-to-end sensor latency from the moment the slide starts moving
+  // (hardware/README.md 3.8). Older firmware sends neither; the page then shows the MOTION-based latency only.
+  const SLIDE_SINCE_PATCH = 8;
+
+  // Continuous-use measurement (owner decision on docs/firmware-behavior-notes.md F5): stimuli close enough together
+  // that the device never reaches an inactivity timer, reported apart from the rest-then-press latency (the headline).
+  // The shortest such threshold in the analyzed firmware is VAXEE's 50,000 (50 ms if the unit is µs, F5), so every
+  // idle gap between two inputs of the run (press -> release, release -> next press; slide return -> next push) must
+  // stay under maxGapMs. Presets: click 45 / 20 ms (gaps 20-25 ms, closer duty 49 % incl. the 2 ms guard margin under
+  // the 50 % SWITCH limit); sensor 40 / 5 ms (the 2 mm stroke takes a few ms, hardware/sensor-jig/README.md 4.1; 5 ms
+  // is the longest pulse the 20 % solenoid duty allows wait-free at 40 ms). The random spread is narrowed to 10 %, and
+  // the first `warmup` rows (the device may still be waking from the setup pause) stay out of the statistics; the
+  // count stays 1010 (owner decision), so 1000 rows are counted.
+  const CONTINUOUS = { maxGapMs: 50, warmup: 10, spreadPct: 10, click: { intervalMs: 45, holdMs: 20 }, sensor: { intervalMs: 40, durationMs: 5 } };
+  const MEASURE_NAME = { rest: "휴지 후 입력", continuous: "연속 사용" };
+  // Continuous use is checked against what happened, not the plan: every row's measured idle gap (RES gap_us, 0.11.8:
+  // the firmware's own actuator command timestamps, late polls and duty waits included; press / sensor push = previous
+  // actuator off -> this on, release = the hold as it happened) must be < CONTINUOUS.maxGapMs. -> "ok" | "over" |
+  // "unverified" (no gap_us: first cycle, older firmware).
+  function gapStatus(x) {
+    const g = x && x.gapUs;
+    if (g === null || g === undefined || !Number.isFinite(g)) return "unverified";
+    return g < CONTINUOUS.maxGapMs * 1000 ? "ok" : "over";
+  }
 
   // Firmware limits (src/ctl.h, src/ctl.c command()).
   //   CTL_MAX_ON_MS 500: hardware guard (guard.c) cuts every actuator output after 500 ms on.
@@ -212,6 +237,10 @@
     return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= CLOSER_SINCE_PATCH;
   }
   // Does this (supported) firmware have the motion capture stream (MCAP, 0.11.7+)?
+  function hasSlide(raw) {
+    const fw = parseFw(raw);
+    return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= SLIDE_SINCE_PATCH;
+  }
   function hasMcap(raw) {
     const fw = parseFw(raw);
     return !!fw && fw.major === FW_SUPPORTED.major && fw.minor === FW_SUPPORTED.minor && fw.patch >= MCAP_SINCE_PATCH;
@@ -250,6 +279,25 @@
     };
   }
 
+  // 0.11.8 sensor slide-start fields -> { slide, slideUs, e2eUs, wakeUs } (older firmware: slide "" and nulls).
+  // slide_us = slide start - drive start, e2e_us = report - slide start (flag 0 only), wake_us = MOTION - slide start
+  // (what the MOTION-based latency leaves out: motion sync wait, sensor wake / frame; e2e = latency + wake). wake is
+  // signed: MOTION before the slide start (negative) means the contact or the sensor misbehaves (the page flags it).
+  // Paired values only: e2e and wake are kept on flag-0 rows with the contact (both latencies valid), so a timeout,
+  // a failed report or the -1 placeholder (no onset, or NO_DUT over NO_ONSET) never enters the difference.
+  // slide=ambiguous (0.11.8: no measured home, a transient before the departure, a missed edge or overcapture):
+  // no e2e for the row, the MOTION-based latency stays.
+  function slideFields(f, flag) {
+    const contact = f.slide === "contact";
+    const paired = contact && flag === 0;
+    return {
+      slide: f.slide || "",
+      slideUs: contact ? measured(f.slide_us) : null,
+      e2eUs: paired ? measured(f.e2e_us) : null,
+      wakeUs: paired && measured(f.e2e_us) !== null ? num(f.wake_us) : null,
+    };
+  }
+
   // One RES line -> sample, or null. Two shapes (src/ctl.c sensor_result / click_result):
   //   RES;<i>,<lat>,<flag>;motion_us=<f>;total_us=<f>;drive=<sense|cmd>;drive_us=<f>
   //   RES;<i>,<lat>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>
@@ -264,10 +312,10 @@
     const base = { index, flag, latencyUs: flag === 0 ? latency : null, rawLatencyUs: latency, totalUs: measured(f.total_us) };
     if (f.edge === "press" || f.edge === "release") {
       if (f.onset !== "sense" && f.onset !== "act") return null;
-      return { mode: "click", ...base, edge: f.edge, onset: f.onset, onsetUs: measured(f.onset_us), target: f.target || "", ...cycleFields(f) };
+      return { mode: "click", ...base, edge: f.edge, onset: f.onset, onsetUs: measured(f.onset_us), target: f.target || "", ...cycleFields(f), gapUs: measured(f.gap_us) };
     }
     if ("motion_us" in f) {
-      return { mode: "sensor", ...base, edge: "", motionUs: measured(f.motion_us), drive: f.drive || "", driveUs: measured(f.drive_us), ...cycleFields(f) };
+      return { mode: "sensor", ...base, edge: "", motionUs: measured(f.motion_us), drive: f.drive || "", driveUs: measured(f.drive_us), ...cycleFields(f), ...slideFields(f, flag), gapUs: measured(f.gap_us) };
     }
     return null;
   }
@@ -424,6 +472,8 @@
     if (dutPoll) lines.push(`DUTPOLL ${dutPoll === "frame" ? "FRAME" : "BINTERVAL"}`);
     const st = planStim(p.stim, intervalMs, holdMs);
     if (st.error) return { error: st.error };
+    const cont = p.measure === "continuous" ? continuousCheck("click", intervalMs, holdMs, st.stim) : null;
+    if (cont && cont.error) return { error: cont.error };
     const cc = closerCheck(intervalMs, holdMs, st.stim, closer);
     if (cc.error) {
       const sg = closerSuggest({ intervalMs, holdMs, stim: st.stim, spreadPct: p.stimSpread, closer, code: cc.code });
@@ -438,8 +488,8 @@
     lines.push(`CLICKRUN ${intervalMs} ${holdMs} ${count}`);
     return {
       lines,
-      notes: [...cc.notes, ...timingNotes("click", intervalMs, holdMs, st.stim)],
-      settings: { mode: "click", target, wiring, onset, intervalMs, holdMs, count, dutPoll: dutPoll || "", stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs), closer },
+      notes: [...cc.notes, ...timingNotes("click", intervalMs, holdMs, st.stim), ...(cont ? cont.notes : [])],
+      settings: { mode: "click", target, wiring, onset, intervalMs, holdMs, count, dutPoll: dutPoll || "", stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs), closer, measure: cont ? "continuous" : "rest" },
     };
   }
 
@@ -467,6 +517,31 @@
     return out;
   }
 
+  // Longest idle gap (ms) between two inputs of a run: release -> next press (click) or slide return -> next push
+  // (sensor) = longest interval - shortest hold (+ the 0-999 µs phase of random / A-B cycles), and for click runs also
+  // the press itself (press -> release = the longest hold). stim: planStim's stim (null / fixed: interval and hold).
+  function idleGapMs(mode, intervalMs, holdMs, stim) {
+    const m = stim ? stim.mode : "fixed";
+    const phase = m === "fixed" ? 0 : LIMITS.stim.phaseMaxUs / 1000;
+    const pick = (fixed, rand, both) => (m === "fixed" ? fixed : m === "rand" ? rand : both);
+    const ivMax = pick(intervalMs, stim && stim.ivMax, Math.max(intervalMs, stim && stim.ivMax));
+    const holdMin = pick(holdMs, stim && stim.holdMin, Math.min(holdMs, stim && stim.holdMin));
+    const holdMax = pick(holdMs, stim && stim.holdMax, Math.max(holdMs, stim && stim.holdMax));
+    const off = ivMax - holdMin + phase;
+    return mode === "click" ? Math.max(off, holdMax) : off;
+  }
+  // continuous-use runs: every idle gap under CONTINUOUS.maxGapMs -> { error } or { notes }
+  function continuousCheck(mode, intervalMs, holdMs, stim) {
+    const gap = idleGapMs(mode, intervalMs, holdMs, stim);
+    const max = CONTINUOUS.maxGapMs;
+    const pre = CONTINUOUS[mode === "click" ? "click" : "sensor"];
+    if (gap >= max)
+      return {
+        error: `연속 사용 측정은 입력 사이 쉬는 시간이 모두 ${max} ms 미만이어야 합니다 (지금 최대 ${Math.round(gap * 10) / 10} ms). 분석된 무선 마우스 펌웨어의 가장 짧은 무활동 문턱이 약 50 ms이기 때문입니다. 간격 ${pre.intervalMs} ms · ${mode === "click" ? "유지" : "구동"} ${mode === "click" ? pre.holdMs : pre.durationMs} ms, 무작위 폭 ${CONTINUOUS.spreadPct} %(‘연속 사용’을 고르면 자동으로 채워짐)처럼 줄이세요.`,
+      };
+    return { notes: [`연속 사용: 입력 사이 쉬는 시간 최대 ${Math.round(gap * 10) / 10} ms (< ${max} ms). 처음 ${CONTINUOUS.warmup}회는 예열로 통계에서 빼고, 이 결과는 ‘휴지 후 입력’(대표값)과 따로 보고합니다.`] };
+  }
+
   // pollN: also arm a POLLRATE capture of pollN intervals before SOLRUN (the solenoid moves the sensor, the
   // reports stream). Only for 0.11.1+ (hasPollrate) with a DUT; the page leaves it out otherwise.
   // p.sol: the solenoid limits the run must meet (solLimits(): the board's, or the 0.11.6 default when unknown);
@@ -484,6 +559,8 @@
       return { error: `폴링레이트 간격 수는 ${LIMITS.pollrate.min}–${LIMITS.pollrate.max}입니다.` };
     const st = planStim(p.stim, intervalMs, durationMs);
     if (st.error) return { error: st.error };
+    const cont = p.measure === "continuous" ? continuousCheck("sensor", intervalMs, durationMs, st.stim) : null;
+    if (cont && cont.error) return { error: cont.error };
     const sc = solCheck(intervalMs, durationMs, st.stim, sol);
     if (sc.error) {
       const sg = closerSuggest({ intervalMs, holdMs: durationMs, stim: st.stim, spreadPct: p.stimSpread, closer: sol, code: sc.code, check: solCheck, obj: "솔레노이드 구동을" });
@@ -499,7 +576,8 @@
     if (p.stim && p.stim.narrowed && st.stim && st.stim.mode !== "fixed")
       notes.push(`솔레노이드 크레딧 대기가 없도록 무작위 범위를 좁혔습니다: 간격 ${st.stim.ivMin}–${st.stim.ivMax} ms, 구동 ${st.stim.holdMin === st.stim.holdMax ? `${st.stim.holdMin} ms 고정` : `${st.stim.holdMin}–${st.stim.holdMax} ms`} (평균 간격·구동은 그대로, 듀티 한계 ${sol.dutyPct} %에서 가장 짧은 간격이 가장 긴 구동 + ${SOL_WAIT_MARGIN_MS} ms를 채움).`);
     notes.push(...timingNotes("sensor", intervalMs, durationMs, st.stim));
-    return { lines, notes, settings: { mode: "sensor", intervalMs, durationMs, count, dutPoll: dutPoll || "", pollN: pollN || 0, stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs), sol } };
+    if (cont) notes.push(...cont.notes);
+    return { lines, notes, settings: { mode: "sensor", intervalMs, durationMs, count, dutPoll: dutPoll || "", pollN: pollN || 0, stim: st.stim, cycleMs: cycleMs(st.stim, intervalMs), sol, measure: cont ? "continuous" : "rest" } };
   }
 
   // Random ranges from the run's own interval / hold and a spread (%): interval and hold each
@@ -876,7 +954,8 @@
     scan: "매트릭스 첫 스캔 (SENSE)",
     cmd: "클로저 명령 시각 (act)",
     motion: "MOTION 엣지 (J13)",
+    slide: "슬라이드 시작 접점 (J21)",
   };
 
-  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, MCAP_SINCE_PATCH, hasMcap, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
+  return { IDLE_NOTE_MS, SHORT_HOLD_MS, timingNotes, FW_PREFIX, FW_SUPPORTED, POLLRATE_SINCE_PATCH, MCAP_SINCE_PATCH, hasMcap, SLIDE_SINCE_PATCH, hasSlide, CONTINUOUS, MEASURE_NAME, gapStatus, idleGapMs, continuousCheck, slideFields, STIM_SINCE_PATCH, CLOSER_SINCE_PATCH, SOL_SINCE_PATCH, STIM_MODES, CLOSER, CLOSER_NAME, CLOSER_WORST_EXTRA_MS, SOLENOID, SOL_WAIT_MARGIN_MS, solWaitFree, solWaitFreeIv, RESET_CAUSES, FAILSAFE, failsafeMessage, hasCloserLimits, hasSolLimits, solLimits, solCheck, closerLimits, closerPlan, closerSatisfies, closerCheck, closerSuggest, closerName, hasPollrate, hasStim, stimRanges, stimClamp, parseSeed, seedHex, planStim, cycleMs, stimMatches, checkStim, LIMITS, FLAGS, USB_IDS, BUTTONS, WIRINGS, ONSETS, BASIS_LABEL, splitLine, parseFw, checkFirmware, parseRes, parseLine, checkTarget, planClick, planSensor, checkCommand, clickchMatches, basisOf };
 });

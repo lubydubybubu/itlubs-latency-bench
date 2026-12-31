@@ -413,6 +413,7 @@ void port_command(char *cmd, char *a1, char *a2, char *a3)
 }
 uint64_t tb_now(void) { return now; }
 void ev_push(const struct event *e) { (void)e; }
+uint32_t ev_drops(void) { return 0; }
 
 /* ------------------------------------------------------------ board */
 static void board_reset(void)

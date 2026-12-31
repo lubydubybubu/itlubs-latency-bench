@@ -9,6 +9,7 @@
 
 #include "cmdq.h"
 #include "match.h"
+#include "slide.h"
 #include "stim.h"
 #include "timebase.h"
 
@@ -82,6 +83,8 @@ static struct {
     /* sensor jig: drive start */
     int have_sense;
     uint64_t t_cmd, t_sense;
+    struct slide sl; /* slide-start contact onset (slide.h, board v1.1 J21) */
+    uint32_t sl_drops; /* event-queue drops when the window opened: a lost SLIDE edge = ambiguous */
     /* click/key: closer state and phase of the current cycle */
     int closer_on, phase, onset_act;
     uint64_t t_act;
@@ -90,6 +93,10 @@ static struct {
     struct stim_cycle cyc;
     uint64_t t_on_prev, dt;
     int have_dt, seed_hw;
+    /* measured idle gap before this window's actuator edge (0.11.8, RES gap_us): the previous
+     * actuator command edge (off, or the press close for a release window) to this one */
+    uint64_t t_off_last, idle_gap;
+    int have_gap;
     int planned, duty_wait; /* click: this cycle is planned and waits for closer credit */
 } run;
 
@@ -102,6 +109,7 @@ static struct click_cfg cfg;
 
 /* last DUT state seen (all reports, run or not): the condition at window open */
 static struct hid_state dut_last;
+static struct slide_line sline; /* SLIDE line between windows (home evidence, slide.h) */
 
 static uint64_t us_to_ticks(uint32_t us) { return (uint64_t)us * (TB_HZ / 1000000u); }
 
@@ -326,6 +334,7 @@ static void sol_drive(int on)
     port_irq_restore(s);
     if (on) dl_on(&sl, e.t, run.duration); /* charged from before the pin went high */
     else dl_off(&sl, e.t);                  /* to after it went low */
+    if (!on) run.t_off_last = e.t;
     run.sol_on = on;
     if (on) {
         run.t_cmd = e.t;
@@ -392,6 +401,13 @@ static void cycle_plan(void)
     if (run.kind == RUN_SENSOR && run.gap < us_to_ticks(CTL_MIN_OFF_US)) run.gap = us_to_ticks(CTL_MIN_OFF_US);
 }
 
+/* measured idle gap before the actuator edge at t: since the previous edge at t_prev (0 = none) */
+static void gap_at(uint64_t t, uint64_t t_prev)
+{
+    run.have_gap = t_prev != 0 && t >= t_prev;
+    run.idle_gap = run.have_gap ? t - t_prev : 0;
+}
+
 /* After the actuator went on at t: actual on-to-on interval since the last cycle. */
 static void cycle_on(uint64_t t)
 {
@@ -411,6 +427,12 @@ static const char *res_cycle(char *b, int n)
              (unsigned long)run.cyc.hold_us, (unsigned long)run.cyc.phase_us, run.have_dt ? tb_us(run.dt) : -1.0);
     return b;
 }
+
+/* 0.11.8 gap_us (last field of every RES): the measured idle time before this window's actuator
+ * edge, from the firmware's own command timestamps: press / sensor push = previous actuator off to
+ * this on (late polls and duty waits included), release = the hold as it happened (close to open).
+ * -1 on the first cycle. The page checks continuous-use runs against it (Protocol.CONTINUOUS). */
+static double gap_field(void) { return run.have_gap ? tb_us(run.idle_gap) : -1.0; }
 
 /* RUN / DONE suffix: mode, and for rand/ab the seed and the (clamped) ranges. */
 static const char *stim_run_fields(char *b, int n, int full)
@@ -448,6 +470,32 @@ static int close_window(struct lm_result *r)
     return (r->flag != LM_OK && run.no_dut) ? LM_NO_DUT : r->flag;
 }
 
+/* signed microseconds b - a (the slide onset may follow the MOTION edge on a misbehaving jig) */
+static double us_diff(uint64_t b, uint64_t a) { return b >= a ? tb_us(b - a) : -tb_us(a - b); }
+
+/* 0.11.8: slide-start fields after the cycle fields. The slide onset (slide.h) is known up to the
+ * matched report (every earlier edge was handed in first, loop.c), or up to now on a timeout.
+ *   slide=contact|none   slide_us = slide start - drive start (solenoid mechanical delay)
+ *   e2e_us = report - slide start: the end-to-end sensor latency (flag 0 only)
+ *   wake_us = MOTION - slide start: what the MOTION-based latency leaves out (motion sync wait,
+ *             sensor wake / frame), so e2e_us = latency + wake_us */
+/* slide=ambiguous (contact data unreliable, slide.h: no home before the command, a transient
+ * before the departure, an overcapture or other missed edge, an event-queue drop in the window):
+ * the three values are -1, the MOTION-based fields stay as they are */
+static const char *res_slide(char *b, int n, const struct lm_result *r, int flag, uint64_t t0)
+{
+    uint64_t ts = 0;
+    int st = slide_onset(&run.sl, flag == 0 ? r->t_report : tb_now(), &ts);
+    if (ev_drops() != run.sl_drops) st = SLIDE_AMBIGUOUS; /* an edge may be among the dropped events */
+    int have = st == SLIDE_CONTACT;
+    double slide = have ? us_diff(ts, t0) : -1.0;
+    double e2e = have && flag == 0 ? us_diff(r->t_report, ts) : -1.0;
+    double wake = have && r->have_onset ? us_diff(r->t_onset, ts) : -1.0;
+    snprintf(b, (size_t)n, ";slide=%s;slide_us=%.3f;e2e_us=%.3f;wake_us=%.3f",
+             have ? "contact" : st == SLIDE_AMBIGUOUS ? "ambiguous" : "none", slide, e2e, wake);
+    return b;
+}
+
 static void sensor_result(void)
 {
     struct lm_result r;
@@ -457,10 +505,12 @@ static void sensor_result(void)
     double latency = flag == 0 ? tb_us(r.t_report - r.t_onset) : 0.0;
     double total = flag == 0 ? tb_us(r.t_report - t0) : -1.0;
     double drive = run.have_sense ? tb_us(run.t_sense - run.t_cmd) : -1.0;
-    char cb[112];
-    /* the existing format literal, then the cycle fields (web tests grep the former) */
-    out("RES;%lu,%ld,%d;motion_us=%.3f;total_us=%.3f;drive=%s;drive_us=%.3f" "%s", (unsigned long)run.index,
-        (long)(latency + 0.5), flag, motion, total, run.have_sense ? "sense" : "cmd", drive, res_cycle(cb, sizeof cb));
+    char cb[112], sb[104];
+    /* the existing format literal, then the cycle fields (web tests grep the former), then the
+     * slide-start fields (0.11.8) */
+    out("RES;%lu,%ld,%d;motion_us=%.3f;total_us=%.3f;drive=%s;drive_us=%.3f" "%s%s;gap_us=%.3f", (unsigned long)run.index,
+        (long)(latency + 0.5), flag, motion, total, run.have_sense ? "sense" : "cmd", drive, res_cycle(cb, sizeof cb),
+        res_slide(sb, sizeof sb, &r, flag, t0), gap_field());
 }
 
 static int target_down(const struct hid_state *s)
@@ -494,9 +544,9 @@ static void click_result(void)
     double onset = r.have_onset ? tb_us(r.t_onset - run.t_act) : -1.0;
     double total = flag == 0 ? tb_us(r.t_report - run.t_act) : -1.0;
     char cb[112];
-    out("RES;%lu,%ld,%d;edge=%s;onset=%s;onset_us=%.3f;total_us=%.3f;target=%c%u" "%s", (unsigned long)run.index,
+    out("RES;%lu,%ld,%d;edge=%s;onset=%s;onset_us=%.3f;total_us=%.3f;target=%c%u" "%s;gap_us=%.3f", (unsigned long)run.index,
         (long)(latency + 0.5), flag, run.phase == PH_PRESS ? "press" : "release", run.onset_act ? "act" : "sense",
-        onset, total, cfg.kind, cfg.target, res_cycle(cb, sizeof cb));
+        onset, total, cfg.kind, cfg.target, res_cycle(cb, sizeof cb), gap_field());
 }
 
 static void window_open(uint64_t t, int stateful, int cond_now)
@@ -569,7 +619,10 @@ static void click_poll(uint64_t now)
     if (run.closer_on) {
         if (now < run.off_at) return;
         if (run.waiting) click_result(); /* press window timed out */
+        uint64_t t_close = run.t_act;
         run.t_act = closer_set(0, 0);
+        gap_at(run.t_act, t_close); /* the hold as it happened: no report while held */
+        run.t_off_last = run.t_act;
         run.closer_on = 0;
         run.off_done = run.t_act;
         /* the release window and the next close run from the actual open,
@@ -603,6 +656,7 @@ static void click_poll(uint64_t now)
     }
     run.planned = run.duty_wait = 0;
     run.t_act = closer_set(1, run.duration);
+    gap_at(run.t_act, run.index > 1 ? run.t_off_last : 0);
     cycle_on(run.t_act);
     run.closer_on = 1;
     run.off_at = run.t_act + run.duration; /* from the actual close */
@@ -655,8 +709,12 @@ void ctl_poll(uint64_t now)
     }
     run.planned = run.duty_wait = 0;
     sol_drive(1);
+    gap_at(run.t_cmd, run.index > 1 ? run.t_off_last : 0);
     cycle_on(run.t_cmd);
     window_open(run.t_cmd, 0, 0);
+    /* the slide cannot move before the gate command; home = closed for SLIDE_HOME_US before it */
+    slide_open(&run.sl, run.t_cmd, TB_HZ / 1000000u, &sline);
+    run.sl_drops = ev_drops();
     /* schedule from the nominal start (legacy: + interval); fixed cycles
      * have iv = interval, phase = 0 */
     run.next_on += us_to_ticks(run.cyc.iv_us) + us_to_ticks(run.cyc.phase_us);
@@ -671,6 +729,7 @@ static void matched(void)
 
 void ctl_event(const struct event *e)
 {
+    if (e->kind == EV_SLIDE) slide_line_edge(&sline, e->t, e->level, e->ch); /* run or not: home evidence */
     if (!run.active || !run.waiting) return;
     if (run.kind == RUN_CLICK) {
         /* first edge of the closer's SENSE node after the command towards
@@ -685,6 +744,8 @@ void ctl_event(const struct event *e)
         run.have_sense = 1;
     } else if (e->kind == EV_MOTION && e->level == 1 && !run.m.have_onset && e->t > t_drive()) {
         lm_onset(&run.m, e->t);
+    } else if (e->kind == EV_SLIDE) {
+        slide_edge(&run.sl, e->t, e->level, e->ch);
     }
     matched();
 }
@@ -1136,6 +1197,8 @@ void ctl_commands(void)
     }
 }
 
+void ctl_slide_line(int level, uint64_t t) { slide_line_init(&sline, level, t); }
+
 void ctl_reset(void)
 {
     memset(&fs, 0, sizeof(fs));
@@ -1150,6 +1213,7 @@ void ctl_reset(void)
     memset(&cfg, 0, sizeof(cfg));
     memset(&stim_armed, 0, sizeof(stim_armed));
     memset(&dut_last, 0, sizeof(dut_last));
+    memset(&sline, 0, sizeof(sline)); /* unknown until ctl_slide_line or the first edge */
     stop_ack_pending = 0;
     rx_dropped_reported = 0;
 }

@@ -19,6 +19,10 @@
 #                  under the guard (stuck loop: open at hold + 2 ms / 500 ms; stalled run stops)
 #   test_hidparse  src/hidparse.c: configuration/report descriptors, report decoding
 #   test_match     src/match.c: onset/report pairing, press/release, lost reports, timeouts
+#   test_slide     src/slide.c (0.11.8): slide-start onset: bounce keeps the first opening, spikes
+#                  discarded, confirmation by hold time, edges before the window, no contact;
+#                  slide_capture on a fake TIM2: CC2OF in the snapshot, set before / injected after the
+#                  CCR2 read (SR re-read), carry to a pending edge, level parity vs the pin
 #   test_usbh      src/usbh.c + src/hidparse.c on a simulated OTG_HS core/HAL HCD/device:
 #                  report stamp never early, RX FIFO before XFRC, losses counted,
 #                  one report per DATA packet wherever it lands in the handler
@@ -50,13 +54,14 @@
 # Run: make -C firmware/h743/test
 CC ?= cc
 CFLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
-CTL_SRC = ../src/ctl.c ../src/cmdq.c ../src/match.c ../src/hidparse.c ../src/loop.c ../src/stim.c
-CTL_H = ../include/ctl.h ../include/cmdq.h ../include/events.h ../include/match.h ../include/hidparse.h ../include/loop.h ../include/stim.h
-test: test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_mcap test_dutrate test_stim test_rngseed
+CTL_SRC = ../src/ctl.c ../src/cmdq.c ../src/match.c ../src/hidparse.c ../src/loop.c ../src/stim.c ../src/slide.c
+CTL_H = ../include/ctl.h ../include/cmdq.h ../include/events.h ../include/match.h ../include/hidparse.h ../include/loop.h ../include/stim.h ../include/slide.h
+test: test_ctl test_guard test_hidparse test_match test_slide test_usbh test_pollrate test_mcap test_dutrate test_stim test_rngseed
 	./test_ctl
 	./test_guard
 	./test_hidparse
 	./test_match
+	./test_slide
 	./test_usbh
 	./test_pollrate
 	./test_mcap
@@ -72,6 +77,8 @@ test_hidparse: test_hidparse.c ../src/hidparse.c ../include/hidparse.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_hidparse.c ../src/hidparse.c
 test_match: test_match.c ../src/match.c ../include/match.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_match.c ../src/match.c
+test_slide: test_slide.c ../src/slide.c ../include/slide.h
+	$(CC) $(CFLAGS) -I../include -o $@ test_slide.c ../src/slide.c
 USBH_SRC ?= ../src/usbh.c
 test_usbh: test_usbh.c $(USBH_SRC) ../src/hidparse.c ../src/txpace.c ../include/txpace.h fake/stm32h7xx_hal.h ../include/usbh.h ../include/hidparse.h ../include/irq.h ../include/board.h
 	$(CC) $(CFLAGS) -Ifake -I../include -o $@ test_usbh.c $(USBH_SRC) ../src/hidparse.c ../src/txpace.c
@@ -86,5 +93,5 @@ test_stim: test_stim.c ../src/stim.c ../include/stim.h ../include/ctl.h
 test_rngseed: test_rngseed.c ../src/rngseed.c ../include/rngseed.h
 	$(CC) $(CFLAGS) -I../include -o $@ test_rngseed.c ../src/rngseed.c
 clean:
-	rm -f test_ctl test_guard test_hidparse test_match test_usbh test_pollrate test_mcap test_dutrate test_stim test_rngseed
+	rm -f test_ctl test_guard test_hidparse test_match test_slide test_usbh test_pollrate test_mcap test_dutrate test_stim test_rngseed
 .PHONY: test clean

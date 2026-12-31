@@ -343,7 +343,7 @@ test("export: A/B verdicts (suspect / none / 표본 부족 / slow DUT / ABX refe
   assert.equal(meta.ab_verdict, "suspect");
   assert.equal(meta.eff_poll_rows, "B (randomized) blocks only");
   const head = csv.split("\r\n").find((l) => l.startsWith("index,"));
-  assert.ok(head.endsWith(",target,stim,blk,iv_us,hold_us,phase_us,dt_us"), "new columns appended, old names kept");
+  assert.ok(head.includes(",target,stim,blk,iv_us,hold_us,phase_us,dt_us,") && head.endsWith(",dt_us,slide,slide_us,e2e_us,wake_us,gap_us,gap_check"), "new columns appended, old names kept");
   const j = JSON.parse(X.toJson(s));
   assert.equal(j.ab.verdict, "suspect");
   assert.equal(j.stim.block, 30);
@@ -351,6 +351,38 @@ test("export: A/B verdicts (suspect / none / 표본 부족 / slow DUT / ABX refe
   // 실 폴링레이트 of an AB run uses only the B rows
   const eff = X.effPolling(s);
   assert.equal(eff.press.count, s.samples.filter((x) => x.edge === "press" && x.stim === "rand").length);
+});
+
+test("continuous AB / ABX: the run warm-up and gap-failed rows are out of the A/B groups and the verdict; block indices and raw rows stay", () => {
+  // warm-up rows (index <= CONTINUOUS.warmup) carry wild outliers; the result must not depend on them
+  const cont = (warmLat, extra = (s) => s) => {
+    const s = abSession({ pairs: 13, block: 30, aShift: -300 });
+    s.settings.measure = "continuous";
+    s.samples = s.samples.map((x) => ({ ...x, gapUs: 20000, latencyUs: x.index <= P.CONTINUOUS.warmup ? warmLat : x.latencyUs }));
+    return extra(s);
+  };
+  const a = cont(50000), b = cont(1);
+  const ra = X.abResult(a), rb = X.abResult(b);
+  assert.deepEqual(ra.series.press, rb.series.press, "verdict inputs do not see the warm-up rows");
+  assert.equal(ra.verdict, rb.verdict);
+  const g = X.abGroups(a), sr = X.seriesOf(a);
+  assert.equal(g.press.a.count + g.press.b.count, sr.press.length, "pooled A+B = the card's rows");
+  assert.equal(g.press.a.meanUs < 40000 && g.press.b.meanUs < 40000, true);
+  const rows = X.abRows(a).press;
+  assert.equal(rows.length, a.samples.filter((x) => x.edge === "press").length, "every row keeps its place");
+  assert.ok(rows.filter((x) => x.index <= P.CONTINUOUS.warmup).every((x) => x.latency === null && Number.isInteger(x.blk)));
+  // a delayed cycle (measured gap 56 ms) leaves the A/B groups too, and is reported
+  const late = cont(1, (s) => {
+    s.samples = s.samples.map((x) => (x.index === 200 ? { ...x, gapUs: 56000, latencyUs: 90000 } : x));
+    return s;
+  });
+  const gl = X.abGroups(late);
+  assert.equal(gl.press.a.count + gl.press.b.count, X.abGroups(b).press.a.count + X.abGroups(b).press.b.count - 1);
+  assert.ok(gl.press.a.meanUs < 40000 && gl.press.b.meanUs < 40000);
+  const meta = Object.fromEntries(X.metadata(late).map(([k, v]) => [k, String(v)]));
+  assert.equal(meta.continuous_gap_over_rows, "2", "press and release rows of the late cycle");
+  assert.match(meta.continuous_qualified, /^no/);
+  assert.equal(JSON.parse(X.toJson(late)).samples.length, late.samples.length, "raw rows unchanged");
 });
 
 const csvMetaOf = (csv) => Object.fromEntries(csv.split("\r\n").filter((l) => l.startsWith("# ")).map((l) => [l.slice(2, l.indexOf(",")), l.slice(l.indexOf(",") + 1)]));

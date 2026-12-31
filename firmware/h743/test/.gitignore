@@ -8,3 +8,4 @@ test_mcap
 test_dutrate
 test_stim
 test_rngseed
+test_slide

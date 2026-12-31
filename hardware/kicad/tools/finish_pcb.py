@@ -31,6 +31,8 @@ LABELS = {
     # J13: sensor pin numbers in the labels; 0.85 mm bold is the smallest TrueType size whose "9"
     # passes the 0.1 mm stroke check; GND(3번) sits left of its pin so the two clear each other
     "J13/1": ("MOTION(9번)", 0.0, -5.9, 0, 0.85), "J13/2": ("GND(3번)", -1.5, -5.9, 0, 0.85),
+    # v1.1 slide-start input: U24 / R60 fill the row above J21, so its pin labels sit at its sides
+    "J21/1": ("SIG", 4.4, 3.4, 0, 0.9), "J21/2": ("GND", -7.0, 3.4, 0, 0.9),
     "J3/1": ("OUT", 0.0, -2.0, 0, 0.8), "J3/2": ("GND", 0.0, 2.0, 0, 0.8),
     # names and jumper legends: near the spot given (searched within 4 mm). Connectors with a
     # Korean label (KLABELS) carry only the English short name where it adds something.
@@ -58,7 +60,7 @@ KLABELS = {
     "J1": "12V 전원 (솔레노이드·EM, 3A↑, 꽂고 켜기)", "J16": "솔레노이드 출력", "J14": "전자석(EM) 출력",
     "J7": "클릭·키 직결", "J8": ("스코프", 0.95), "J17": "스코프 선택 (점퍼 1개)",
     "J13": ("센서 MOTION 직결", 0.95), "J3": ("마커", 1.0), "J4": "PC 연결 (웹, 전원)", "J6": "측정 장비(DUT)",
-    "TP3": ("프로브 GND", 0.9),
+    "TP3": ("프로브 GND", 0.9), "J21": ("슬라이드 시작", 0.85),
     # v1.0 reference device
     "J19": ("기준 기기 USB (DUT 포트로 루프)", 1.0), "J18": ("기준 기기 입력 선택", 1.0),
     "J20": ("기준 기기 디버그 (SWD·UART)", 1.0), "JP7": ("기준 기기 BOOT0", 1.0), "TP4": ("기준 기기 마커", 0.9),
@@ -66,7 +68,8 @@ KLABELS = {
 # fixed spots tried first (dx, dy from the footprint origin, F.SilkS, optional rot, default 0)
 KPOS = {"J3": (0.0, 6.3), "TP3": (-0.75, 3.6),     # under the header / hook, below its GND pin label
         "J13": (4.55, -7.5, 90),                   # up the gap between the J13 terminal and J3
-        "J8": (-6.1, -7.4)}                        # v1.1 r1: over J8's own SIG pin label (was above J7)
+        "J8": (-6.1, -7.4),                        # v1.1 r1: over J8's own SIG pin label (was above J7)
+        "J21": (-9.0, -0.5, 90)}                   # v1.1: up J21's left courtyard edge, under the EM OUT label
 
 # labels that go on the back, under their own connector
 KBACK = set()
@@ -219,6 +222,7 @@ def kor_labels(board, taken, pads, courts):
         t.SetFont(font)
         t.SetTextSize(pcbnew.VECTOR2I(mm(ks), mm(ks)))
         t.SetTextThickness(mm(0.15))
+        t.SetBold(ks < 0.9)     # as text(): small TrueType text needs the bold strokes (>= 0.1 mm)
         board.Add(t)
 
         def at(layer, x, y, rot):

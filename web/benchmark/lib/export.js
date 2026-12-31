@@ -16,6 +16,17 @@
  * eff_poll_bound_hz = the host polling rate (BenchPollrate.hostPollHz), and <series>_eff_poll_warn when the value is
  * above max(1.3, 1 + 4 / sqrt(n)) x that bound (onset phase-locked to the reports: docs/firmware-behavior-notes.md).
  *
+ * Firmware 0.11.8 (board v1.1 J21): sensor rows add slide, slide_us, e2e_us, wake_us (columns appended): the end-to-end
+ * latency from the slide start and the part the MOTION-based latency leaves out (e2e = latency + wake); stats series
+ * e2e and wake, metadata e2e_* / wake_* / e2e_minus_latency_*.
+ * Measurement mode (session.settings.measure): "rest" (rest-then-press, the headline) or "continuous" (short intervals
+ * that keep the device awake, Protocol.CONTINUOUS): measure_mode, and continuous runs leave their first
+ * CONTINUOUS.warmup rows out of every statistic (measure_warmup_rows), and every row whose measured idle gap
+ * (gap_us, columns gap_us / gap_check) was >= CONTINUOUS.maxGapMs or not measured (continuous_* metadata); the A/B
+ * groups and verdict use the same rows; the file name carries _continuous.
+ * Wireless DUT (session.wireless, marked by the user): the 실 폴링레이트 is shown without any comparison to the advertised /
+ * declared (host) polling rate: no eff_poll_bound_hz, no <s>_eff_poll_warn; wireless = yes.
+ *
  * Firmware 0.11.5: click runs add closer_profile / closer_max_ms / closer_duty_pct (the limits checked before the run),
  * every session failsafe (ERR;cmd=FAILSAFE reason that ended it, "" otherwise), both after the older keys.
  *
@@ -36,7 +47,7 @@
 })(typeof self !== "undefined" ? self : this, function (Stats, Protocol, AB, PR) {
   "use strict";
 
-  const COLUMNS = ["index", "edge", "latency_us", "flag", "flag_text", "basis", "onset", "onset_us", "motion_us", "total_us", "drive", "drive_us", "target", "stim", "blk", "iv_us", "hold_us", "phase_us", "dt_us"];
+  const COLUMNS = ["index", "edge", "latency_us", "flag", "flag_text", "basis", "onset", "onset_us", "motion_us", "total_us", "drive", "drive_us", "target", "stim", "blk", "iv_us", "hold_us", "phase_us", "dt_us", "slide", "slide_us", "e2e_us", "wake_us", "gap_us", "gap_check"];
 
   // RFC 4180 quoting; cells that a spreadsheet would run as a formula get a leading apostrophe. Spreadsheets in
   // locales that split on ";" ignore the comma quoting, so text after a ";" that would start a formula there gets
@@ -83,12 +94,78 @@
     out.push(...stimMeta(session));
     out.push(...effPollingMeta(session));
     out.push(...pollingMeta(session.polling));
+    out.push(...measureMeta(session));
+    if (s.mode === "sensor") out.push(...slideMeta(session));
     if (s.mode !== "sensor")
       out.push(["closer_offset_note", "SENSE edge detection delay ~0.67 us (simulation, range 0.22-5.48 us) NOT subtracted; needs calibration on hardware"]);
     // firmware 0.11.5: the closer limits the run was checked against, and a fail-safe stop that ended it (appended:
     // the keys above keep their order)
     if (s.mode !== "sensor" && s.closer) out.push(["closer_profile", s.closer.profile || ""], ["closer_max_ms", s.closer.maxMs ?? ""], ["closer_duty_pct", s.closer.dutyPct ?? ""]);
     out.push(["failsafe", session.failsafe || ""]);
+    return out;
+  }
+
+  // ------------------------------------------------------------ measurement mode, wireless, slide start
+  const isContinuous = (session) => ((session.settings || {}).measure || "rest") === "continuous";
+  const warmupRows = (session) => (isContinuous(session) ? Protocol.CONTINUOUS.warmup : 0);
+  // a row counts in the statistics (cards, A/B groups and verdict, exports' stats): past the run's warm-up and, in a
+  // continuous-use session, with a measured idle gap below the threshold (Protocol.gapStatus: measured, not planned).
+  // Raw rows (CSV / JSON samples) and block indices are never changed.
+  const rowCounts = (session, x) => !(x.index <= warmupRows(session)) && (!isContinuous(session) || Protocol.gapStatus(x) === "ok");
+  // continuous session: rows past the warm-up whose measured gap was over the threshold or not measured
+  function gapCheck(session) {
+    if (!isContinuous(session)) return null;
+    const rows = (session.samples || []).filter((x) => !(x.index <= warmupRows(session)));
+    const over = rows.filter((x) => Protocol.gapStatus(x) === "over");
+    const unverified = rows.filter((x) => Protocol.gapStatus(x) === "unverified");
+    const gaps = rows.map((x) => x.gapUs).filter((g) => Number.isFinite(g));
+    return { rows: rows.length, used: rows.length - over.length - unverified.length, over: over.length, unverified: unverified.length, maxGapUs: gaps.length ? Math.max(...gaps) : null, qualified: rows.length > 0 && !over.length && !unverified.length };
+  }
+  function measureMeta(session) {
+    const out = [
+      ["measure_mode", isContinuous(session) ? "continuous (연속 사용: separate from the rest-then-press headline)" : "rest (휴지 후 입력: headline)"],
+      ["measure_warmup_rows", warmupRows(session)],
+      ["wireless", session.wireless ? "yes" : "no"],
+    ];
+    if (isContinuous(session)) {
+      const g = gapCheck(session);
+      out.push(
+        ["measure_rule", `every idle gap between two inputs < ${Protocol.CONTINUOUS.maxGapMs} ms (shortest inactivity threshold in the analyzed firmware, docs/firmware-behavior-notes.md F5), checked per row on the measured gap_us (firmware command timestamps); rows with index <= ${Protocol.CONTINUOUS.warmup} (warm-up) and rows whose gap was >= ${Protocol.CONTINUOUS.maxGapMs} ms or not measured are excluded from every statistic incl. the A/B test`],
+        ["continuous_qualified", g.qualified ? "yes" : "no (see continuous_gap_over_rows / continuous_gap_unverified_rows)"],
+        ["continuous_rows_used", g.used],
+        ["continuous_gap_over_rows", g.over],
+        ["continuous_gap_unverified_rows", g.unverified],
+        ["continuous_gap_max_us", r3(g.maxGapUs)],
+      );
+    }
+    if (session.wireless) out.push(["wireless_note", "wireless DUT: the 실 폴링레이트 is not compared with the advertised / declared polling rate (no bound, no warning)"]);
+    return out;
+  }
+  // sensor runs: the end-to-end latency from the slide start (0.11.8, J21) next to the MOTION-based one, and their
+  // difference per row (wake = MOTION - slide start = e2e - latency)
+  function slideMeta(session) {
+    const sr = seriesOf(session);
+    const rows = (session.samples || []).filter((x) => x.slide);
+    const contact = rows.filter((x) => x.slide === "contact").length;
+    const ambiguous = rows.filter((x) => x.slide === "ambiguous").length;
+    const e2e = Stats.summarize(sr.e2e || []);
+    const wake = Stats.summarize(sr.wake || []);
+    const slide = Stats.summarize(sr.slide || []);
+    const out = [
+      ["e2e_definition", "first HID motion report - slide start (us): slide-start contact J21 opens at the first micrometres of travel (hardware/README.md 3.8); includes the sensor wake and the motion sync wait"],
+      ["slide_rows", rows.length ? `${contact} of ${rows.length} with the contact` : "none (firmware < 0.11.8 or board without J21)"],
+      ["slide_ambiguous_rows", ambiguous],
+      ["e2e_count", e2e.count],
+      ["e2e_mean_us", r3(e2e.mean)],
+      ["e2e_std_us", r3(e2e.std)],
+      ["e2e_median_us", r3(e2e.median)],
+      ["e2e_minus_latency_mean_us", r3(wake.mean)],
+      ["e2e_minus_latency_std_us", r3(wake.std)],
+      ["slide_delay_mean_us", r3(slide.mean)],
+      ["slide_delay_std_us", r3(slide.std)],
+    ];
+    const neg = (sr.wake || []).filter((v) => v < 0).length;
+    if (neg) out.push(["wake_negative_rows", `${neg} row(s) with MOTION before the slide start: check the contact and the sensor`]);
     return out;
   }
 
@@ -108,7 +185,8 @@
   // rows of the A/B test per series (flag-0 rows of the AB/ABX run): click press/release, sensor latency
   function abRows(session) {
     const samples = session.samples || [];
-    const row = (x) => ({ index: x.index, blk: x.blk, stim: x.stim, latency: x.latencyUs, flag: x.flag });
+    // warm-up rows and rows whose continuous-use gap failed keep their place (index, blk) but no latency
+    const row = (x) => ({ index: x.index, blk: x.blk, stim: x.stim, latency: rowCounts(session, x) ? x.latencyUs : null, flag: x.flag });
     if ((session.settings || {}).mode === "sensor") return { latency: samples.map(row) };
     return { press: samples.filter((x) => x.edge === "press").map(row), release: samples.filter((x) => x.edge === "release").map(row) };
   }
@@ -119,7 +197,7 @@
     if (!isAb(session)) return {};
     const out = {};
     for (const [k, list] of Object.entries(abRows(session))) {
-      const ok = list.filter((x) => x.flag === 0);
+      const ok = list.filter((x) => x.flag === 0 && Number.isFinite(x.latency));
       const grp = (st) => Stats.effectivePolling(ok.filter((x) => x.stim === st).map((x) => x.latency), undefined, { maxHz: effBoundHz(session) });
       out[k] = { a: grp("fixed"), b: grp("rand") };
     }
@@ -216,6 +294,7 @@
   const EFF_SERIES = { click: ["press", "release"], sensor: ["latency"] };
   // the host polling rate of the run: the latency-derived 실 폴링레이트 cannot honestly exceed it (Stats.effectivePolling `over`)
   function effBoundHz(session) {
+    if (session.wireless) return null; // wireless: no comparison with the advertised / declared rate
     return PR.hostPollHz(session.dut || {}, (session.settings || {}).dutPoll || (session.dut || {}).poll || "");
   }
   function effPolling(session) {
@@ -238,7 +317,7 @@
     const all = seriesOf(session);
     const groups = abGroups(session);
     const bound = effBoundHz(session);
-    out.push(["eff_poll_bound_hz", r3(bound)]);
+    out.push(["eff_poll_bound_hz", session.wireless ? "" : r3(bound)]);
     const OVER = (e) => `above ${Math.round(e.overFactor * 100) / 100} x the host polling rate (max(1.3, 1 + 4 / sqrt(n))): the latency is not spread over the report period (onset phase-locked to the reports, e.g. motion sync / frame sync); the value reads high, do not use it as the polling rate`;
     const effNote = (e) => (e.count < Stats.EFF_MIN_COUNT ? `insufficient samples (${e.count} < ${Stats.EFF_MIN_COUNT})` : "zero latency spread");
     for (const [k, e] of Object.entries(effPolling(session))) {
@@ -301,7 +380,7 @@
     lines.push(row(COLUMNS));
     for (const x of session.samples || []) {
       lines.push(
-        row([x.index, x.edge || "", x.flag === 0 ? x.latencyUs : null, x.flag, Protocol.FLAGS[x.flag] || "?", x.basis || "", x.onset || "", x.onsetUs, x.motionUs, x.totalUs, x.drive || "", x.driveUs, x.target || "", x.stim || "", x.blk, x.ivUs, x.holdUs, x.phaseUs, x.dtUs]),
+        row([x.index, x.edge || "", x.flag === 0 ? x.latencyUs : null, x.flag, Protocol.FLAGS[x.flag] || "?", x.basis || "", x.onset || "", x.onsetUs, x.motionUs, x.totalUs, x.drive || "", x.driveUs, x.target || "", x.stim || "", x.blk, x.ivUs, x.holdUs, x.phaseUs, x.dtUs, x.slide || "", x.slideUs, x.e2eUs, x.wakeUs, x.gapUs, isContinuous(session) ? Protocol.gapStatus(x) : ""]),
       );
     }
     return lines.join("\r\n") + "\r\n";
@@ -311,13 +390,20 @@
   // latency (MOTION -> report, flag 0) and motion (drive -> MOTION, wherever the board measured it).
   // opts.effective: the rows the 실 폴링레이트 uses (AB / ABX: the randomized B rows only)
   function seriesOf(session, opts = {}) {
-    const all = session.samples || [];
+    const all = (session.samples || []).filter((x) => rowCounts(session, x));
     const samples = opts.effective && isAb(session) ? all.filter((x) => x.stim === "rand") : all;
     const ok = (x) => x.flag === 0;
+    const has = (v) => v !== null && v !== undefined;
     if ((session.settings || {}).mode === "sensor")
       return {
         latency: samples.filter(ok).map((x) => x.latencyUs),
-        motion: samples.map((x) => x.motionUs).filter((v) => v !== null && v !== undefined),
+        motion: samples.map((x) => x.motionUs).filter(has),
+        // 0.11.8: end-to-end from the slide start (flag 0 with the contact), the difference e2e - latency (= wake,
+        // rows with the contact and an onset) and the solenoid's mechanical delay (drive -> slide start)
+        e2e: samples.filter((x) => ok(x) && has(x.e2eUs)).map((x) => x.e2eUs),
+        // paired: only rows where both latencies are valid (flag 0, MOTION-based and end-to-end both measured)
+        wake: samples.filter((x) => ok(x) && has(x.latencyUs) && has(x.e2eUs) && has(x.wakeUs)).map((x) => x.wakeUs),
+        slide: samples.map((x) => x.slideUs).filter(has),
       };
     return {
       press: samples.filter((x) => x.edge === "press" && ok(x)).map((x) => x.latencyUs),
@@ -360,8 +446,8 @@
     const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
     const slug = String(session.deviceName || "device").normalize("NFKC").replace(/[^\p{L}\p{N}._-]+/gu, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "device";
     const mode = (session.settings || {}).mode === "sensor" ? "sensor" : "click";
-    return `itlubs-h743_${mode}_${slug}_${stamp}${session.mock ? "_virtual" : ""}.${ext}`;
+    return `itlubs-h743_${mode}${isContinuous(session) ? "_continuous" : ""}_${slug}_${stamp}${session.mock ? "_virtual" : ""}.${ext}`;
   }
 
-  return { COLUMNS, toCsv, toJson, seriesOf, effPolling, filename, metadata, abResult, abRows, abGroups, isAb, AB_VERDICT_TEXT, AB_REASON_TEXT };
+  return { COLUMNS, isContinuous, warmupRows, rowCounts, gapCheck, toCsv, toJson, seriesOf, effPolling, filename, metadata, abResult, abRows, abGroups, isAb, AB_VERDICT_TEXT, AB_REASON_TEXT };
 });

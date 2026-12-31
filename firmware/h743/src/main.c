@@ -81,6 +81,7 @@
  *                                                  the closer off, then acknowledged with STOPPED
  * Output lines:
  *   EV;src=<sense|motion|sol>;node=<low|high>;t_us=<float>
+ *   EV;src=slide;node=<open|closed>;t_us=<float>   slide-start contact (0.11.8, board v1.1 J21)
  *                                                  (sol = solenoid drain SW; low = drive on)
  *   ACT;on=<0|1>;t_us=<float>                      closer command edge
  *   SOL;n=<i>;on=<0|1>;t_us=<float>                solenoid gate command edge
@@ -103,7 +104,14 @@
  *   POLLRATE;state=done;n=;want=;skipped=;if=;tb_hz=   end of the interval dump
  *   MCAP;state=<armed|capture|ending|idle|done>;...   MCAP replies and the end of the stream (mcap.h)
  *   MCD;s=<line seq>;i=<first sample>;n=<samples>;t=<ticks>;b=<base64>   packed motion samples (mcap.h)
- *   RES;<index>,<latency_us>,<flag>;motion_us=<f>;total_us=<f>;drive=<sense|cmd>;drive_us=<f>;<cycle>
+ *   RES;<index>,<latency_us>,<flag>;motion_us=<f>;total_us=<f>;drive=<sense|cmd>;drive_us=<f>;<cycle>;
+ *       slide=<contact|none|ambiguous>;slide_us=<f>;e2e_us=<f>;wake_us=<f>   (0.11.8, board v1.1 J21:
+ *       slide_us = slide start - drive start, e2e_us = report - slide start (end-to-end sensor latency),
+ *       wake_us = MOTION - slide start (motion sync wait, sensor wake: e2e_us - latency); -1 = none;
+ *       ambiguous = contact data unreliable (slide.h: no measured home, a transient before the
+ *       departure, an overcapture or missed edge): the MOTION-based fields stand, no e2e)
+ *       ;gap_us=<f> last on every RES (sensor and click, 0.11.8): measured idle time before the
+ *       window's actuator edge (previous off -> this on; release: the hold), -1 on the first cycle
  *   RES;<index>,<latency_us>,<flag>;edge=<press|release>;onset=<sense|act>;onset_us=<f>;total_us=<f>;target=<b1|k4..>;<cycle>
  *     <cycle> = stim=<fixed|rand>;blk=<n>;iv_us=<n>;hold_us=<n>;phase_us=<n>;dt_us=<f>   (0.11.3+)
  *                                                  this cycle's plan (interval, commanded hold, phase
@@ -157,7 +165,7 @@
 #include "usbh.h"
 #include "iwdg.h"
 
-#define FW_VERSION "0.11.7"
+#define FW_VERSION "0.11.8"
 
 USBD_HandleTypeDef usbd_ctl; /* CONTROL: OTG_FS, CDC */
 
@@ -469,6 +477,9 @@ static void print_event(const struct event *e)
     case EV_MOTION:
         out("EV;src=motion;node=%s;t_us=%.3f", e->level ? "low" : "high", t);
         break;
+    case EV_SLIDE: /* v1.1 J21 slide-start contact: high = open = slide off its home stop */
+        out("EV;src=slide;node=%s;t_us=%.3f", e->level ? "open" : "closed", t);
+        break;
     case EV_SOLSENSE: /* divided drain, not inverted: level = SW node level */
         out("EV;src=sol;node=%s;t_us=%.3f", e->level ? "high" : "low", t);
         break;
@@ -733,6 +744,7 @@ int main(void)
     tb_init();
     guard_init();
     ctl_reset(); /* closer limits SWITCH, heartbeat CTL_HB_MS, fail-safe state */
+    ctl_slide_line(tb_slide_level(), tb_now()); /* slide-start contact at boot (slide.h home) */
     usb_init();
     guard_audit(); /* every IRQ is configured now */
     iwdg_start();

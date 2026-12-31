@@ -15,14 +15,14 @@ third-party projects. No external URLs, no inline scripts, no `.mjs` in `lib/`.
 | file | sha256 | origin | notes |
 | --- | --- | --- | --- |
 | `abtest.js` | `ac0f6253fc3fd0e31516af99725c4a41424266de1b08058a0a61ce794eeddd2c` | first-party | |
-| `export.js` | `c32de590bb6723e26d3420e74bbd008db671167def9c99d36976a75ac9226c49` | first-party | |
+| `export.js` | `13211bcf2248fb13792e7e2c9da15e6cb5b352a4d5a146be98741019b30c0598` | first-party | |
 | `heartbeat-worker.js` | `1d94fa20e06532d653ed8719c9e450278b21b5de175a417cca97b870494e1174` | first-party | |
 | `heartbeat.js` | `7061e20b127da1591a12c6ab952906d8f9c16fe27ae11b04f6339c418e397194` | first-party | |
-| `mock-board.js` | `380765e490b08d251b0f933179316d6a1317d56c62835c9b37056222484dc42c` | first-party | |
+| `mock-board.js` | `2a526b4266d35b6e7b1bd51c926807464f23c203fa5ae9ba755adb7ab7fbb8e3` | first-party | |
 | `motion-plot.js` | `9a7c963c3c90c80f50dcfc19e4ada352d3b267d9650eee495502b0b2b277b21e` | first-party | |
 | `motion.js` | `4661287e3c6b93144d8156d9d851e702cad5f9bde59c4c9e99dc85fa1ebf38c3` | first-party | |
 | `pollrate.js` | `52c28eeda88cb8dfd1cc3efa810553c4c1784f8aad3417857775513385f47447` | first-party | |
-| `protocol.js` | `2a6e325c28eb5253fb364e5e743a71c1fa4b629098037ae37426d55a4b637bd6` | first-party | |
+| `protocol.js` | `3ed5a4f0e965e844351ed1e556a4d01fa31c3e1f85ffc3bf5d0c809b2f1f590b` | first-party | |
 | `stats.js` | `9b36a700c5b22922379750222eb3ee06266c75b7c3b1bd7931f4d034ba9366ca` | first-party | |
-| `ui.js` | `5d3d7a6c15f56be0c0ab302764bfc4f050bda3507baa095de560a923490f74c8` | first-party | |
+| `ui.js` | `af92876b73b02481c00dfeaa66af4614d814d89fb4b971390eec1df22b4e4327` | first-party | |
 | `upload.js` | `4dee3bbcf916b1457a89a5bfc086ed1128ed526abfcee94837f6051af8e06aa1` | first-party | |
