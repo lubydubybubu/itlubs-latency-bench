@@ -166,6 +166,7 @@ Base: `teamfinalmouse/xlat` tag **v1.4.0**.
 
 - `xlat-v1.4.0-web-trigger.patch` — first version: serial command control for web-triggered tests.
 - `itlubs-1.1.0` … `itlubs-1.1.3.patch` — cumulative "itlubs" builds (each applies alone on v1.4.0): selectable input trigger edge (falling / rising / both), version branding, larger FreeRTOS heap, USB host tweaks (1.1.3).
+- `xlat-itlubs-auto.patch` + `firmware/xlat-auto/src/` — **itlubs 1.2.0, automatic trigger** (includes 1.1.3): the board presses the mouse itself through an optocoupler (D5, TIM5 output compare) N times (default 1010), times everything on one 10 ns timer (sense line by input capture on A0, USB reports in the transfer-complete interrupt), randomizes the interval so the USB frame phase is uniform, has a loopback self test, and fixes XLAT's −0.99 % timer scale (TIM2 prescaler). Same line format, so `web/benchmark-legacy` reads it unchanged. Build with `firmware/xlat-auto/build.sh`; CI uploads the `.bin`/`.hex` as an artifact. Not yet tested on hardware — wiring, flashing, self test and error budget: [`docs/xlat-improved.md`](docs/xlat-improved.md).
 
 ```sh
 git clone --branch v1.4.0 https://github.com/teamfinalmouse/xlat.git && cd xlat
