@@ -17,7 +17,7 @@
     }
   }
   function effective() {
-    return saved() || (media && media.matches ? "dark" : "light");
+    return root.getAttribute("data-theme") || (media && media.matches ? "dark" : "light");
   }
   function notify() {
     var btn = document.getElementById("themeBtn");
@@ -46,7 +46,7 @@
   }
 
   apply();
-  if (media && media.addEventListener) media.addEventListener("change", function () { if (!saved()) notify(); });
+  if (media && media.addEventListener) media.addEventListener("change", function () { if (!root.hasAttribute("data-theme")) notify(); });
   function wire() {
     var btn = document.getElementById("themeBtn");
     if (btn) btn.addEventListener("click", toggle);

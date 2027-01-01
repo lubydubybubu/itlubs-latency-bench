@@ -1719,9 +1719,6 @@ test("high-bandwidth and fast virtual DUTs: decimal period, hb, declared rate wi
 
 // ------------------------------------------------------------ firmware 0.11.5 safety: closer limits, fail-safe stops
 // lines the page itself wrote (the tests also write to the virtual board directly, as a terminal would)
-// Start a click run and wait for THIS run's DONE: after an earlier run #progressText still reads 완료 (DONE), so
-// waiting on that text alone can return before the new run's lines are even sent (a race CI hit). Waits for one more
-// CLICKRUN on the virtual board, then for the session that run opened to end done.
 // 상단 바: a same-origin link back to the backoffice and a light/dark toggle that follows the system until used,
 // is remembered (localStorage) and repaints the canvas charts
 test("상단 바: 백오피스 link, theme follows the system, toggle is saved and repaints the histogram", async ({ page }) => {
@@ -1765,6 +1762,25 @@ test("상단 바: 백오피스 link, theme follows the system, toggle is saved a
   expect(errors).toEqual([]);
 });
 
+test("theme toggles both ways when storage writes fail", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.addInitScript(() => {
+    Storage.prototype.setItem = () => { throw new Error("storage blocked"); };
+  });
+  const errors = await open(page);
+  const button = page.locator("#themeBtn");
+  await button.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(button).toHaveAttribute("aria-pressed", "true");
+  await button.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(button).toHaveAttribute("aria-pressed", "false");
+  expect(errors).toEqual([]);
+});
+
+// Start a click run and wait for THIS run's DONE: after an earlier run #progressText still reads 완료 (DONE), so
+// waiting on that text alone can return before the new run's lines are even sent (a race CI hit). Waits for one more
+// CLICKRUN on the virtual board, then for the session that run opened to end done.
 async function startAndFinish(page) {
   const runs = () => page.evaluate(() => window.benchApp.t.board.sent.filter((l) => l.startsWith("CLICKRUN")).length);
   const before = await runs();
