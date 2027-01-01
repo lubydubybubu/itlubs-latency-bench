@@ -25,5 +25,6 @@ third-party projects. No external URLs, no inline scripts, no `.mjs` in `lib/`.
 | `pollrate.js` | `603fa08bc8aea7247654ec020ccbb78fc6ceefac83f9e9c3c6449713c1a244c2` | first-party | |
 | `protocol.js` | `818de776cb9ea6262e7c9e6f66689412fa2f0404b1402c9f00eec79731fe36e2` | first-party | |
 | `stats.js` | `9b36a700c5b22922379750222eb3ee06266c75b7c3b1bd7931f4d034ba9366ca` | first-party | |
+| `theme.js` | `56fedb666973795c5877d1ad269de826b1ef1010e80f8c5da3fcf33484e1cf65` | first-party | light/dark toggle (상단 바) |
 | `ui.js` | `af92876b73b02481c00dfeaa66af4614d814d89fb4b971390eec1df22b4e4327` | first-party | |
 | `upload.js` | `4dee3bbcf916b1457a89a5bfc086ed1128ed526abfcee94837f6051af8e06aa1` | first-party | |
