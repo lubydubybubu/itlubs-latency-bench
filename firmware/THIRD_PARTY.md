@@ -53,6 +53,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   Two patched upstream files carry their own third-party notices in XLAT —
   `src/config/FreeRTOSConfig.h` (FreeRTOS / ST) and `src/usb/usb_host.c` (ST CubeMX) — and the
   patches contain only a few context lines of them; the full files and notices are in XLAT.
+  `xlat-itlubs-auto.patch` also touches `src/usb/usbh_conf.c` and `src/stm32f7xx_it.c` (ST CubeMX
+  files in XLAT, ST notice) with the same few context lines plus our hook calls, and
+  `src/usb/usbh_core.c` / `src/usb/usbh_hid.c` (ST USB host library as modified by Finalmouse, GPL-3.0).
+  `xlat-auto/src/` is this project's own code (no third-party code).
 
 ## Checked, no third-party code
 

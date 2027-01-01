@@ -1,5 +1,7 @@
 # Tech debt tracker
 
+- XLAT auto 1.2.0 needs board validation of D5–A0 loopback, D12 fallback, PC817 switching and SOF/URB timing at FS and HS. Compare capture loss and reference counts against a logic analyzer before publishing measurements.
+
 - hardware v0.9 scope port: selecting closer A or MOTION on J17 adds R74 (1 MOhm) + a few pF to the sense node, which can shift the threshold crossing on weak pull-ups; README "timing-neutral" claim (around line 218) is optimistic. Compare jumper on/off at bring-up and leave J17 open during real measurements.
 - hardware v0.9 silk: 15 KiCad silk warnings (14 connector outlines past the edge, D4 ref on its outline); J8 caption sits close to J7. Cosmetic, shipped as-is.
 - hardware v0.9 F3 (1.5 A 1812 solenoid polyfuse): the thin margin at the old guard-limit duty (sim RMS 1.18 A vs 1.23 A hold at 40 °C) is closed by the firmware 0.11.6 solenoid limit (20 % duty: RMS ≤ 0.53 A); still measure F3 temperature in the thermal test (hardware/sensor-jig/README.md 6.4) since the enclosure temperature is unknown.
