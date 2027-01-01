@@ -2626,6 +2626,13 @@
         if (app.view === "motion") drawMotion();
       });
     });
+    // theme toggle (lib/theme.js) or a system theme change: the canvases read the CSS colours when they draw
+    // (series colours are taken when the cards are built, so rebuild them the way a histogram series click does)
+    window.addEventListener("benchtheme", () => {
+      built.stats = null;
+      renderStats(app.session);
+      if (app.view === "motion") drawMotion();
+    });
     setMode(savedMode);
     renderEstimates();
     setPhase("idle");

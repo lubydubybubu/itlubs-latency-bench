@@ -1719,6 +1719,65 @@ test("high-bandwidth and fast virtual DUTs: decimal period, hb, declared rate wi
 
 // ------------------------------------------------------------ firmware 0.11.5 safety: closer limits, fail-safe stops
 // lines the page itself wrote (the tests also write to the virtual board directly, as a terminal would)
+// 상단 바: a same-origin link back to the backoffice and a light/dark toggle that follows the system until used,
+// is remembered (localStorage) and repaints the canvas charts
+test("상단 바: 백오피스 link, theme follows the system, toggle is saved and repaints the histogram", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  const errors = await open(page, { seed: 11 });
+  await expect(page.locator(".appbar a")).toHaveText("← 백오피스");
+  await expect(page.locator(".appbar a")).toHaveAttribute("href", "/");
+  const bg = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  const hist = () => page.evaluate(() => document.getElementById("hist").toDataURL());
+  await expect(page.locator("html")).not.toHaveAttribute("data-theme", /./);
+  await expect(page.locator("#themeBtn")).toHaveAttribute("aria-pressed", "true");
+  expect(await bg()).toBe("rgb(20, 23, 27)");
+  await connectMock(page);
+  await page.fill("#deviceName", "가상 보드 예시 (실측 아님)");
+  await page.fill("#clickInterval", "30");
+  await page.fill("#clickHold", "12");
+  await page.fill("#clickCount", "100");
+  await page.click("#startBtn");
+  await expect(page.locator("#progressText")).toContainText("완료 (DONE)", { timeout: 30_000 });
+  if (shots) {
+    mkdirSync(shots, { recursive: true });
+    await fullShot(page, "theme-dark.png");
+  }
+  const darkHist = await hist();
+  await page.click("#themeBtn");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page.locator("#themeBtn")).toHaveAttribute("aria-pressed", "false");
+  expect(await bg()).toBe("rgb(245, 246, 248)");
+  expect(await page.evaluate(() => localStorage.getItem("itlubs-bench-theme"))).toBe("light");
+  expect(await hist()).not.toBe(darkHist); // axis text and bars were redrawn in the light colours
+  await expect(page.locator(".stat-card").first()).toBeVisible(); // the cards survive the rebuild
+  if (shots) await fullShot(page, "theme-light.png");
+  // the board connection is untouched by the toggle
+  await expect(page.locator("#connPill")).toHaveText("가상 보드 연결됨");
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  expect(await bg()).toBe("rgb(245, 246, 248)");
+  await page.click("#themeBtn");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  expect(await bg()).toBe("rgb(20, 23, 27)");
+  expect(errors).toEqual([]);
+});
+
+test("theme toggles both ways when storage writes fail", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.addInitScript(() => {
+    Storage.prototype.setItem = () => { throw new Error("storage blocked"); };
+  });
+  const errors = await open(page);
+  const button = page.locator("#themeBtn");
+  await button.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(button).toHaveAttribute("aria-pressed", "true");
+  await button.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(button).toHaveAttribute("aria-pressed", "false");
+  expect(errors).toEqual([]);
+});
+
 // Start a click run and wait for THIS run's DONE: after an earlier run #progressText still reads 완료 (DONE), so
 // waiting on that text alone can return before the new run's lines are even sent (a race CI hit). Waits for one more
 // CLICKRUN on the virtual board, then for the session that run opened to end done.
