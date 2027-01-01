@@ -451,6 +451,12 @@ static void test_lines(void)
 
 int main(int argc, char **argv)
 {
+    const uint8_t items[] = {0x05, 9, 0x0b, 1, 0, 9, 0};
+    CHECK(xa_descriptor_complete(items, sizeof(items)));
+    for (size_t n = 3; n < sizeof(items); ++n)
+        CHECK(!xa_descriptor_complete(items, n));
+    CHECK(!xa_descriptor_complete(items, 1));
+    CHECK(!xa_descriptor_complete((uint8_t[]){0xfe, 0, 0}, 3));
     if (argc > 1) {
         golden = fopen(argv[1], "wb");
         if (!golden) {

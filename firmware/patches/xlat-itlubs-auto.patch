@@ -906,7 +906,7 @@ index 0491fa2..78fbe1d 100644
  
  void usb_host_set_manuf_string(const char * manuf);
 diff --git a/src/usb/usbh_conf.c b/src/usb/usbh_conf.c
-index 935d6d8..2aa7cac 100644
+index 935d6d8..3c07c1c 100644
 --- a/src/usb/usbh_conf.c
 +++ b/src/usb/usbh_conf.c
 @@ -18,6 +18,7 @@
@@ -917,7 +917,31 @@ index 935d6d8..2aa7cac 100644
  
  /* Private typedef -----------------------------------------------------------*/
  /* Private define ------------------------------------------------------------*/
-@@ -164,6 +165,7 @@ void HAL_HCD_MspDeInit(HCD_HandleTypeDef* hcdHandle)
+@@ -100,13 +101,7 @@ void HAL_HCD_MspInit(HCD_HandleTypeDef* hcdHandle)
+     GPIO_InitStruct.Alternate = GPIO_AF10_OTG_HS;
+     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+ 
+-    GPIO_InitStruct.Pin = GPIO_PIN_14 /* | GPIO_PIN_15 */;
+-    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+-    GPIO_InitStruct.Pull = GPIO_NOPULL;
+-    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+-    GPIO_InitStruct.Alternate = GPIO_AF12_OTG_HS_FS;
+-    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+-
++    /* ULPI uses neither PB14 (D12 sense) nor PB15 (D11 drive). */
+     /* Peripheral clock enable */
+     __HAL_RCC_USB_OTG_HS_CLK_ENABLE();
+     __HAL_RCC_USB_OTG_HS_ULPI_CLK_ENABLE();
+@@ -143,7 +138,7 @@ void HAL_HCD_MspDeInit(HCD_HandleTypeDef* hcdHandle)
+     PB15     ------> USB_OTG_HS_DP // NOT USED, since we're using ULPI
+     */
+     HAL_GPIO_DeInit(GPIOB, ULPI_D7_Pin|GPIO_PIN_13|GPIO_PIN_12|ULPI_D3_Pin
+-                          |ULPI_D2_Pin|ULPI_D1_Pin|ULPI_D4_Pin|GPIO_PIN_14
++                          |ULPI_D2_Pin|ULPI_D1_Pin|ULPI_D4_Pin
+                           /* |GPIO_PIN_15 */);
+ 
+     HAL_GPIO_DeInit(ULPI_NXT_GPIO_Port, ULPI_NXT_Pin);
+@@ -164,6 +159,7 @@ void HAL_HCD_MspDeInit(HCD_HandleTypeDef* hcdHandle)
    */
  void HAL_HCD_SOF_Callback(HCD_HandleTypeDef *hhcd)
  {
@@ -925,7 +949,7 @@ index 935d6d8..2aa7cac 100644
    USBH_LL_IncTimer(hhcd->pData);
  }
  
-@@ -196,6 +198,10 @@ void HAL_HCD_Disconnect_Callback(HCD_HandleTypeDef *hhcd)
+@@ -196,6 +192,10 @@ void HAL_HCD_Disconnect_Callback(HCD_HandleTypeDef *hhcd)
    */
  void HAL_HCD_HC_NotifyURBChange_Callback(HCD_HandleTypeDef *hhcd, uint8_t chnum, HCD_URBStateTypeDef urb_state)
  {
@@ -987,7 +1011,7 @@ index 0d7d17c..12c0d10 100644
        }
        break;
 diff --git a/src/usb/usbh_hid.c b/src/usb/usbh_hid.c
-index 9d93d4f..f909260 100644
+index 9d93d4f..2b5960c 100644
 --- a/src/usb/usbh_hid.c
 +++ b/src/usb/usbh_hid.c
 @@ -20,6 +20,7 @@
@@ -998,7 +1022,30 @@ index 9d93d4f..f909260 100644
  
  
  static USBH_StatusTypeDef USBH_HID_InterfaceInit(USBH_HandleTypeDef *phost);
-@@ -360,6 +361,7 @@ static inline void trigger_thread_by_os_message(USBH_HandleTypeDef *phost)
+@@ -147,6 +148,13 @@ static USBH_StatusTypeDef USBH_HID_InterfaceInit(USBH_HandleTypeDef *phost)
+             HID_Handle->InPipe = USBH_AllocPipe(phost, HID_Handle->InEp);
+             ep_mps = phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[num].wMaxPacketSize;
+ 
++            if (!ep_mps || ep_mps > 64) {
++                USBH_FreePipe(phost, HID_Handle->InPipe);
++                USBH_free(HID_Handle);
++                phost->pActiveClass->pData = NULL;
++                return USBH_FAIL;
++            }
++            HID_Handle->length = ep_mps;
+             /* Open pipe for IN endpoint */
+             (void)USBH_OpenPipe(phost, HID_Handle->InPipe, HID_Handle->InEp, phost->device.address,
+                                 phost->device.speed, USB_EP_TYPE_INTR, ep_mps);
+@@ -227,6 +235,8 @@ static USBH_StatusTypeDef USBH_HID_ClassRequest(USBH_HandleTypeDef *phost)
+ 
+         case USBH_HID_REQ_GET_REPORT_DESC:
+             /* Get Report Desc */
++            if (!HID_Handle->HID_Desc.wItemLength ||
++                HID_Handle->HID_Desc.wItemLength > sizeof(phost->device.Data)) return USBH_FAIL;
+             classReqStatus = USBH_HID_GetHIDReportDescriptor(phost, HID_Handle->HID_Desc.wItemLength, phost->device.current_interface);
+             if (classReqStatus == USBH_OK) {
+                 /* The descriptor is available in phost->device.Data */
+@@ -360,6 +370,7 @@ static inline void trigger_thread_by_os_message(USBH_HandleTypeDef *phost)
              HAL_GPIO_WritePin(ARDUINO_D3_GPIO_Port, ARDUINO_D3_Pin, GPIO_PIN_SET);
              HAL_GPIO_WritePin(ARDUINO_D3_GPIO_Port, ARDUINO_D3_Pin, GPIO_PIN_RESET);
  
@@ -1006,18 +1053,51 @@ index 9d93d4f..f909260 100644
              USBH_StatusTypeDef err = USBH_InterruptReceiveData(phost, HID_Handle->pData,
                                               (uint8_t) HID_Handle->length,
                                               HID_Handle->InPipe);
-@@ -386,6 +388,9 @@ static inline void trigger_thread_by_os_message(USBH_HandleTypeDef *phost)
+@@ -386,7 +397,9 @@ static inline void trigger_thread_by_os_message(USBH_HandleTypeDef *phost)
  
                  //if ((HID_Handle->DataReady == 0U) && (XferSize != 0U)) {
                  if (XferSize != 0U) {
+-                    (void)USBH_HID_FifoWrite(&HID_Handle->fifo, HID_Handle->pData, HID_Handle->length);
 +                    // stamps taken in the OTG_HS interrupt at transfer completion
 +                    timestamp = xa_urb_ts_us(HID_Handle->InPipe);
 +                    xa_report_ts_hr = xa_urb_ts_hr(HID_Handle->InPipe);
-                     (void)USBH_HID_FifoWrite(&HID_Handle->fifo, HID_Handle->pData, HID_Handle->length);
                      USBH_HID_EventCallback(phost, timestamp); // triggers the main thread with the timestamp of this event
                      HID_Handle->state = USBH_HID_GET_DATA;
+                     trigger_thread_by_os_message(phost); // trigger new GET_DATA
+@@ -636,22 +649,25 @@ static void USBH_HID_ParseHIDDesc(HID_DescTypeDef *desc, uint8_t *buf, uint8_t i
+ 
+     CfgDescLen = LE16(buf + 2U);
+ 
+-    if (CfgDescLen > USB_CONFIGURATION_DESC_SIZE)
++    desc->wItemLength = 0;
++    if (CfgDescLen > USB_CONFIGURATION_DESC_SIZE && CfgDescLen <= USBH_MAX_SIZE_CONFIGURATION)
+     {
+         ptr = USB_LEN_CFG_DESC;
+         bool interface_found = false;
+ 
+         while (ptr < CfgDescLen)
+         {
+-            pdesc = USBH_GetNextDesc((uint8_t *)pdesc, &ptr);
++            if (CfgDescLen - ptr < 2 || buf[ptr] < 2 || buf[ptr] > CfgDescLen - ptr) return;
++            pdesc = (USBH_DescHeader_t *)(buf + ptr);
++            ptr += buf[ptr];
+ 
+             if (pdesc->bDescriptorType == USB_DESC_TYPE_INTERFACE) {
+-                if (((USBH_InterfaceDescTypeDef *)pdesc)->bInterfaceNumber == interface) {
+-                    interface_found = true;
+-                }
++                if (pdesc->bLength < 9) return;
++                interface_found = ((USBH_InterfaceDescTypeDef *)pdesc)->bInterfaceNumber == interface;
+             }
+ 
+-            if (pdesc->bDescriptorType == USB_DESC_TYPE_HID) {
++            if (pdesc->bDescriptorType == USB_DESC_TYPE_HID && (interface == 0xFF || interface_found)) {
++                if (pdesc->bLength < 9) return;
+                 desc->bLength = *(uint8_t *)((uint8_t *)pdesc + 0U);
+                 desc->bDescriptorType = *(uint8_t *)((uint8_t *)pdesc + 1U);
+                 desc->bcdHID = LE16((uint8_t *)pdesc + 2U);
 diff --git a/src/xlat.c b/src/xlat.c
-index 90eeb98..7aa7da4 100644
+index 90eeb98..e5397c0 100644
 --- a/src/xlat.c
 +++ b/src/xlat.c
 @@ -31,21 +31,44 @@
@@ -1077,26 +1157,40 @@ index 90eeb98..7aa7da4 100644
  static uint32_t gpio_irq_holdoff_us = GPIO_IRQ_HOLDOFF_US;
  static TimerHandle_t xlat_timer_handle;
  
-@@ -185,6 +208,7 @@ static void hidreport_check_item(HID_ReportItem_t *item)
-             if (!button_location.found) {
+@@ -182,9 +205,11 @@ static void hidreport_check_item(HID_ReportItem_t *item)
+ 
+         case 0x09:
+             printf("    Usage.Page:  Button (0x0009)\n");
+-            if (!button_location.found) {
++            if (!button_location.found && item->Attributes.Usage.Usage == 1 &&
++                item->Attributes.BitSize == 1 && (item->ItemFlags & HID_IOF_VARIABLE)) {
                  button_location.found = true;
                  button_location.bit_index = item->BitOffset;
 +                button_report_id = item->ReportID;
              }
              break;
  
-@@ -219,20 +243,48 @@ static USBH_StatusTypeDef USBH_HID_GetRawData(USBH_HandleTypeDef *phost, uint8_t
+@@ -196,43 +221,53 @@ static void hidreport_check_item(HID_ReportItem_t *item)
+ // Mandatory HIDParser callback
+ bool CALLBACK_HIDParser_FilterHIDReportItem(HID_ReportItem_t* const CurrentItem)
+ {
+-    hidreport_check_item(CurrentItem);
++    if (CurrentItem->ItemType == HID_REPORT_ITEM_In) hidreport_check_item(CurrentItem);
+     return true;
  }
  
  
--static int calculate_gpio_to_usb_time(void)
+-static USBH_StatusTypeDef USBH_HID_GetRawData(USBH_HandleTypeDef *phost, uint8_t *hid_raw_data)
 +static int gpio_event_pop_before(uint32_t usb_timestamp, bool oldest, uint32_t *gpio_timestamp)
-+{
+ {
+-    HID_HandleTypeDef *HID_Handle = (HID_HandleTypeDef *) phost->pActiveClass->pData;
 +    uint8_t consumer = gpio_event_consumer;
 +    uint8_t producer = gpio_event_producer;
 +    int selected = -1;
 +    uint8_t cursor = consumer;
-+
+ 
+-    if (HID_Handle->length == 0U) {
+-        return USBH_FAIL;
 +    while (cursor != producer) {
 +        if ((int32_t)(usb_timestamp - gpio_event_queue[cursor].timestamp) >= 0) {
 +            selected = cursor;
@@ -1105,17 +1199,25 @@ index 90eeb98..7aa7da4 100644
 +            }
 +        }
 +        cursor = (uint8_t)((cursor + 1) % GPIO_EVENT_QUEUE_SIZE);
-+    }
-+
+     }
+ 
+-    /* Fill report */
+-    if (USBH_HID_FifoRead(&HID_Handle->fifo,
+-                          hid_raw_data,
+-                          HID_Handle->length) == HID_Handle->length) {
+-        return USBH_OK;
 +    if (selected < 0) {
 +        return -1;
-+    }
-+
+     }
+-    return   USBH_FAIL;
+-}
+ 
 +    *gpio_timestamp = gpio_event_queue[selected].timestamp;
 +    gpio_event_consumer = (uint8_t)((selected + 1) % GPIO_EVENT_QUEUE_SIZE);
 +    return 0;
 +}
-+
+ 
+-static int calculate_gpio_to_usb_time(void)
 +static int calculate_gpio_to_usb_time(enum latency_type type)
  {
 -    // only accept if there was a gpio irq first
@@ -1139,7 +1241,7 @@ index 90eeb98..7aa7da4 100644
      printf("[gpio -> usb] diff: us: %5ld\n", us);
  
      // drop negative values
-@@ -240,13 +292,15 @@ static int calculate_gpio_to_usb_time(void)
+@@ -240,13 +275,15 @@ static int calculate_gpio_to_usb_time(void)
          return -1;
      }
  
@@ -1156,7 +1258,7 @@ index 90eeb98..7aa7da4 100644
      osMessagePut(msgQGfxTask, (uint32_t)evt, 0U);
  
      return 0;
-@@ -262,14 +316,10 @@ static void check_offsets(void)
+@@ -262,14 +299,10 @@ static void check_offsets(void)
      }
  
      if (button_location.found) {
@@ -1175,9 +1277,20 @@ index 90eeb98..7aa7da4 100644
      } else {
          button_location.found = false;
          printf("[x] Button not found\n");
-@@ -356,7 +406,9 @@ void xlat_usb_hid_event(void)
+@@ -348,15 +381,13 @@ void xlat_usb_hid_event(void)
+     }
  
-         if (USBH_HID_GetRawData(phost, hid_raw_data) == USBH_OK) {
+     struct hid_event *hevt = evt.value.p;
+-    USBH_HandleTypeDef *phost = hevt->phost;
+-
+-    if (USBH_HID_GetDeviceType(phost) == HID_MOUSE)
+-    {  // if the HID is Mouse
+-        uint8_t hid_raw_data[64];
+-
+-        if (USBH_HID_GetRawData(phost, hid_raw_data) == USBH_OK) {
++    const uint8_t *hid_raw_data = hevt->data;
++    {
++        if (hevt->len) {
              // check reportId for ULX
 -            if (hid_using_reportid && (hid_raw_data[0] != 0x01)) {
 +            // click mode: the report that carries the Button item (XLAT accepted ID 1 only)
@@ -1186,12 +1299,12 @@ index 90eeb98..7aa7da4 100644
                  // ignore
                  goto out;
              }
-@@ -378,19 +430,40 @@ void xlat_usb_hid_event(void)
+@@ -378,19 +409,40 @@ void xlat_usb_hid_event(void)
                  }
  
                  static uint8_t prev_button = 0;
 -                uint8_t button = hid_raw_data[button_location.byte_offset];
-+                int bit = xa_report_bit(hid_raw_data, sizeof(hid_raw_data), button_location.bit_index,
++                int bit = xa_report_bit(hid_raw_data, hevt->len, button_location.bit_index,
 +                                        hid_using_reportid);
 +                if (bit < 0) {
 +                    goto out;
@@ -1235,7 +1348,16 @@ index 90eeb98..7aa7da4 100644
                      }
                  }
  
-@@ -425,7 +498,7 @@ void xlat_usb_hid_event(void)
+@@ -415,6 +467,8 @@ void xlat_usb_hid_event(void)
+                 size_t start_idx = x_location.byte_offset;
+                 size_t length = (x_location.bit_size + y_location.bit_size) / 8;
+ 
++                if (start_idx >= hevt->len || y_location.byte_offset >= hevt->len ||
++                    length > hevt->len - start_idx) goto out;
+                 // Loop over the data and check for non-zero values
+                 // In case there is non-zero data, call calculate_gpio_to_usb_tine();
+                 for (size_t idx = start_idx; idx < start_idx + length; idx++) {
+@@ -425,7 +479,7 @@ void xlat_usb_hid_event(void)
                          printf("[%5lu] hid@%lu: ", xTaskGetTickCount(), hevt->timestamp);
                          printf("Motion: X=0x%02x, Y=0x%02x @ %lu\n", hid_raw_data[x_location.byte_offset], hid_raw_data[y_location.byte_offset], hevt->timestamp);
  
@@ -1244,7 +1366,7 @@ index 90eeb98..7aa7da4 100644
                          break; // stop at the first bit of motion in this report
                      }
                  }
-@@ -455,18 +528,33 @@ out:
+@@ -455,18 +509,33 @@ out:
    */
  void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
  {
@@ -1284,13 +1406,13 @@ index 90eeb98..7aa7da4 100644
  
      // print the event
      printf("[%5lu] GPIO interrupt for pin: %3d @ %lu\n", xTaskGetTickCountFromISR(), GPIO_Pin, cnt);
-@@ -485,14 +573,44 @@ void USBH_HID_EventCallback(USBH_HandleTypeDef *phost, uint32_t timestamp)
+@@ -485,14 +554,50 @@ void USBH_HID_EventCallback(USBH_HandleTypeDef *phost, uint32_t timestamp)
  {
      struct hid_event *evt;
  
 -    HAL_GPIO_WritePin(ARDUINO_D5_GPIO_Port, ARDUINO_D5_Pin, 1);
 +    uint8_t interval = phost->device.CfgDesc.Itf_Desc[phost->device.current_interface].Ep_Desc[0].bInterval;
-+    if (interval > 0) {
++    if (interval > 0 && (phost->device.speed != USBH_SPEED_HIGH || interval <= 16)) {
 +        uint32_t configured_interval_us = phost->device.speed == USBH_SPEED_HIGH
 +            ? (125U << (interval - 1U))
 +            : (1000U * interval);
@@ -1317,23 +1439,30 @@ index 90eeb98..7aa7da4 100644
 +    usb_polling_last_timestamp = timestamp;
  
 +    // D5 is the TIM5_CH4 trigger output in xlat-itlubs-auto: no debug toggle here
++    if (USBH_HID_GetDeviceType(phost) != HID_MOUSE) return;
++    HID_HandleTypeDef *hid = phost->pActiveClass->pData;
++    uint32_t len = USBH_LL_GetLastXferSize(phost, hid->InPipe);
++    if (!len || len > hid->length || len > sizeof(evt->data)) return;
      evt = osPoolAlloc(hidevt_pool);                     // Allocate memory for the message
 +    if (evt == NULL) {
 +        return;
 +    }
      evt->timestamp = timestamp;
-+    evt->timestamp_hr = xa_report_ts_hr;
-     evt->phost = phost;
+-    evt->phost = phost;
 -    osMessagePut(msgQUsbClick, (uint32_t)evt, 0U);
 -
 -    HAL_GPIO_WritePin(ARDUINO_D5_GPIO_Port, ARDUINO_D5_Pin, 0);
++    evt->timestamp_hr = xa_report_ts_hr;
++    // Keep the actual packet and both timestamps together even on queue overflow.
++    evt->len = len;
++    memcpy(evt->data, hid->pData, len);
 +    if (osMessagePut(msgQUsbClick, (uint32_t)evt, 0U) != osOK) {
 +        osPoolFree(hidevt_pool, evt);
 +    }
  }
  
  
-@@ -511,7 +629,7 @@ uint32_t xlat_get_last_button_timestamp_us(void)
+@@ -511,7 +616,7 @@ uint32_t xlat_get_last_button_timestamp_us(void)
  
  uint32_t xlat_get_average_latency(enum latency_type type)
  {
@@ -1342,7 +1471,7 @@ index 90eeb98..7aa7da4 100644
          return 0;
      }
      return (uint32_t)(average_latency_us_sum[type] / average_latency_us_count[type]);
-@@ -519,7 +637,7 @@ uint32_t xlat_get_average_latency(enum latency_type type)
+@@ -519,7 +624,7 @@ uint32_t xlat_get_average_latency(enum latency_type type)
  
  uint32_t xlat_get_latency_variance(enum latency_type type)
  {
@@ -1351,7 +1480,7 @@ index 90eeb98..7aa7da4 100644
          return 0;
      }
      uint64_t avg = average_latency_us_sum[type] / average_latency_us_count[type];
-@@ -567,6 +685,16 @@ void xlat_reset_latency(void)
+@@ -567,6 +672,16 @@ void xlat_reset_latency(void)
          average_latency_us_sum_sq[i] = 0;
          average_latency_us_count[i] = 0;
      }
@@ -1368,7 +1497,7 @@ index 90eeb98..7aa7da4 100644
  }
  
  void xlat_set_using_reportid(bool use_reportid)
-@@ -626,15 +754,21 @@ bool xlat_auto_trigger_level_is_high(void)
+@@ -626,15 +741,21 @@ bool xlat_auto_trigger_level_is_high(void)
      return auto_trigger_level_high;
  }
  
@@ -1397,7 +1526,20 @@ index 90eeb98..7aa7da4 100644
      vcp_writestr(buf);
  }
  
-@@ -697,7 +831,31 @@ void xlat_init(void)
+@@ -645,9 +766,12 @@ void xlat_parse_hid_descriptor(uint8_t *desc, size_t desc_size)
+ 
+     printf("HID descriptor size: %d\n", desc_size);
+ 
++    xlat_clear_locations();
++    if (!xa_descriptor_complete(desc, desc_size)) return;
+     int err = USB_ProcessHIDReport(desc, desc_size, &report_info);
+     printf("USB_ProcessHIDReport: %d\n", err);
+     if (err != HID_PARSE_Successful) {
++        xlat_clear_locations();
+         return;
+     }
+ 
+@@ -697,7 +821,31 @@ void xlat_init(void)
      xlat_initialized = true;
      printf("XLAT initialized\n");
  
@@ -1432,20 +1574,23 @@ index 90eeb98..7aa7da4 100644
 +    }
 +}
 diff --git a/src/xlat.h b/src/xlat.h
-index 613c1c1..70d980b 100644
+index 613c1c1..879b1a6 100644
 --- a/src/xlat.h
 +++ b/src/xlat.h
-@@ -27,7 +27,8 @@
+@@ -26,8 +26,10 @@
+ #define AUTO_TRIGGER_PRESSED_PERIOD_MS (30)
  
  typedef struct hid_event {
-     USBH_HandleTypeDef *phost;
+-    USBH_HandleTypeDef *phost;
 -    uint32_t timestamp;
++    uint8_t data[64];
++    uint8_t len;
 +    uint32_t timestamp;     // TIM2, us
 +    uint32_t timestamp_hr;  // TIM5, 10 ns (xlat-itlubs-auto)
  } hid_event_t;
  
  typedef struct hid_data_location {
-@@ -39,6 +40,8 @@ typedef struct hid_data_location {
+@@ -39,6 +41,8 @@ typedef struct hid_data_location {
  
  typedef enum latency_type {
      LATENCY_GPIO_TO_USB = 0,
@@ -1454,7 +1599,7 @@ index 613c1c1..70d980b 100644
      LATENCY_AUDIO_TO_USB,
      LATENCY_TYPE_MAX,
  } latency_type_t;
-@@ -62,7 +65,10 @@ uint32_t xlat_get_latency_standard_deviation(enum latency_type type);
+@@ -62,7 +66,10 @@ uint32_t xlat_get_latency_standard_deviation(enum latency_type type);
  
  void xlat_reset_latency(void);
  void xlat_add_latency_measurement(uint32_t latency_us, enum latency_type type);

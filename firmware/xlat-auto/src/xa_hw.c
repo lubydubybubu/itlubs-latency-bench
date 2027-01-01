@@ -55,14 +55,14 @@ static inline void ring_push(ring_t *r, uint32_t t)
     r->head = h + 1u;
 }
 
-/* copy the entries pushed since `from` (at most RING, newest kept) */
+/* copy the entries pushed since `from` (at most RING, discard on overflow) */
 static unsigned ring_since(const ring_t *r, uint32_t from, uint32_t *out)
 {
     taskENTER_CRITICAL();
     uint32_t h = r->head;
     uint32_t n = h - from;
     if (n > RING) {
-        n = RING;
+        n = 0;
     }
     for (uint32_t i = 0; i < n; i++) {
         out[i] = r->t[(h - n + i) & (RING - 1u)];
@@ -226,7 +226,7 @@ static struct {
     uint32_t target;       /* trials (auto) or edges per direction (self test) */
     uint32_t trial;        /* auto: 1-based trial; self test: edges done */
     uint32_t t_oc, t_prev;
-    uint32_t cap0, exti0, btn0;
+    uint32_t cap0, exti0, btn0, overrun0;
     uint32_t deadline;
     uint32_t consec_miss;
     xa_summary_t sum;
@@ -260,6 +260,7 @@ static void schedule(bool press, uint32_t delay)
         t = now + LEAD_TICKS;
     }
     eng.press = press;
+    eng.overrun0 = cap_overrun;
     eng.cap0 = cap_ring.head;
     eng.exti0 = exti_ring.head;
     eng.btn0 = btn_head;
@@ -484,6 +485,7 @@ static void engine_auto(void)
     if (found == 1) {
         uint32_t caps[RING], extis[RING];
         unsigned nc = cfg.sense_a0 ? ring_since(&cap_ring, eng.cap0, caps) : 0;
+        if (cap_overrun != eng.overrun0) nc = 0;
         unsigned ne = cfg.sense_d12 ? ring_since(&exti_ring, eng.exti0, extis) : 0;
         int32_t cal = eng.press ? cal_press : cal_release;
         xa_ref_t ref = xa_pick_ref(eng.t_oc, t_rep, xa_us_to_ticks(cfg.window_us),
@@ -516,6 +518,7 @@ static void engine_selftest(void)
     }
     uint32_t caps[RING], extis[RING];
     unsigned nc = ring_since(&cap_ring, eng.cap0, caps);
+    if (cap_overrun != eng.overrun0) nc = 0;
     unsigned ne = ring_since(&exti_ring, eng.exti0, extis);
     xa_stats_t *s = eng.press ? &eng.self.rise : &eng.self.fall;
     uint32_t best = 0;

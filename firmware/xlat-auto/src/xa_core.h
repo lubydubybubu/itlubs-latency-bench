@@ -120,6 +120,7 @@ uint32_t xa_hist_chi2_x100(const xa_hist_t *h);
 
 /* bit `bit_index` of the report payload (after the report ID byte when with_id): 0/1, or -1
  * when the report is too short */
+bool xa_descriptor_complete(const uint8_t *data, size_t len);
 int xa_report_bit(const uint8_t *report, size_t len, size_t bit_index, bool with_id);
 
 /* DUT string rule (same as the H743 firmware 0.11.11): after dropping control characters,

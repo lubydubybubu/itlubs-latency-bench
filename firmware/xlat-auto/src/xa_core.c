@@ -66,13 +66,12 @@ uint32_t xa_rng_below(xa_rng_t *r, uint32_t bound)
     if (bound == 0) {
         return 0;
     }
-    /* rejection: 2^32 mod bound values at the bottom are dropped, the rest is a whole number
-     * of copies of [0, bound) */
-    uint32_t threshold = (0u - bound) % bound;
+    /* xorshift32 visits 1..UINT32_MAX, excluding zero. */
+    uint32_t threshold = UINT32_MAX % bound;
     uint32_t x;
     do {
         x = xa_rng_next(r);
-    } while (x < threshold);
+    } while (x <= threshold);
     return x % bound;
 }
 
@@ -343,6 +342,21 @@ uint32_t xa_hist_chi2_x100(const xa_hist_t *h)
 }
 
 /* ---- HID report ------------------------------------------------------------------------- */
+
+/* LUFA reads each short item payload before checking remaining bytes. */
+bool xa_descriptor_complete(const uint8_t *data, size_t len)
+{
+    if (!data || !len) return false;
+    while (len) {
+        uint8_t tag = *data++;
+        size_t n = tag & 3u;
+        if (n == 3) n = 4;
+        if (tag == 0xfe || n > --len) return false;
+        data += n;
+        len -= n;
+    }
+    return true;
+}
 
 int xa_report_bit(const uint8_t *report, size_t len, size_t bit_index, bool with_id)
 {
