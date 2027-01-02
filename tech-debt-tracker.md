@@ -1,6 +1,6 @@
 # Tech debt tracker
 
-- XLAT auto 1.2.0 needs board validation of D5–A0 loopback, D12 fallback, PC817 switching and SOF/URB timing at FS and HS. Compare capture loss and reference counts against a logic analyzer before publishing measurements.
+- XLAT auto 1.3.0 needs board validation of D5–A0 loopback (open drain and push-pull), direct open-drain drive on real mice (sink current, switch capacitors, Hi-Z at boot/reset/fault), manual A0 reference vs D12, D6 NC hold on an SPDT mouse, PROBE verdicts, D12 fallback, PC817 switching and SOF/URB timing at FS and HS. Compare capture loss and reference counts against a logic analyzer before publishing measurements.
 
 - hardware v0.9 scope port: selecting closer A or MOTION on J17 adds R74 (1 MOhm) + a few pF to the sense node, which can shift the threshold crossing on weak pull-ups; README "timing-neutral" claim (around line 218) is optimistic. Compare jumper on/off at bring-up and leave J17 open during real measurements.
 - hardware v0.9 silk: 15 KiCad silk warnings (14 connector outlines past the edge, D4 ref on its outline); J8 caption sits close to J7. Cosmetic, shipped as-is.

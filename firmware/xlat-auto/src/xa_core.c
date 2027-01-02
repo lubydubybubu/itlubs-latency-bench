@@ -88,6 +88,34 @@ void xa_config_default(xa_config_t *c)
     c->drive_d11 = 1;
     c->sense_a0 = 1;
     c->sense_d12 = 1;
+    c->out_mode = XA_OUT_DIRECT;   /* cannot drive the line high: safe on either wiring */
+    c->nc_d6 = 0;
+    c->nc_lead_us = 200;
+}
+
+const char *xa_out_name(uint32_t mode)
+{
+    return mode == XA_OUT_OPTO ? "opto" : "direct";
+}
+
+xa_pin_plan_t xa_pin_plan(uint32_t mode)
+{
+    xa_pin_plan_t p;
+    if (mode == XA_OUT_OPTO) {
+        p.open_drain = false;
+        p.pressed_pin_high = true;
+        p.idle_hiz = false;        /* driven low: LED off */
+    } else {
+        p.open_drain = true;
+        p.pressed_pin_high = false;
+        p.idle_hiz = true;
+    }
+    return p;
+}
+
+uint32_t xa_nc_time(uint32_t t_no_edge, bool press, uint32_t lead_ticks)
+{
+    return press ? t_no_edge - lead_ticks : t_no_edge + lead_ticks;
 }
 
 static int parse_u32(const char *s, uint32_t *out)
@@ -126,10 +154,22 @@ static const cfg_field_t cfg_fields[] = {
     {"drive_d11",  offsetof(xa_config_t, drive_d11),  0,    1},
     {"sense_a0",   offsetof(xa_config_t, sense_a0),   0,    1},
     {"sense_d12",  offsetof(xa_config_t, sense_d12),  0,    1},
+    {"nc_d6",      offsetof(xa_config_t, nc_d6),      0,    1},
+    {"nc_lead_us", offsetof(xa_config_t, nc_lead_us), 20,   1000},
 };
 
 int xa_config_set(xa_config_t *c, const char *key, const char *value)
 {
+    if (strcmp(key, "out_mode") == 0) {
+        if (strcmp(value, "direct") == 0) {
+            c->out_mode = XA_OUT_DIRECT;
+        } else if (strcmp(value, "opto") == 0) {
+            c->out_mode = XA_OUT_OPTO;
+        } else {
+            return -2;
+        }
+        return 0;
+    }
     for (size_t i = 0; i < sizeof(cfg_fields) / sizeof(cfg_fields[0]); i++) {
         if (strcmp(key, cfg_fields[i].key) == 0) {
             uint32_t v;
@@ -191,11 +231,13 @@ int xa_config_apply(xa_config_t *c, const char *args, const char **bad_key)
 
 int xa_fmt_config(char *buf, size_t n, const xa_config_t *c)
 {
-    return snprintf(buf, n, "trials=%lu;hold_us=%lu;gap_us=%lu;jitter_us=%lu;timeout_us=%lu;window_us=%lu;drive_d11=%lu;sense_a0=%lu;sense_d12=%lu",
+    return snprintf(buf, n, "trials=%lu;hold_us=%lu;gap_us=%lu;jitter_us=%lu;timeout_us=%lu;window_us=%lu;drive_d11=%lu;sense_a0=%lu;sense_d12=%lu;out_mode=%s;nc_d6=%lu;nc_lead_us=%lu",
                     (unsigned long)c->trials, (unsigned long)c->hold_us, (unsigned long)c->gap_us,
                     (unsigned long)c->jitter_us, (unsigned long)c->timeout_us,
                     (unsigned long)c->window_us, (unsigned long)c->drive_d11,
-                    (unsigned long)c->sense_a0, (unsigned long)c->sense_d12);
+                    (unsigned long)c->sense_a0, (unsigned long)c->sense_d12,
+                    xa_out_name(c->out_mode), (unsigned long)c->nc_d6,
+                    (unsigned long)c->nc_lead_us);
 }
 
 uint32_t xa_next_delay_ticks(const xa_config_t *c, xa_rng_t *r, bool press)
@@ -530,6 +572,8 @@ xa_cmd_t xa_parse_command(const char *line)
         c.args = rest;
     } else if (word(line, "AUTO", &rest)) {
         c.kind = *rest ? XA_CMD_BAD : XA_CMD_AUTO;
+    } else if (word(line, "PROBE", &rest)) {
+        c.kind = *rest ? XA_CMD_BAD : XA_CMD_PROBE;
     }
     return c;
 }
@@ -539,10 +583,11 @@ xa_cmd_t xa_parse_command(const char *line)
 bool xa_selftest_pass(const xa_selftest_t *t, uint32_t window_ticks)
 {
     uint32_t limit = t->opto ? window_ticks : XA_TICKS_PER_US;
+    uint32_t fall_limit = (!t->opto && t->open_drain) ? 5u * XA_TICKS_PER_US : limit;
     if (t->lost || t->rise.n == 0 || t->fall.n == 0) {
         return false;
     }
-    return t->rise.max <= limit && t->fall.max <= limit;
+    return t->rise.max <= limit && t->fall.max <= fall_limit;
 }
 
 int xa_fmt_selftest(char *buf, size_t n, const xa_selftest_t *t, uint32_t window_ticks)
@@ -555,8 +600,66 @@ int xa_fmt_selftest(char *buf, size_t n, const xa_selftest_t *t, uint32_t window
     } else {
         strcpy(exti, "exti_n=0;");
     }
-    int w = snprintf(buf, n, "SELFTEST;path=%s;n=%lu;lost=%lu;%s%s%sres_ns=10;result=%s\r\n",
-                     t->opto ? "opto" : "direct", (unsigned long)t->n, (unsigned long)t->lost,
+    int w = snprintf(buf, n, "SELFTEST;path=%s;out=%s;n=%lu;lost=%lu;%s%s%sres_ns=10;result=%s\r\n",
+                     t->opto ? "opto" : "direct", t->open_drain ? "od" : "pp",
+                     (unsigned long)t->n, (unsigned long)t->lost,
                      rise, fall, exti, xa_selftest_pass(t, window_ticks) ? "PASS" : "FAIL");
+    return (w < 0 || (size_t)w >= n) ? -1 : w;
+}
+
+/* ---- manual presses --------------------------------------------------------------------- */
+
+bool xa_manual_ref(const uint32_t *caps, unsigned ncaps, bool complete, uint32_t t_after,
+                   uint32_t t_rep, uint32_t quiet_ticks, uint32_t max_ticks, uint32_t *ref)
+{
+    /* a capture counts when after t_after, not after t_rep, and at most max_ticks before it */
+    int last = -1, first_ok = -1;
+    for (unsigned i = 0; i < ncaps; i++) {
+        int32_t age = xa_tdiff(t_rep, caps[i]);
+        if (xa_tdiff(caps[i], t_after) > 0 && age >= 0 && (uint32_t)age <= max_ticks) {
+            if (first_ok < 0) {
+                first_ok = (int)i;
+            }
+            last = (int)i;
+        }
+    }
+    if (last < 0) {
+        return false;
+    }
+    int i = last;
+    while (i > first_ok && (uint32_t)xa_tdiff(caps[i], caps[i - 1]) < quiet_ticks) {
+        i--;
+    }
+    if (i == 0 && !complete) {
+        return false;          /* earlier edges of this burst may have been dropped */
+    }
+    if (i == first_ok && i > 0 && (uint32_t)xa_tdiff(caps[i], caps[i - 1]) < quiet_ticks) {
+        /* the burst continues before the window (t_after or max_ticks): its start is older
+         * than this button change may use */
+        return false;
+    }
+    *ref = caps[i];
+    return true;
+}
+
+/* ---- probe ------------------------------------------------------------------------------ */
+
+xa_probe_verdict_t xa_probe_verdict(const xa_probe_t *p)
+{
+    if (!p->mouse) {
+        return XA_PROBE_NO_MOUSE;
+    }
+    if (p->samples == 0 || p->edges > 0 || (p->high != 0 && p->high != p->samples)) {
+        return XA_PROBE_ACTIVE;
+    }
+    return p->high == p->samples ? XA_PROBE_OK : XA_PROBE_LOW;
+}
+
+int xa_fmt_probe(char *buf, size_t n, const xa_probe_t *p)
+{
+    static const char *const names[] = {"ok", "low", "active", "no_mouse"};
+    int w = snprintf(buf, n, "PROBE;samples=%lu;high=%lu;edges=%lu;weak=%d;verdict=%s\r\n",
+                     (unsigned long)p->samples, (unsigned long)p->high, (unsigned long)p->edges,
+                     p->weak ? 1 : 0, names[xa_probe_verdict(p)]);
     return (w < 0 || (size_t)w >= n) ? -1 : w;
 }

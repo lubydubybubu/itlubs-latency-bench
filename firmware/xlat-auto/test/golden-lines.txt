@@ -3,4 +3,4 @@ release;1;988;988;0;998;1002;1000;128;trial=1;lat_us=987.65;phase_us=na;ref=occa
 press;2;800;1018;217;998;1002;1000;128;trial=2;lat_us=800.44;phase_us=999.99;ref=exti
 miss;trial=2;edge=release;reason=timeout
 SUMMARY;trials=2;press_n=2;press_avg_us=1017.50;press_sd_us=217.06;press_min_us=800.44;press_max_us=1234.56;release_n=1;release_avg_us=987.65;release_sd_us=0.00;release_min_us=987.65;release_max_us=987.65;miss=1;ref_cap=1;ref_exti=1;ref_occal=1;ref_oc=0;frame_us=1000.00;phase_n=2;phase_chi2=6.00;phase_ok=na;warn=none
-SELFTEST;path=direct;n=2;lost=0;rise_n=2;rise_avg_us=0.03;rise_sd_us=0.00;rise_min_us=0.03;rise_max_us=0.03;fall_n=2;fall_avg_us=0.03;fall_sd_us=0.01;fall_min_us=0.02;fall_max_us=0.04;exti_n=0;res_ns=10;result=PASS
+SELFTEST;path=direct;out=pp;n=2;lost=0;rise_n=2;rise_avg_us=0.03;rise_sd_us=0.00;rise_min_us=0.03;rise_max_us=0.03;fall_n=2;fall_avg_us=0.03;fall_sd_us=0.01;fall_min_us=0.02;fall_max_us=0.04;exti_n=0;res_ns=10;result=PASS

@@ -5,7 +5,10 @@
  * SPDX-License-Identifier: GPL-3.0-only
  *
  * Pins (Arduino header of the DISCO board):
- *   D5 = PI0 = TIM5_CH4  trigger output, output compare (push-pull, high = pressed)
+ *   D5 = PI0 = TIM5_CH4  trigger output, output compare. Default direct: open drain straight
+ *                        onto the switch line, low = pressed, released = Hi-Z. CFG
+ *                        out_mode=opto: push-pull into an optocoupler, high = pressed
+ *   D6 = PH6             NC hold for SPDT switches (open drain, nc_d6=1, runs only)
  *   A0 = PA0 = TIM5_CH1  sense input, input capture on both edges (hardware timestamp)
  *   D12 = PB14           legacy XLAT sense input (EXTI), still stamped as a fallback
  *   D11 = PB15           legacy XLAT open-drain trigger, mirrored from the CC4 interrupt
@@ -38,6 +41,11 @@ extern volatile uint32_t xa_report_ts_hr;
 /* xlat task: every change of the decoded button bit, with the report's TIM5 stamp */
 void xa_on_button(uint32_t ts_hr, uint8_t pressed);
 bool xa_active(void);                  /* auto run or self test in progress */
+/* xlat task, a button change while no run is active: measured from the A0 capture of the hand
+ * press (printed and added to the statistics) -> true; false leaves it to the legacy D12 path */
+bool xa_manual_edge(uint32_t ts_hr, uint8_t pressed);
+/* fault handlers: D5, D6, D11 to high impedance, no HAL/RTOS calls */
+void xa_hw_safe_outputs(void);
 
 /* the command task: reads the VCP, handles the auto commands, hands the rest to `legacy`
  * (returns only on reset) */
