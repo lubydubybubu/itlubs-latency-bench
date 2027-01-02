@@ -91,26 +91,25 @@ void xa_config_default(xa_config_t *c)
     c->out_mode = XA_OUT_DIRECT;   /* cannot drive the line high: safe on either wiring */
     c->nc_d6 = 0;
     c->nc_lead_us = 200;
+    c->host_timeout_ms = 3000;
 }
 
 const char *xa_out_name(uint32_t mode)
 {
-    return mode == XA_OUT_OPTO ? "opto" : "direct";
+    (void)mode;
+    return "direct";
 }
 
 xa_pin_plan_t xa_pin_plan(uint32_t mode)
 {
-    xa_pin_plan_t p;
-    if (mode == XA_OUT_OPTO) {
-        p.open_drain = false;
-        p.pressed_pin_high = true;
-        p.idle_hiz = false;        /* driven low: LED off */
-    } else {
-        p.open_drain = true;
-        p.pressed_pin_high = false;
-        p.idle_hiz = true;
-    }
+    (void)mode;                    /* every mode is open drain: there is no push-pull path */
+    xa_pin_plan_t p = {true, false, true};
     return p;
+}
+
+bool xa_host_lost(uint32_t now_ms, uint32_t last_rx_ms, uint32_t timeout_ms)
+{
+    return now_ms - last_rx_ms >= timeout_ms;
 }
 
 uint32_t xa_nc_time(uint32_t t_no_edge, bool press, uint32_t lead_ticks)
@@ -156,6 +155,8 @@ static const cfg_field_t cfg_fields[] = {
     {"sense_d12",  offsetof(xa_config_t, sense_d12),  0,    1},
     {"nc_d6",      offsetof(xa_config_t, nc_d6),      0,    1},
     {"nc_lead_us", offsetof(xa_config_t, nc_lead_us), 20,   1000},
+    /* never off: the longest a lost host can leave the board pressing */
+    {"host_timeout_ms", offsetof(xa_config_t, host_timeout_ms), 1000, 60000},
 };
 
 int xa_config_set(xa_config_t *c, const char *key, const char *value)
@@ -163,9 +164,7 @@ int xa_config_set(xa_config_t *c, const char *key, const char *value)
     if (strcmp(key, "out_mode") == 0) {
         if (strcmp(value, "direct") == 0) {
             c->out_mode = XA_OUT_DIRECT;
-        } else if (strcmp(value, "opto") == 0) {
-            c->out_mode = XA_OUT_OPTO;
-        } else {
+        } else {                       /* "opto" (push-pull) was removed in 1.3.0 */
             return -2;
         }
         return 0;
@@ -231,13 +230,13 @@ int xa_config_apply(xa_config_t *c, const char *args, const char **bad_key)
 
 int xa_fmt_config(char *buf, size_t n, const xa_config_t *c)
 {
-    return snprintf(buf, n, "trials=%lu;hold_us=%lu;gap_us=%lu;jitter_us=%lu;timeout_us=%lu;window_us=%lu;drive_d11=%lu;sense_a0=%lu;sense_d12=%lu;out_mode=%s;nc_d6=%lu;nc_lead_us=%lu",
+    return snprintf(buf, n, "trials=%lu;hold_us=%lu;gap_us=%lu;jitter_us=%lu;timeout_us=%lu;window_us=%lu;drive_d11=%lu;sense_a0=%lu;sense_d12=%lu;out_mode=%s;nc_d6=%lu;nc_lead_us=%lu;host_timeout_ms=%lu",
                     (unsigned long)c->trials, (unsigned long)c->hold_us, (unsigned long)c->gap_us,
                     (unsigned long)c->jitter_us, (unsigned long)c->timeout_us,
                     (unsigned long)c->window_us, (unsigned long)c->drive_d11,
                     (unsigned long)c->sense_a0, (unsigned long)c->sense_d12,
                     xa_out_name(c->out_mode), (unsigned long)c->nc_d6,
-                    (unsigned long)c->nc_lead_us);
+                    (unsigned long)c->nc_lead_us, (unsigned long)c->host_timeout_ms);
 }
 
 uint32_t xa_next_delay_ticks(const xa_config_t *c, xa_rng_t *r, bool press)

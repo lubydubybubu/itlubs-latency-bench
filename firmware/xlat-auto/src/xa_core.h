@@ -55,15 +55,17 @@ typedef struct {
     uint32_t drive_d11;     /* 1: also drive the legacy open-drain D11 trigger (mirror) */
     uint32_t sense_a0;      /* 1: use A0 captures as the reference (0 when A0 is not wired) */
     uint32_t sense_d12;     /* 1: use D12 EXTI stamps as the fallback reference */
-    uint32_t out_mode;      /* D5 drive: XA_OUT_DIRECT (open drain, default) or XA_OUT_OPTO */
+    uint32_t out_mode;      /* D5 drive: always XA_OUT_DIRECT (open drain); no push-pull mode */
     uint32_t nc_d6;         /* 1: D6 holds a lifted NC contact low while released (SPDT) */
     uint32_t nc_lead_us;    /* D6 lets NC go this long before the press, takes it after release */
+    uint32_t host_timeout_ms; /* a run stops when the host sent nothing for this long */
 } xa_config_t;
 
-/* D5 output modes. DIRECT: open drain straight onto the switch signal line, pressed = pulled
- * low, released = high impedance; the pin can never drive the line high. OPTO: push-pull into
- * an optocoupler LED, pressed = high. */
-enum { XA_OUT_DIRECT = 0, XA_OUT_OPTO = 1 };
+/* D5 output mode. DIRECT: open drain, pressed = pulled low, released = high impedance; the pin
+ * can never drive anything high. It is the only mode: an optocoupler is wired low side
+ * (3V3 - 330 ohm - LED - D5) so it needs no push-pull output either. "out_mode=opto" (the
+ * 1.2.0 push-pull drive) is refused. */
+enum { XA_OUT_DIRECT = 0 };
 const char *xa_out_name(uint32_t mode);
 
 /* how the D5 pin is set up for a mode: output type and which pin level means "pressed" */
@@ -77,6 +79,11 @@ xa_pin_plan_t xa_pin_plan(uint32_t mode);
 /* D6 (NC hold) change times around a NO edge at t: break before make, like the real switch.
  * press: NC let go at t - lead; release: NC held again at t + lead */
 uint32_t xa_nc_time(uint32_t t_no_edge, bool press, uint32_t lead_ticks);
+
+/* host watchdog: true when the host sent nothing for timeout_ms (ms counters, wrap safe). A
+ * run (auto or self test) is stopped then, so a board left powered without its PC never keeps
+ * pressing. The page sends STATUS every second while connected. */
+bool xa_host_lost(uint32_t now_ms, uint32_t last_rx_ms, uint32_t timeout_ms);
 
 void xa_config_default(xa_config_t *c);
 /* key=value setter. 0 = ok, -1 = unknown key, -2 = bad or out-of-range value (unchanged) */

@@ -11,7 +11,8 @@
  *   statistics          Welford mean and population SD, chi-square of the phase histogram
  *   HID                 button bit at any bit position, report ID byte
  *   DUT strings         product/manufacturer that repeat the serial
- *   direct drive        default out_mode (open drain, released = Hi-Z), opto/direct switch,
+ *   direct drive        open drain only (released = Hi-Z, no push-pull path, opto refused),
+ *                       host watchdog (silent host stops a run, never disabled),
  *                       D6 NC hold timing (break before make), PROBE verdicts
  *   manual presses      A0 reference of a hand press: bounce bursts, previous change, ring loss
  *   output              per-edge, miss, summary and self-test lines (golden file shared with the
@@ -121,7 +122,7 @@ static void test_config_and_delay(void)
     char b[256];
     xa_config_default(&c);
     xa_fmt_config(b, sizeof(b), &c);
-    CHECK_STR(b, "trials=1010;hold_us=40000;gap_us=60000;jitter_us=20000;timeout_us=200000;window_us=2000;drive_d11=1;sense_a0=1;sense_d12=1;out_mode=direct;nc_d6=0;nc_lead_us=200");
+    CHECK_STR(b, "trials=1010;hold_us=40000;gap_us=60000;jitter_us=20000;timeout_us=200000;window_us=2000;drive_d11=1;sense_a0=1;sense_d12=1;out_mode=direct;nc_d6=0;nc_lead_us=200;host_timeout_ms=3000");
 
     /* delays: [base, base + jitter) in ticks, mean in the middle */
     xa_rng_t r;
@@ -273,17 +274,21 @@ static void test_direct(void)
     CHECK(c.out_mode == XA_OUT_DIRECT);
     xa_pin_plan_t p = xa_pin_plan(c.out_mode);
     CHECK(p.open_drain && !p.pressed_pin_high && p.idle_hiz);
-    p = xa_pin_plan(XA_OUT_OPTO);
-    CHECK(!p.open_drain && p.pressed_pin_high && !p.idle_hiz);
+    /* there is no push-pull plan for any mode value */
+    for (uint32_t m = 0; m < 4; m++) {
+        p = xa_pin_plan(m);
+        CHECK(p.open_drain && !p.pressed_pin_high && p.idle_hiz);
+    }
     /* a zeroed config (static storage before the task starts) is the direct mode too */
     xa_config_t z;
     memset(&z, 0, sizeof(z));
     CHECK(xa_pin_plan(z.out_mode).open_drain);
     CHECK(XA_OUT_DIRECT == 0);
 
-    CHECK(xa_config_set(&c, "out_mode", "opto") == 0 && c.out_mode == XA_OUT_OPTO);
-    CHECK(strcmp(xa_out_name(c.out_mode), "opto") == 0);
-    CHECK(xa_config_set(&c, "out_mode", "1") == -2 && c.out_mode == XA_OUT_OPTO);
+    /* the 1.2.0 push-pull opto drive is gone: refused, nothing changes */
+    CHECK(xa_config_set(&c, "out_mode", "opto") == -2 && c.out_mode == XA_OUT_DIRECT);
+    CHECK(strcmp(xa_out_name(c.out_mode), "direct") == 0);
+    CHECK(xa_config_set(&c, "out_mode", "1") == -2 && c.out_mode == XA_OUT_DIRECT);
     CHECK(xa_config_set(&c, "out_mode", "") == -2);
     CHECK(xa_config_set(&c, "out_mode", "direct") == 0 && c.out_mode == XA_OUT_DIRECT);
     CHECK(xa_config_set(&c, "nc_d6", "1") == 0 && c.nc_d6 == 1);
@@ -292,9 +297,35 @@ static void test_direct(void)
     CHECK(xa_config_set(&c, "nc_lead_us", "500") == 0 && c.nc_lead_us == 500);
     const char *bad;
     xa_config_t before = c;
-    CHECK(xa_config_apply(&c, "out_mode=opto nc_d6=7", &bad) == -2);       /* all or nothing */
-    CHECK(memcmp(&c, &before, sizeof(c)) == 0 && strncmp(bad, "nc_d6", 5) == 0);
-    CHECK(xa_config_apply(&c, "out_mode=opto nc_d6=0", &bad) == 0 && c.out_mode == XA_OUT_OPTO && !c.nc_d6);
+    CHECK(xa_config_apply(&c, "nc_d6=0 out_mode=opto", &bad) == -2);       /* all or nothing */
+    CHECK(memcmp(&c, &before, sizeof(c)) == 0 && strncmp(bad, "out_mode", 8) == 0);
+    CHECK(xa_config_apply(&c, "out_mode=opto confirm=1", &bad) != 0 && c.out_mode == XA_OUT_DIRECT);
+    CHECK(xa_config_apply(&c, "out_mode=direct nc_d6=0", &bad) == 0 && c.out_mode == XA_OUT_DIRECT && !c.nc_d6);
+
+    /* host watchdog: 3 s default, 1-60 s, cannot be turned off */
+    xa_config_t d;
+    xa_config_default(&d);
+    CHECK(d.host_timeout_ms == 3000);
+    CHECK(xa_config_set(&d, "host_timeout_ms", "0") == -2 && d.host_timeout_ms == 3000);
+    CHECK(xa_config_set(&d, "host_timeout_ms", "999") == -2);
+    CHECK(xa_config_set(&d, "host_timeout_ms", "60001") == -2);
+    CHECK(xa_config_set(&d, "host_timeout_ms", "60000") == 0 && d.host_timeout_ms == 60000);
+    CHECK(xa_config_apply(&d, "host_timeout_ms=1000", &bad) == 0 && d.host_timeout_ms == 1000);
+    CHECK(!xa_host_lost(1000, 0, 3000));
+    CHECK(!xa_host_lost(2999, 0, 3000));
+    CHECK(xa_host_lost(3000, 0, 3000));
+    CHECK(xa_host_lost(100000, 5000, 3000));
+    /* across the 32-bit ms wrap (49.7 days) */
+    CHECK(!xa_host_lost(500u, 0xFFFFFFFFu - 1000u, 3000));
+    CHECK(xa_host_lost(2500u, 0xFFFFFFFFu - 1000u, 3000));
+    /* the page's 1 s STATUS keeps it alive */
+    uint32_t last = 0;
+    bool lost = false;
+    for (uint32_t t = 0; t < 600000; t += 10) {
+        if (t % 1000 == 0) last = t;
+        lost |= xa_host_lost(t, last, 3000);
+    }
+    CHECK(!lost);
 
     /* NC hold: let go before the NO press, taken again after the NO release (incl. the wrap) */
     uint32_t lead = xa_us_to_ticks(200), t = 1000000;

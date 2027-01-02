@@ -50,6 +50,12 @@ static volatile uint8_t nc_pending_hold;       /* CC3 interrupt: 1 = hold NC low
 
 static volatile bool engine_active, nc_missed;
 
+/* host watchdog: every byte from the host counts (the page sends STATUS every second) */
+static volatile uint32_t host_rx_ms;
+
+static uint32_t now_ms(void) { return (uint32_t)xTaskGetTickCount(); }  /* 1 kHz tick */
+
+
 static inline void ring_push(ring_t *r, uint32_t t)
 {
     uint32_t h = r->head;
@@ -97,16 +103,15 @@ static inline void pin_hiz(GPIO_TypeDef *port, uint32_t mask)
 }
 
 /*
- * D5 for an output mode, in an order that never drives the line: the pin goes to input first,
- * the compare output is forced to "released" with the mode's polarity, the output type is set,
- * and only then is the pin handed to TIM5_CH4. (HAL_GPIO_Init writes MODER before OTYPER,
- * which would let an open-drain pin push high for a moment.)
- * direct: open drain, CC4P = 1 (reference high = pin low = pressed), released = Hi-Z.
- * opto:   push-pull, CC4P = 0 (reference high = pin high = LED on), released = low.
+ * D5 set up in an order that never drives the line: the pin goes to input first, the compare
+ * output is forced to "released" with CC4P = 1 (reference high = pin low = pressed), the pin is
+ * made open drain, and only then is it handed to TIM5_CH4. (HAL_GPIO_Init writes MODER before
+ * OTYPER, which would let the pin push high for a moment.) There is no push-pull mode: an
+ * optocoupler LED is wired low side (3V3 - 330 ohm - LED - D5).
  */
 static void d5_setup(uint32_t mode)
 {
-    xa_pin_plan_t p = xa_pin_plan(mode);
+    xa_pin_plan_t p = xa_pin_plan(mode);    /* always open drain, pressed = low */
     GPIO_TypeDef *g = ARDUINO_D5_GPIO_Port;
     unsigned n = pin_no(ARDUINO_D5_Pin);
     pin_hiz(g, ARDUINO_D5_Pin);
@@ -410,7 +415,7 @@ static void poll_fields(xa_poll_t *p)
 static void finish(const char *why)
 {
     taskENTER_CRITICAL();
-    oc4_mode(OCM_FORCE_LOW);                   /* released: Hi-Z (direct) or low (opto) */
+    oc4_mode(OCM_FORCE_LOW);                   /* released: Hi-Z */
     if (nc_running) {
         nc_end();
         nc_running = false;
@@ -456,10 +461,6 @@ static void start_auto(uint32_t n)
         err("busy");
         return;
     }
-    if (cfg.nc_d6 && cfg.out_mode != XA_OUT_DIRECT) {
-        err("nc_requires_direct");
-        return;
-    }
     if (!xlat_initialized || !xlat_get_button_location()->found) {
         err("no_mouse");   /* no HID mouse enumerated, or no button in its report */
         return;
@@ -469,6 +470,8 @@ static void start_auto(uint32_t n)
         return;
     }
     memset(&eng, 0, sizeof(eng));
+    d5_setup(cfg.out_mode);                     /* back from input mode after a host loss */
+    host_rx_ms = now_ms();
     xa_hist_reset(&eng.sum.phase);
     xa_stats_reset(&eng.sum.press);
     xa_stats_reset(&eng.sum.release);
@@ -498,6 +501,7 @@ static void start_selftest(bool opto, uint32_t n)
         return;
     }
     memset(&eng, 0, sizeof(eng));
+    d5_setup(cfg.out_mode);                     /* back from input mode after a host loss */
     eng.selftest = true;
     eng.opto = opto;
     eng.self.opto = opto;
@@ -712,6 +716,15 @@ static void engine_poll(void)
     if (eng.st == ST_IDLE) {
         return;
     }
+    /* auto runs only: a self test is bounded (at most 2 x 10000 edges) and runs on the D5-A0
+     * jumper with the mouse disconnected */
+    if (!eng.selftest && xa_host_lost(now_ms(), host_rx_ms, cfg.host_timeout_ms)) {
+        /* the PC is gone (page closed, cable pulled, sleep): stop pressing at once and leave
+         * D5 fully undriven (input mode) until the next run sets it up again */
+        finish("host_lost");
+        pin_hiz(ARDUINO_D5_GPIO_Port, ARDUINO_D5_Pin);
+        return;
+    }
     if (eng.selftest) {
         engine_selftest();
     } else {
@@ -882,16 +895,11 @@ static void handle(const char *cmdline, void (*legacy)(const char *line))
                 err("busy");
                 break;
             }
-            {
-                uint32_t mode_before = cfg.out_mode;
-                if (xa_config_apply(&cfg, c.args, &bad) != 0) {
-                    snprintf(line, sizeof(line), "ERR;cfg;at=%.24s\r\n", bad ? bad : "");
-                    say(line);
-                    break;
-                }
-                if (cfg.out_mode != mode_before) {
-                    d5_setup(cfg.out_mode);    /* idle here: the pin passes through Hi-Z */
-                }
+            if (xa_config_apply(&cfg, c.args, &bad) != 0) {
+                /* out_mode=opto (push-pull) is refused here: ERR;cfg;at=out_mode=opto */
+                snprintf(line, sizeof(line), "ERR;cfg;at=%.24s\r\n", bad ? bad : "");
+                say(line);
+                break;
             }
             /* fall through: print the configuration */
         case XA_CMD_AUTO: {
@@ -929,6 +937,7 @@ static void rx_poll(void)
             return;
         }
         char ch = (char)(u->RDR & 0xFFu);
+        host_rx_ms = now_ms();
         if (ch == '\r' || ch == '\n') {
             if (rx_len > 0 && cmd_head - cmd_tail < CMD_Q) {
                 memcpy(cmd_q[cmd_head % CMD_Q], rx_buf, rx_len);

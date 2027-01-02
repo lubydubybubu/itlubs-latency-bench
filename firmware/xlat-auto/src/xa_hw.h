@@ -5,9 +5,10 @@
  * SPDX-License-Identifier: GPL-3.0-only
  *
  * Pins (Arduino header of the DISCO board):
- *   D5 = PI0 = TIM5_CH4  trigger output, output compare. Default direct: open drain straight
- *                        onto the switch line, low = pressed, released = Hi-Z. CFG
- *                        out_mode=opto: push-pull into an optocoupler, high = pressed
+ *   D5 = PI0 = TIM5_CH4  trigger output, output compare, always open drain: straight onto the
+ *                        switch line or pulling a low-side optocoupler LED; low = pressed,
+ *                        released = Hi-Z. There is no push-pull mode. A run stops when the
+ *                        host is silent for host_timeout_ms (default 3 s).
  *   D6 = PH6             NC hold for SPDT switches (open drain, nc_d6=1, runs only)
  *   A0 = PA0 = TIM5_CH1  sense input, input capture on both edges (hardware timestamp)
  *   D12 = PB14           legacy XLAT sense input (EXTI), still stamped as a fallback
