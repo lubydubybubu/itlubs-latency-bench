@@ -842,7 +842,15 @@ index 87b89cc..2bf1b53 100644
  
  
  /* Private function prototypes -----------------------------------------------*/
-@@ -54,6 +55,7 @@ void NMI_Handler(void)
+@@ -45,6 +46,7 @@
+ void NMI_Handler(void)
+ {
++    xa_hw_safe_outputs();
+     while (1)
+     {
+     }
+ }
+@@ -54,6 +56,7 @@ void NMI_Handler(void)
    */
  void HardFault_Handler(void)
  {

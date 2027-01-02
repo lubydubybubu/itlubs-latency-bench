@@ -45,11 +45,10 @@ static volatile uint8_t urb_armed[URB_CH];
 volatile uint32_t xa_report_ts_hr;
 
 static volatile uint8_t d11_press_pending;     /* CC4 interrupt: level to mirror on D11 */
-static volatile uint32_t cc4_hits;             /* compare matches seen by the interrupt */
 static volatile uint8_t d11_mirror;
 static volatile uint8_t nc_pending_hold;       /* CC3 interrupt: 1 = hold NC low, 0 = let go */
 
-static volatile bool engine_active;
+static volatile bool engine_active, nc_missed;
 
 static inline void ring_push(ring_t *r, uint32_t t)
 {
@@ -183,7 +182,7 @@ static void a0_init(uint32_t pull)
 }
 
 static void a0_pull(bool up) { a0_init(up ? GPIO_PULLUP : GPIO_NOPULL); }
-static void a0_pull_down(void) { a0_init(GPIO_PULLDOWN); }
+
 
 void xa_hw_init(void)
 {
@@ -236,10 +235,19 @@ void xa_tim5_irq(void)
         TIM5->SR = ~TIM_SR_CC3IF;
         TIM5->DIER &= ~TIM_DIER_CC3IE;                  /* one shot per edge */
         nc_hold(nc_pending_hold != 0);
+        if (!nc_pending_hold) {
+            /* Only arm NO after NC actually opened, even if interrupts were masked. */
+            __DSB();
+            if (xa_tdiff(TIM5->CCR4, TIM5->CNT) > 0) {
+                oc4_mode(OCM_HIGH_ON_CC);
+                if (xa_tdiff(TIM5->CCR4, TIM5->CNT) <= 0) nc_missed = true;
+            } else {
+                nc_missed = true;
+            }
+        }
     }
     if ((sr & TIM_SR_CC4IF) && (TIM5->DIER & TIM_DIER_CC4IE)) {
         TIM5->SR = ~TIM_SR_CC4IF;
-        cc4_hits++;
         if (d11_mirror) {
             /* XLAT's legacy trigger on D11: open drain, level set by TRIGGER_LEVEL */
             bool high = xlat_auto_trigger_level_is_high();
@@ -364,31 +372,32 @@ static void schedule(bool press, uint32_t delay)
     eng.exti0 = exti_ring.head;
     eng.btn0 = btn_head;
     d11_press_pending = press ? 1u : 0u;
-    TIM5->SR = ~TIM_SR_CC4IF;
-    uint32_t hits = cc4_hits;
-    TIM5->CCR4 = t;
-    oc4_mode(press ? OCM_HIGH_ON_CC : OCM_LOW_ON_CC);
-    bool fired = (TIM5->SR & TIM_SR_CC4IF) || cc4_hits != hits;
-    if (nc_running) {
-        /* a hold still pending from the last release happens now (the release edge is past) */
-        if (TIM5->DIER & TIM_DIER_CC3IE) {
-            TIM5->DIER &= ~TIM_DIER_CC3IE;
-            nc_hold(nc_pending_hold != 0);
-        }
-        nc_pending_hold = press ? 0u : 1u;
-        TIM5->SR = ~TIM_SR_CC3IF;
-        TIM5->CCR3 = xa_nc_time(t, press, xa_us_to_ticks(cfg.nc_lead_us));
-        TIM5->DIER |= TIM_DIER_CC3IE;
+    taskENTER_CRITICAL();
+    if (nc_running && (TIM5->DIER & TIM_DIER_CC3IE)) {
+        /* A pending NC close cannot be brought forward to satisfy a short gap. */
+        TIM5->DIER &= ~TIM_DIER_CC3IE;
+        nc_missed = true;
     }
-    if (xa_tdiff(t, TIM5->CNT) <= 0 && !fired) {
-        /* cannot happen with a 2 ms lead unless the task stalled: make the edge now */
-        if (nc_running && press) {
-            TIM5->DIER &= ~TIM_DIER_CC3IE;
-            nc_hold(false);                             /* break before make */
+    TIM5->CCR4 = t;
+    TIM5->SR = ~TIM_SR_CC4IF;
+    if (nc_running && press) {
+        oc4_mode(OCM_FORCE_LOW);  /* CC3 will arm NO */
+    } else {
+        oc4_mode(press ? OCM_HIGH_ON_CC : OCM_LOW_ON_CC);
+    }
+    if (nc_running) {
+        nc_pending_hold = press ? 0u : 1u;
+        TIM5->CCR3 = xa_nc_time(t, press, xa_us_to_ticks(cfg.nc_lead_us));
+        TIM5->SR = ~TIM_SR_CC3IF;
+        if (xa_tdiff(TIM5->CCR3, TIM5->CNT) <= 0 || xa_tdiff(t, TIM5->CNT) <= 0) {
+            nc_missed = true;
         }
+        if (!nc_missed) TIM5->DIER |= TIM_DIER_CC3IE;
+    } else if (xa_tdiff(t, TIM5->CNT) <= 0) {
         oc4_mode(press ? OCM_FORCE_HIGH : OCM_FORCE_LOW);
         t = TIM5->CNT;
     }
+    taskEXIT_CRITICAL();
     eng.t_oc = t;
     eng.t_prev = t;
 }
@@ -400,12 +409,14 @@ static void poll_fields(xa_poll_t *p)
 
 static void finish(const char *why)
 {
+    taskENTER_CRITICAL();
     oc4_mode(OCM_FORCE_LOW);                   /* released: Hi-Z (direct) or low (opto) */
     if (nc_running) {
         nc_end();
         nc_running = false;
     }
     d11_mirror = 0;
+    taskEXIT_CRITICAL();
     xlat_auto_trigger_turn_off_action();
     TIM5->DIER &= ~TIM_DIER_CC4IE;
     if (eng.selftest) {
@@ -445,6 +456,10 @@ static void start_auto(uint32_t n)
         err("busy");
         return;
     }
+    if (cfg.nc_d6 && cfg.out_mode != XA_OUT_DIRECT) {
+        err("nc_requires_direct");
+        return;
+    }
     if (!xlat_initialized || !xlat_get_button_location()->found) {
         err("no_mouse");   /* no HID mouse enumerated, or no button in its report */
         return;
@@ -462,6 +477,7 @@ static void start_auto(uint32_t n)
     eng.trial = 1;
     eng.t_prev = TIM5->CNT;
     d11_mirror = cfg.drive_d11 ? 1u : 0u;
+    nc_missed = false;
     if (cfg.nc_d6) {
         nc_begin();                            /* NC held (released state) before any press */
         nc_running = true;
@@ -562,6 +578,10 @@ static void advance(bool pressed_now)
 static void engine_auto(void)
 {
     uint32_t now = TIM5->CNT;
+    if (nc_missed) {
+        finish("nc_timing");
+        return;
+    }
     if (eng.st == ST_WAIT_RELEASED) {
         if (!btn_state) {
             eng.measure = true;
@@ -578,6 +598,11 @@ static void engine_auto(void)
 
     if (xa_tdiff(now, eng.t_oc) < 0) {
         return;                                 /* edge not made yet */
+    }
+    /* Even a very fast HID release must wait for the delayed NC close. */
+    if (nc_running && (TIM5->DIER & TIM_DIER_CC3IE)) {
+        if (eng.press || xa_tdiff(now, eng.deadline) >= 0) finish("nc_timing");
+        return;
     }
     if (!eng.measure) {
         advance(false);
@@ -779,7 +804,7 @@ static void probe(void)
         err("busy");
         return;
     }
-    oc4_mode(OCM_FORCE_LOW);                   /* released: nothing is pulled */
+
     xa_probe_t pr = {0};
     pr.mouse = xlat_initialized && xlat_get_button_location()->found;
     uint32_t head0 = cap_ring.head, over0 = cap_overrun;
@@ -790,15 +815,6 @@ static void probe(void)
         osDelay(1);
     }
     pr.edges = (cap_ring.head - head0) + (cap_overrun - over0);
-    /* a high line that a 40 kohm pull-down pulls under the threshold is held only weakly (an
-     * MCU's internal pull-up) or not at all (A0 not connected) */
-    if (pr.high == pr.samples) {
-        a0_pull_down();
-        osDelay(2);
-        pr.weak = !a0_high();
-        a0_pull(false);
-        osDelay(1);
-    }
     if (xa_fmt_probe(line, sizeof(line), &pr) > 0) {
         say(line);
     }

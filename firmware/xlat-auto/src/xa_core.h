@@ -257,7 +257,7 @@ typedef struct {
     uint32_t high;           /* of them high */
     uint32_t edges;          /* A0 captures during the probe */
     bool mouse;              /* a HID mouse is enumerated */
-    bool weak;               /* the high level gave way to a 40 kohm pull-down */
+    bool weak;               /* reserved for compatibility, passive PROBE leaves false */
 } xa_probe_t;
 
 typedef enum {
