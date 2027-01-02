@@ -20,7 +20,7 @@
 
 /* ---- shared with interrupts --------------------------------------------------------------- */
 
-#define RING 16u                               /* power of two */
+#define RING 64u                               /* power of two; a bouncing hand press fits */
 typedef struct { volatile uint32_t t[RING]; volatile uint32_t head; } ring_t;
 
 static ring_t cap_ring;                        /* A0 captures (TIM5_CH1) */
@@ -31,6 +31,8 @@ static volatile uint32_t btn_t[RING];
 static volatile uint8_t btn_v[RING];
 static volatile uint32_t btn_head;
 static volatile uint8_t btn_state;             /* last decoded button bit (0 until a report) */
+static volatile uint32_t btn_last_hr, btn_prev_hr; /* report stamps of the last two changes */
+static volatile uint32_t btn_changes;
 
 static volatile uint32_t sof_last;             /* TIM5 at the last SOF interrupt */
 static volatile uint32_t sof_win_start, sof_win_n;
@@ -43,10 +45,16 @@ static volatile uint8_t urb_armed[URB_CH];
 volatile uint32_t xa_report_ts_hr;
 
 static volatile uint8_t d11_press_pending;     /* CC4 interrupt: level to mirror on D11 */
-static volatile uint32_t cc4_hits;             /* compare matches seen by the interrupt */
 static volatile uint8_t d11_mirror;
+static volatile uint8_t nc_pending_hold;       /* CC3 interrupt: 1 = hold NC low, 0 = let go */
 
-static volatile bool engine_active;
+static volatile bool engine_active, nc_missed;
+
+/* host watchdog: every byte from the host counts (the page sends STATUS every second) */
+static volatile uint32_t host_rx_ms;
+
+static uint32_t now_ms(void) { return (uint32_t)xTaskGetTickCount(); }  /* 1 kHz tick */
+
 
 static inline void ring_push(ring_t *r, uint32_t t)
 {
@@ -85,16 +93,101 @@ static void oc4_mode(uint32_t mode)
     TIM5->CCMR2 = (TIM5->CCMR2 & ~(TIM_CCMR2_OC4M | TIM_CCMR2_CC4S)) | mode;
 }
 
-static void a0_pull(bool up)
+static inline unsigned pin_no(uint32_t mask) { return (unsigned)__builtin_ctz(mask); }
+
+/* input mode = high impedance: the pin drives nothing (also the reset state) */
+static inline void pin_hiz(GPIO_TypeDef *port, uint32_t mask)
+{
+    unsigned n = pin_no(mask);
+    port->MODER &= ~(3u << (2u * n));
+}
+
+/*
+ * D5 set up in an order that never drives the line: the pin goes to input first, the compare
+ * output is forced to "released" with CC4P = 1 (reference high = pin low = pressed), the pin is
+ * made open drain, and only then is it handed to TIM5_CH4. (HAL_GPIO_Init writes MODER before
+ * OTYPER, which would let the pin push high for a moment.) There is no push-pull mode: an
+ * optocoupler LED is wired low side (3V3 - 330 ohm - LED - D5).
+ */
+static void d5_setup(uint32_t mode)
+{
+    xa_pin_plan_t p = xa_pin_plan(mode);    /* always open drain, pressed = low */
+    GPIO_TypeDef *g = ARDUINO_D5_GPIO_Port;
+    unsigned n = pin_no(ARDUINO_D5_Pin);
+    pin_hiz(g, ARDUINO_D5_Pin);
+    oc4_mode(OCM_FORCE_LOW);
+    if (p.pressed_pin_high) {
+        TIM5->CCER &= ~TIM_CCER_CC4P;
+    } else {
+        TIM5->CCER |= TIM_CCER_CC4P;
+    }
+    if (p.open_drain) {
+        g->OTYPER |= 1u << n;
+    } else {
+        g->OTYPER &= ~(1u << n);
+    }
+    g->PUPDR &= ~(3u << (2u * n));                               /* no pull either way */
+    g->OSPEEDR = (g->OSPEEDR & ~(3u << (2u * n))) | (2u << (2u * n));
+    volatile uint32_t *afr = &g->AFR[n >> 3];
+    *afr = (*afr & ~(0xFu << (4u * (n & 7u)))) | ((uint32_t)GPIO_AF2_TIM5 << (4u * (n & 7u)));
+    g->MODER = (g->MODER & ~(3u << (2u * n))) | (2u << (2u * n));  /* alternate function */
+}
+
+/* D6 = NC hold for SPDT switches (open drain, software timed by the TIM5 CC3 interrupt) */
+static inline void nc_hold(bool hold)
+{
+    ARDUINO_D6_GPIO_Port->BSRR = hold ? ((uint32_t)ARDUINO_D6_Pin << 16) : ARDUINO_D6_Pin;
+}
+
+static void nc_begin(void)
+{
+    GPIO_TypeDef *g = ARDUINO_D6_GPIO_Port;
+    unsigned n = pin_no(ARDUINO_D6_Pin);
+    g->MODER &= ~(3u << (2u * n));
+    g->OTYPER |= 1u << n;                                         /* open drain before output */
+    g->PUPDR &= ~(3u << (2u * n));
+    nc_hold(true);                                                /* released: NC closed */
+    g->MODER |= 1u << (2u * n);
+}
+
+static void nc_end(void)
+{
+    TIM5->DIER &= ~TIM_DIER_CC3IE;
+    pin_hiz(ARDUINO_D6_GPIO_Port, ARDUINO_D6_Pin);
+}
+
+/* any fault path: every pin that can touch the mouse goes high impedance (no HAL, no RTOS) */
+void xa_hw_safe_outputs(void)
+{
+    pin_hiz(ARDUINO_D5_GPIO_Port, ARDUINO_D5_Pin);
+    pin_hiz(ARDUINO_D6_GPIO_Port, ARDUINO_D6_Pin);
+    pin_hiz(ARDUINO_D11_GPIO_Port, ARDUINO_D11_Pin);
+}
+
+/* a FreeRTOS stack overflow stops the board with the outputs released */
+void vApplicationStackOverflowHook(TaskHandle_t task, char *name)
+{
+    (void)task;
+    (void)name;
+    xa_hw_safe_outputs();
+    taskDISABLE_INTERRUPTS();
+    for (;;) {
+    }
+}
+
+static void a0_init(uint32_t pull)
 {
     GPIO_InitTypeDef g = {0};
     g.Pin = ARDUINO_A0_Pin;
-    g.Mode = GPIO_MODE_AF_PP;
-    g.Pull = up ? GPIO_PULLUP : GPIO_NOPULL;
+    g.Mode = GPIO_MODE_AF_PP;                  /* TIM5_CH1 is an input: the pin never drives */
+    g.Pull = pull;
     g.Speed = GPIO_SPEED_FREQ_LOW;
     g.Alternate = GPIO_AF2_TIM5;
     HAL_GPIO_Init(ARDUINO_A0_GPIO_Port, &g);
 }
+
+static void a0_pull(bool up) { a0_init(up ? GPIO_PULLUP : GPIO_NOPULL); }
+
 
 void xa_hw_init(void)
 {
@@ -107,23 +200,23 @@ void xa_hw_init(void)
     TIM5->ARR = 0xFFFFFFFFu;
     /* CH1: input capture from TI1 on both edges, digital filter N=8 at f_CK_INT (80 ns) */
     TIM5->CCMR1 = (1u << TIM_CCMR1_CC1S_Pos) | (3u << TIM_CCMR1_IC1F_Pos);
-    /* CH4: output compare, held low until an edge is scheduled */
+    /* CH4: output compare, reference held low (released) until an edge is scheduled; CC4P = 1
+     * for the default direct mode, so the open-drain pin stays high impedance. CH3: compare
+     * only (no pin), times the NC hold on D6 */
     TIM5->CCMR2 = OCM_FORCE_LOW;
-    TIM5->CCER = TIM_CCER_CC1E | TIM_CCER_CC1P | TIM_CCER_CC1NP | TIM_CCER_CC4E;
+    TIM5->CCER = TIM_CCER_CC1E | TIM_CCER_CC1P | TIM_CCER_CC1NP | TIM_CCER_CC4E | TIM_CCER_CC4P;
     TIM5->EGR = TIM_EGR_UG;
     TIM5->SR = 0;
     TIM5->DIER = TIM_DIER_CC1IE;
     DBGMCU->APB1FZ |= DBGMCU_APB1_FZ_DBG_TIM5_STOP;
     TIM5->CR1 = TIM_CR1_CEN;
 
-    /* D5 (PI0) was a debug output in XLAT: now the TIM5_CH4 trigger output */
-    GPIO_InitTypeDef g = {0};
-    g.Pin = ARDUINO_D5_Pin;
-    g.Mode = GPIO_MODE_AF_PP;
-    g.Pull = GPIO_NOPULL;
-    g.Speed = GPIO_SPEED_FREQ_HIGH;
-    g.Alternate = GPIO_AF2_TIM5;
-    HAL_GPIO_Init(ARDUINO_D5_GPIO_Port, &g);
+    /* D5 (PI0) was a debug output in XLAT: now the TIM5_CH4 trigger output. It stays an input
+     * from reset through MX_GPIO_Init (patched) and comes up open drain, released = Hi-Z */
+    d5_setup(XA_OUT_DIRECT);
+    /* D6 (PH6): NC hold, high impedance until a run with nc_d6=1 */
+    __HAL_RCC_GPIOH_CLK_ENABLE();
+    pin_hiz(ARDUINO_D6_GPIO_Port, ARDUINO_D6_Pin);
     /* A0 (PA0): TIM5_CH1 sense input, no pull (the mouse's own pull-up sets the level) */
     a0_pull(false);
 
@@ -143,9 +236,23 @@ void xa_tim5_irq(void)
             TIM5->SR = ~TIM_SR_CC1OF;
         }
     }
+    if ((sr & TIM_SR_CC3IF) && (TIM5->DIER & TIM_DIER_CC3IE)) {
+        TIM5->SR = ~TIM_SR_CC3IF;
+        TIM5->DIER &= ~TIM_DIER_CC3IE;                  /* one shot per edge */
+        nc_hold(nc_pending_hold != 0);
+        if (!nc_pending_hold) {
+            /* Only arm NO after NC actually opened, even if interrupts were masked. */
+            __DSB();
+            if (xa_tdiff(TIM5->CCR4, TIM5->CNT) > 0) {
+                oc4_mode(OCM_HIGH_ON_CC);
+                if (xa_tdiff(TIM5->CCR4, TIM5->CNT) <= 0) nc_missed = true;
+            } else {
+                nc_missed = true;
+            }
+        }
+    }
     if ((sr & TIM_SR_CC4IF) && (TIM5->DIER & TIM_DIER_CC4IE)) {
         TIM5->SR = ~TIM_SR_CC4IF;
-        cc4_hits++;
         if (d11_mirror) {
             /* XLAT's legacy trigger on D11: open drain, level set by TRIGGER_LEVEL */
             bool high = xlat_auto_trigger_level_is_high();
@@ -207,6 +314,9 @@ void xa_on_button(uint32_t ts_hr, uint8_t pressed)
     btn_v[h & (RING - 1u)] = pressed ? 1u : 0u;
     btn_head = h + 1u;
     btn_state = pressed ? 1u : 0u;
+    btn_prev_hr = btn_last_hr;
+    btn_last_hr = ts_hr;
+    btn_changes++;
     taskEXIT_CRITICAL();
 }
 
@@ -234,6 +344,8 @@ static struct {
 } eng;
 
 static xa_config_t cfg;
+static bool nc_running;                            /* D6 driven in this run */
+static uint32_t caps_buf[RING], extis_buf[RING];   /* task-side copies (not on the stack) */
 static xa_rng_t rng;
 static int32_t cal_press = -1, cal_release = -1;   /* opto delay, ticks; -1 = none */
 static char line[640];
@@ -265,16 +377,32 @@ static void schedule(bool press, uint32_t delay)
     eng.exti0 = exti_ring.head;
     eng.btn0 = btn_head;
     d11_press_pending = press ? 1u : 0u;
-    TIM5->SR = ~TIM_SR_CC4IF;
-    uint32_t hits = cc4_hits;
+    taskENTER_CRITICAL();
+    if (nc_running && (TIM5->DIER & TIM_DIER_CC3IE)) {
+        /* A pending NC close cannot be brought forward to satisfy a short gap. */
+        TIM5->DIER &= ~TIM_DIER_CC3IE;
+        nc_missed = true;
+    }
     TIM5->CCR4 = t;
-    oc4_mode(press ? OCM_HIGH_ON_CC : OCM_LOW_ON_CC);
-    bool fired = (TIM5->SR & TIM_SR_CC4IF) || cc4_hits != hits;
-    if (xa_tdiff(t, TIM5->CNT) <= 0 && !fired) {
-        /* cannot happen with a 2 ms lead unless the task stalled: make the edge now */
+    TIM5->SR = ~TIM_SR_CC4IF;
+    if (nc_running && press) {
+        oc4_mode(OCM_FORCE_LOW);  /* CC3 will arm NO */
+    } else {
+        oc4_mode(press ? OCM_HIGH_ON_CC : OCM_LOW_ON_CC);
+    }
+    if (nc_running) {
+        nc_pending_hold = press ? 0u : 1u;
+        TIM5->CCR3 = xa_nc_time(t, press, xa_us_to_ticks(cfg.nc_lead_us));
+        TIM5->SR = ~TIM_SR_CC3IF;
+        if (xa_tdiff(TIM5->CCR3, TIM5->CNT) <= 0 || xa_tdiff(t, TIM5->CNT) <= 0) {
+            nc_missed = true;
+        }
+        if (!nc_missed) TIM5->DIER |= TIM_DIER_CC3IE;
+    } else if (xa_tdiff(t, TIM5->CNT) <= 0) {
         oc4_mode(press ? OCM_FORCE_HIGH : OCM_FORCE_LOW);
         t = TIM5->CNT;
     }
+    taskEXIT_CRITICAL();
     eng.t_oc = t;
     eng.t_prev = t;
 }
@@ -286,8 +414,14 @@ static void poll_fields(xa_poll_t *p)
 
 static void finish(const char *why)
 {
-    oc4_mode(OCM_FORCE_LOW);
+    taskENTER_CRITICAL();
+    oc4_mode(OCM_FORCE_LOW);                   /* released: Hi-Z */
+    if (nc_running) {
+        nc_end();
+        nc_running = false;
+    }
     d11_mirror = 0;
+    taskEXIT_CRITICAL();
     xlat_auto_trigger_turn_off_action();
     TIM5->DIER &= ~TIM_DIER_CC4IE;
     if (eng.selftest) {
@@ -336,6 +470,8 @@ static void start_auto(uint32_t n)
         return;
     }
     memset(&eng, 0, sizeof(eng));
+    d5_setup(cfg.out_mode);                     /* back from input mode after a host loss */
+    host_rx_ms = now_ms();
     xa_hist_reset(&eng.sum.phase);
     xa_stats_reset(&eng.sum.press);
     xa_stats_reset(&eng.sum.release);
@@ -344,6 +480,11 @@ static void start_auto(uint32_t n)
     eng.trial = 1;
     eng.t_prev = TIM5->CNT;
     d11_mirror = cfg.drive_d11 ? 1u : 0u;
+    nc_missed = false;
+    if (cfg.nc_d6) {
+        nc_begin();                            /* NC held (released state) before any press */
+        nc_running = true;
+    }
     TIM5->SR = ~TIM_SR_CC4IF;
     TIM5->DIER |= TIM_DIER_CC4IE;
     engine_active = true;
@@ -360,9 +501,11 @@ static void start_selftest(bool opto, uint32_t n)
         return;
     }
     memset(&eng, 0, sizeof(eng));
+    d5_setup(cfg.out_mode);                     /* back from input mode after a host loss */
     eng.selftest = true;
     eng.opto = opto;
     eng.self.opto = opto;
+    eng.self.open_drain = xa_pin_plan(cfg.out_mode).open_drain;
     eng.self.n = n ? n : 200u;
     xa_stats_reset(&eng.self.rise);
     xa_stats_reset(&eng.self.fall);
@@ -439,6 +582,10 @@ static void advance(bool pressed_now)
 static void engine_auto(void)
 {
     uint32_t now = TIM5->CNT;
+    if (nc_missed) {
+        finish("nc_timing");
+        return;
+    }
     if (eng.st == ST_WAIT_RELEASED) {
         if (!btn_state) {
             eng.measure = true;
@@ -455,6 +602,11 @@ static void engine_auto(void)
 
     if (xa_tdiff(now, eng.t_oc) < 0) {
         return;                                 /* edge not made yet */
+    }
+    /* Even a very fast HID release must wait for the delayed NC close. */
+    if (nc_running && (TIM5->DIER & TIM_DIER_CC3IE)) {
+        if (eng.press || xa_tdiff(now, eng.deadline) >= 0) finish("nc_timing");
+        return;
     }
     if (!eng.measure) {
         advance(false);
@@ -483,7 +635,7 @@ static void engine_auto(void)
         return;
     }
     if (found == 1) {
-        uint32_t caps[RING], extis[RING];
+        uint32_t *caps = caps_buf, *extis = extis_buf;
         unsigned nc = cfg.sense_a0 ? ring_since(&cap_ring, eng.cap0, caps) : 0;
         if (cap_overrun != eng.overrun0) nc = 0;
         unsigned ne = cfg.sense_d12 ? ring_since(&exti_ring, eng.exti0, extis) : 0;
@@ -516,7 +668,7 @@ static void engine_selftest(void)
     if (xa_tdiff(now, eng.t_oc + window + xa_us_to_ticks(100)) < 0) {
         return;
     }
-    uint32_t caps[RING], extis[RING];
+    uint32_t *caps = caps_buf, *extis = extis_buf;
     unsigned nc = ring_since(&cap_ring, eng.cap0, caps);
     if (cap_overrun != eng.overrun0) nc = 0;
     unsigned ne = ring_since(&exti_ring, eng.exti0, extis);
@@ -564,6 +716,15 @@ static void engine_poll(void)
     if (eng.st == ST_IDLE) {
         return;
     }
+    /* auto runs only: a self test is bounded (at most 2 x 10000 edges) and runs on the D5-A0
+     * jumper with the mouse disconnected */
+    if (!eng.selftest && xa_host_lost(now_ms(), host_rx_ms, cfg.host_timeout_ms)) {
+        /* the PC is gone (page closed, cable pulled, sleep): stop pressing at once and leave
+         * D5 fully undriven (input mode) until the next run sets it up again */
+        finish("host_lost");
+        pin_hiz(ARDUINO_D5_GPIO_Port, ARDUINO_D5_Pin);
+        return;
+    }
     if (eng.selftest) {
         engine_selftest();
     } else {
@@ -571,11 +732,112 @@ static void engine_poll(void)
     }
 }
 
+/* ---- manual presses (hand on the button, A0 sense line) ------------------------------------ */
+
+#define MANUAL_QUIET_TICKS xa_us_to_ticks(10000)  /* contact bounce ends; hands are slower */
+
+static volatile bool man_clear;
+static xa_stats_t man_press, man_release;
+static uint32_t man_overrun_seen;
+static uint32_t man_caps[RING];
+static char man_line[256];
+
+bool xa_manual_edge(uint32_t ts_hr, uint8_t pressed)
+{
+    if (engine_active || !cfg.sense_a0) {
+        return false;
+    }
+    if (man_clear) {
+        man_clear = false;
+        xa_stats_reset(&man_press);
+        xa_stats_reset(&man_release);
+    }
+    uint32_t max = xa_us_to_ticks(cfg.timeout_us);
+    /* the previous change bounds this one; before any, only the age limit does */
+    uint32_t t_after = btn_changes >= 2u ? btn_prev_hr : ts_hr - max - 1u;
+
+    taskENTER_CRITICAL();
+    uint32_t h = cap_ring.head;
+    uint32_t n = h < RING ? h : RING;
+    for (uint32_t i = 0; i < n; i++) {
+        man_caps[i] = cap_ring.t[(h - n + i) & (RING - 1u)];
+    }
+    uint32_t overrun = cap_overrun;
+    taskEXIT_CRITICAL();
+
+    if (overrun != man_overrun_seen) {
+        man_overrun_seen = overrun;          /* a capture was lost: the start may be missing */
+        return false;
+    }
+    /* nothing since t_after was dropped when the ring never wrapped or its oldest entry is
+     * not newer than t_after */
+    bool complete = h <= RING || (n > 0 && xa_tdiff(man_caps[0], t_after) <= 0);
+    uint32_t ref;
+    if (!xa_manual_ref(man_caps, (unsigned)n, complete, t_after, ts_hr, MANUAL_QUIET_TICKS, max,
+                       &ref)) {
+        return false;                        /* the legacy D12 path may still measure it */
+    }
+    uint32_t lat = (uint32_t)xa_tdiff(ts_hr, ref);
+    xa_stats_t *s = pressed ? &man_press : &man_release;
+    xa_stats_add(s, lat);
+
+    xa_edge_line_t e = {0};
+    e.press = pressed != 0;
+    e.trial = s->n;
+    e.count = s->n;
+    e.latency_ticks = lat;
+    e.avg_ticks = xa_stats_mean(s);
+    e.sd_ticks = xa_stats_sd(s);
+    e.ref = XA_REF_CAP;
+    uint32_t period = sof_period;
+    if (period) {
+        e.phase_valid = true;
+        e.phase_ticks = xa_phase(ref, sof_last, period);
+    }
+    xa_poll_t p;
+    poll_fields(&p);
+    if (xa_fmt_edge_line(man_line, sizeof(man_line), &e, &p) > 0) {
+        vcp_writestr(man_line);
+    }
+    xlat_auto_publish((lat + XA_TICKS_PER_US / 2u) / XA_TICKS_PER_US,
+                      pressed ? LATENCY_GPIO_TO_USB_PRESS : LATENCY_GPIO_TO_USB_RELEASE);
+    return true;
+}
+
+/* ---- probe: is the switch line fit for direct drive? (drives nothing) ---------------------- */
+
+static bool a0_high(void)
+{
+    return (ARDUINO_A0_GPIO_Port->IDR & ARDUINO_A0_Pin) != 0;
+}
+
+static void probe(void)
+{
+    if (engine_active) {
+        err("busy");
+        return;
+    }
+
+    xa_probe_t pr = {0};
+    pr.mouse = xlat_initialized && xlat_get_button_location()->found;
+    uint32_t head0 = cap_ring.head, over0 = cap_overrun;
+    for (int i = 0; i < 200; i++) {            /* 200 ms, one sample per RTOS tick */
+        pr.samples++;
+        pr.high += a0_high() ? 1u : 0u;
+        rx_poll();
+        osDelay(1);
+    }
+    pr.edges = (cap_ring.head - head0) + (cap_overrun - over0);
+    if (xa_fmt_probe(line, sizeof(line), &pr) > 0) {
+        say(line);
+    }
+}
+
 /* ---- commands ----------------------------------------------------------------------------- */
 
 int xa_status_fields(char *buf, size_t n)
 {
-    char c[200], a[16], b[16];
+    char c[256], a[16], b[16];
     xa_fmt_config(c, sizeof(c), &cfg);
     if (cal_press >= 0) {
         xa_fmt_us_signed(a, sizeof(a), cal_press);
@@ -586,7 +848,7 @@ int xa_status_fields(char *buf, size_t n)
     }
     char frame[16];
     xa_fmt_us(frame, sizeof(frame), sof_period);
-    return snprintf(buf, n, ";fw=%s-%s;auto=%s;%s;out=D5;sense=A0;cal_press_us=%s;cal_release_us=%s;frame_us=%s",
+    return snprintf(buf, n, ";fw=%s-%s;auto=%s;%s;out=D5;nc=D6;sense=A0;cal_press_us=%s;cal_release_us=%s;frame_us=%s",
                     XA_FW_NAME, XA_FW_VERSION,
                     engine_active ? (eng.selftest ? "selftest" : "running") : "idle",
                     c, a, b, frame);
@@ -598,7 +860,13 @@ static void handle(const char *cmdline, void (*legacy)(const char *line))
     const char *bad;
     switch (c.kind) {
         case XA_CMD_NONE:
+            if (strcmp(cmdline, "CLEAR") == 0) {
+                man_clear = true;              /* manual A0 statistics restart with the page's */
+            }
             legacy(cmdline);
+            break;
+        case XA_CMD_PROBE:
+            probe();
             break;
         case XA_CMD_START:
             start_auto(cfg.trials);
@@ -628,6 +896,7 @@ static void handle(const char *cmdline, void (*legacy)(const char *line))
                 break;
             }
             if (xa_config_apply(&cfg, c.args, &bad) != 0) {
+                /* out_mode=opto (push-pull) is refused here: ERR;cfg;at=out_mode=opto */
                 snprintf(line, sizeof(line), "ERR;cfg;at=%.24s\r\n", bad ? bad : "");
                 say(line);
                 break;
@@ -668,6 +937,7 @@ static void rx_poll(void)
             return;
         }
         char ch = (char)(u->RDR & 0xFFu);
+        host_rx_ms = now_ms();
         if (ch == '\r' || ch == '\n') {
             if (rx_len > 0 && cmd_head - cmd_tail < CMD_Q) {
                 memcpy(cmd_q[cmd_head % CMD_Q], rx_buf, rx_len);
@@ -686,6 +956,7 @@ static void rx_poll(void)
 void xa_task(void (*legacy)(const char *line))
 {
     xa_config_default(&cfg);
+    d5_setup(cfg.out_mode);
     for (;;) {
         rx_poll();
         while (cmd_tail != cmd_head) {

@@ -11,6 +11,10 @@
  *   statistics          Welford mean and population SD, chi-square of the phase histogram
  *   HID                 button bit at any bit position, report ID byte
  *   DUT strings         product/manufacturer that repeat the serial
+ *   direct drive        open drain only (released = Hi-Z, no push-pull path, opto refused),
+ *                       host watchdog (silent host stops a run, never disabled),
+ *                       D6 NC hold timing (break before make), PROBE verdicts
+ *   manual presses      A0 reference of a hand press: bounce bursts, previous change, ring loss
  *   output              per-edge, miss, summary and self-test lines (golden file shared with the
  *                       web/benchmark-legacy parser test), commands, configuration
  */
@@ -118,7 +122,7 @@ static void test_config_and_delay(void)
     char b[256];
     xa_config_default(&c);
     xa_fmt_config(b, sizeof(b), &c);
-    CHECK_STR(b, "trials=1010;hold_us=40000;gap_us=60000;jitter_us=20000;timeout_us=200000;window_us=2000;drive_d11=1;sense_a0=1;sense_d12=1");
+    CHECK_STR(b, "trials=1010;hold_us=40000;gap_us=60000;jitter_us=20000;timeout_us=200000;window_us=2000;drive_d11=1;sense_a0=1;sense_d12=1;out_mode=direct;nc_d6=0;nc_lead_us=200;host_timeout_ms=3000");
 
     /* delays: [base, base + jitter) in ticks, mean in the middle */
     xa_rng_t r;
@@ -260,6 +264,166 @@ static void test_ref(void)
     CHECK(r.kind == XA_REF_CAP && r.t == 0x100u && xa_tdiff(rep2, r.t) == 5000 - 0x200);
 
     CHECK(strcmp(xa_ref_name(XA_REF_CAP), "cap") == 0 && strcmp(xa_ref_name(XA_REF_OC), "oc") == 0);
+}
+
+static void test_direct(void)
+{
+    xa_config_t c;
+    xa_config_default(&c);
+    /* the default can never push the switch line high: open drain, released = Hi-Z */
+    CHECK(c.out_mode == XA_OUT_DIRECT);
+    xa_pin_plan_t p = xa_pin_plan(c.out_mode);
+    CHECK(p.open_drain && !p.pressed_pin_high && p.idle_hiz);
+    /* there is no push-pull plan for any mode value */
+    for (uint32_t m = 0; m < 4; m++) {
+        p = xa_pin_plan(m);
+        CHECK(p.open_drain && !p.pressed_pin_high && p.idle_hiz);
+    }
+    /* a zeroed config (static storage before the task starts) is the direct mode too */
+    xa_config_t z;
+    memset(&z, 0, sizeof(z));
+    CHECK(xa_pin_plan(z.out_mode).open_drain);
+    CHECK(XA_OUT_DIRECT == 0);
+
+    /* the 1.2.0 push-pull opto drive is gone: refused, nothing changes */
+    CHECK(xa_config_set(&c, "out_mode", "opto") == -2 && c.out_mode == XA_OUT_DIRECT);
+    CHECK(strcmp(xa_out_name(c.out_mode), "direct") == 0);
+    CHECK(xa_config_set(&c, "out_mode", "1") == -2 && c.out_mode == XA_OUT_DIRECT);
+    CHECK(xa_config_set(&c, "out_mode", "") == -2);
+    CHECK(xa_config_set(&c, "out_mode", "direct") == 0 && c.out_mode == XA_OUT_DIRECT);
+    CHECK(xa_config_set(&c, "nc_d6", "1") == 0 && c.nc_d6 == 1);
+    CHECK(xa_config_set(&c, "nc_d6", "2") == -2);
+    CHECK(xa_config_set(&c, "nc_lead_us", "19") == -2 && xa_config_set(&c, "nc_lead_us", "1001") == -2);
+    CHECK(xa_config_set(&c, "nc_lead_us", "500") == 0 && c.nc_lead_us == 500);
+    const char *bad;
+    xa_config_t before = c;
+    CHECK(xa_config_apply(&c, "nc_d6=0 out_mode=opto", &bad) == -2);       /* all or nothing */
+    CHECK(memcmp(&c, &before, sizeof(c)) == 0 && strncmp(bad, "out_mode", 8) == 0);
+    CHECK(xa_config_apply(&c, "out_mode=opto confirm=1", &bad) != 0 && c.out_mode == XA_OUT_DIRECT);
+    CHECK(xa_config_apply(&c, "out_mode=direct nc_d6=0", &bad) == 0 && c.out_mode == XA_OUT_DIRECT && !c.nc_d6);
+
+    /* host watchdog: 3 s default, 1-60 s, cannot be turned off */
+    xa_config_t d;
+    xa_config_default(&d);
+    CHECK(d.host_timeout_ms == 3000);
+    CHECK(xa_config_set(&d, "host_timeout_ms", "0") == -2 && d.host_timeout_ms == 3000);
+    CHECK(xa_config_set(&d, "host_timeout_ms", "999") == -2);
+    CHECK(xa_config_set(&d, "host_timeout_ms", "60001") == -2);
+    CHECK(xa_config_set(&d, "host_timeout_ms", "60000") == 0 && d.host_timeout_ms == 60000);
+    CHECK(xa_config_apply(&d, "host_timeout_ms=1000", &bad) == 0 && d.host_timeout_ms == 1000);
+    CHECK(!xa_host_lost(1000, 0, 3000));
+    CHECK(!xa_host_lost(2999, 0, 3000));
+    CHECK(xa_host_lost(3000, 0, 3000));
+    CHECK(xa_host_lost(100000, 5000, 3000));
+    /* across the 32-bit ms wrap (49.7 days) */
+    CHECK(!xa_host_lost(500u, 0xFFFFFFFFu - 1000u, 3000));
+    CHECK(xa_host_lost(2500u, 0xFFFFFFFFu - 1000u, 3000));
+    /* the page's 1 s STATUS keeps it alive */
+    uint32_t last = 0;
+    bool lost = false;
+    for (uint32_t t = 0; t < 600000; t += 10) {
+        if (t % 1000 == 0) last = t;
+        lost |= xa_host_lost(t, last, 3000);
+    }
+    CHECK(!lost);
+
+    /* NC hold: let go before the NO press, taken again after the NO release (incl. the wrap) */
+    uint32_t lead = xa_us_to_ticks(200), t = 1000000;
+    CHECK(xa_tdiff(t, xa_nc_time(t, true, lead)) == (int32_t)lead);
+    CHECK(xa_tdiff(xa_nc_time(t, false, lead), t) == (int32_t)lead);
+    CHECK(xa_tdiff(5u, xa_nc_time(5u, true, lead)) == (int32_t)lead);
+    /* the press is never scheduled closer than 2 ms and the lead is at most 1 ms: the NC
+     * release time is always ahead of "now" when it is written */
+    CHECK(xa_us_to_ticks(1000) < xa_us_to_ticks(2000));
+
+    /* self test through an open-drain D5: the release rises through the A0 pull-up */
+    xa_selftest_t st;
+    memset(&st, 0, sizeof(st));
+    st.n = 1;
+    xa_stats_reset(&st.rise);
+    xa_stats_reset(&st.fall);
+    xa_stats_reset(&st.exti);
+    xa_stats_add(&st.rise, 5);
+    xa_stats_add(&st.fall, 300);                                 /* 3 us */
+    CHECK(!xa_selftest_pass(&st, xa_us_to_ticks(2000)));         /* push-pull: too slow */
+    st.open_drain = true;
+    CHECK(xa_selftest_pass(&st, xa_us_to_ticks(2000)));
+    xa_stats_add(&st.rise, 150);                                 /* the pulled-down edge is not */
+    CHECK(!xa_selftest_pass(&st, xa_us_to_ticks(2000)));
+    xa_stats_reset(&st.rise);
+    xa_stats_add(&st.rise, 5);
+    xa_stats_add(&st.fall, 501);
+    CHECK(!xa_selftest_pass(&st, xa_us_to_ticks(2000)));
+    char b[640];
+    CHECK(xa_fmt_selftest(b, sizeof(b), &st, xa_us_to_ticks(2000)) > 0);
+    CHECK(strncmp(b, "SELFTEST;path=direct;out=od;", 28) == 0);
+
+    /* PROBE: read-only verdicts */
+    xa_probe_t pr = {200, 200, 0, true, false};
+    CHECK(xa_probe_verdict(&pr) == XA_PROBE_OK);
+    CHECK(xa_fmt_probe(b, sizeof(b), &pr) > 0);
+    CHECK_STR(b, "PROBE;samples=200;high=200;edges=0;weak=0;verdict=ok\r\n");
+    pr.weak = true;                           /* still ok: an MCU pull-up is weak by nature */
+    CHECK(xa_probe_verdict(&pr) == XA_PROBE_OK);
+    pr.high = 0;
+    pr.weak = false;
+    CHECK(xa_probe_verdict(&pr) == XA_PROBE_LOW);
+    pr.high = 120;                            /* a scanned matrix: the level keeps moving */
+    CHECK(xa_probe_verdict(&pr) == XA_PROBE_ACTIVE);
+    pr.high = 200;
+    pr.edges = 3;                             /* edges with nobody touching it */
+    CHECK(xa_probe_verdict(&pr) == XA_PROBE_ACTIVE);
+    CHECK(xa_fmt_probe(b, sizeof(b), &pr) > 0 && strstr(b, "verdict=active") != NULL);
+    pr.mouse = false;
+    CHECK(xa_probe_verdict(&pr) == XA_PROBE_NO_MOUSE);
+    CHECK(xa_fmt_probe(b, 10, &pr) == -1);
+    CHECK(xa_parse_command("PROBE").kind == XA_CMD_PROBE);
+    CHECK(xa_parse_command("PROBE 1").kind == XA_CMD_BAD);
+}
+
+static void test_manual(void)
+{
+    const uint32_t us = XA_TICKS_PER_US;
+    const uint32_t Q = xa_us_to_ticks(10000), MAX = xa_us_to_ticks(200000);
+    uint32_t ref = 0;
+
+    /* press at T bounces for 1.5 ms; the report comes 1.2 ms after T: the first edge */
+    uint32_t T = 50000000;
+    uint32_t press[] = {T, T + 40 * us, T + 90 * us, T + 700 * us, T + 1500 * us};
+    uint32_t rep = T + 1200 * us;
+    CHECK(xa_manual_ref(press, 5, true, T - MAX, rep, Q, MAX, &ref) && ref == T);
+    /* edges after the report are not causes; none before it: nothing */
+    CHECK(!xa_manual_ref(press, 5, true, T - MAX, T - 1, Q, MAX, &ref));
+
+    /* the release 120 ms later: the press bounce tail after the press report is a different
+     * burst, so the release reference is its own first edge */
+    uint32_t R = T + 120000 * us;
+    uint32_t both[] = {T, T + 40 * us, T + 1500 * us, T + 2600 * us, R, R + 30 * us, R + 400 * us};
+    CHECK(xa_manual_ref(both, 7, true, rep, R + 900 * us, Q, MAX, &ref) && ref == R);
+
+    /* only the previous change bounds it: an old burst before it is ignored */
+    CHECK(!xa_manual_ref(both, 3, true, rep + 2000 * us, R + 900 * us, Q, MAX, &ref));
+
+    /* too old for the age limit (no edge within 200 ms before the report) */
+    uint32_t old[] = {T};
+    CHECK(!xa_manual_ref(old, 1, true, T - MAX, T + MAX + 1, Q, MAX, &ref));
+    CHECK(xa_manual_ref(old, 1, true, T - MAX, T + MAX, Q, MAX, &ref) && ref == T);
+
+    /* ring lost older edges and the burst reaches the oldest kept one: start unknown */
+    CHECK(!xa_manual_ref(press, 5, false, T - MAX, rep, Q, MAX, &ref));
+    /* ... but a quiet gap before the burst proves it complete */
+    uint32_t gap[] = {T - 50000 * us, T, T + 40 * us};
+    CHECK(xa_manual_ref(gap, 3, false, T - MAX, T + 900 * us, Q, MAX, &ref) && ref == T);
+
+    /* a burst that started before the previous change cannot be split: no reference */
+    uint32_t straddle[] = {T, T + 500 * us, T + 900 * us};
+    CHECK(!xa_manual_ref(straddle, 3, true, T + 100 * us, T + 1000 * us, Q, MAX, &ref));
+
+    /* across the counter wrap */
+    uint32_t W0 = 0xFFFFFF00u;
+    uint32_t wrap[] = {W0, W0 + 0x80, W0 + 0x200};
+    CHECK(xa_manual_ref(wrap, 3, true, W0 - 10, W0 + 0x400, Q, MAX, &ref) && ref == W0);
+    CHECK(!xa_manual_ref(NULL, 0, true, 0, 1, Q, MAX, &ref));
 }
 
 static void test_stats(void)
@@ -438,7 +602,7 @@ static void test_lines(void)
     xa_stats_add(&t.fall, 4);
     CHECK(xa_selftest_pass(&t, xa_us_to_ticks(2000)));
     CHECK(xa_fmt_selftest(b, sizeof(b), &t, xa_us_to_ticks(2000)) > 0);
-    CHECK_STR(b, "SELFTEST;path=direct;n=2;lost=0;rise_n=2;rise_avg_us=0.03;rise_sd_us=0.00;rise_min_us=0.03;rise_max_us=0.03;"
+    CHECK_STR(b, "SELFTEST;path=direct;out=pp;n=2;lost=0;rise_n=2;rise_avg_us=0.03;rise_sd_us=0.00;rise_min_us=0.03;rise_max_us=0.03;"
                  "fall_n=2;fall_avg_us=0.03;fall_sd_us=0.01;fall_min_us=0.02;fall_max_us=0.04;exti_n=0;res_ns=10;result=PASS\r\n");
     emit(b);
     xa_stats_add(&t.fall, 250);          /* 2.5 us on a direct jumper: something is wrong */
@@ -469,6 +633,8 @@ int main(int argc, char **argv)
     test_config_and_delay();
     test_phase();
     test_ref();
+    test_direct();
+    test_manual();
     test_stats();
     test_report_bit();
     test_serial_rule();

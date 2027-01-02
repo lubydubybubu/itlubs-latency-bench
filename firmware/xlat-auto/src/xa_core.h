@@ -20,7 +20,7 @@
 #define XA_TICK_HZ         100000000u   /* TIM5 clock: APB1 timer clock, prescaler 0 */
 #define XA_TICKS_PER_US    (XA_TICK_HZ / 1000000u)
 #define XA_FW_NAME         "itlubs-auto"
-#define XA_FW_VERSION      "1.2.0"
+#define XA_FW_VERSION      "1.3.0"
 
 /* ---- time ------------------------------------------------------------------------------- */
 
@@ -55,7 +55,35 @@ typedef struct {
     uint32_t drive_d11;     /* 1: also drive the legacy open-drain D11 trigger (mirror) */
     uint32_t sense_a0;      /* 1: use A0 captures as the reference (0 when A0 is not wired) */
     uint32_t sense_d12;     /* 1: use D12 EXTI stamps as the fallback reference */
+    uint32_t out_mode;      /* D5 drive: always XA_OUT_DIRECT (open drain); no push-pull mode */
+    uint32_t nc_d6;         /* 1: D6 holds a lifted NC contact low while released (SPDT) */
+    uint32_t nc_lead_us;    /* D6 lets NC go this long before the press, takes it after release */
+    uint32_t host_timeout_ms; /* a run stops when the host sent nothing for this long */
 } xa_config_t;
+
+/* D5 output mode. DIRECT: open drain, pressed = pulled low, released = high impedance; the pin
+ * can never drive anything high. It is the only mode: an optocoupler is wired low side
+ * (3V3 - 330 ohm - LED - D5) so it needs no push-pull output either. "out_mode=opto" (the
+ * 1.2.0 push-pull drive) is refused. */
+enum { XA_OUT_DIRECT = 0 };
+const char *xa_out_name(uint32_t mode);
+
+/* how the D5 pin is set up for a mode: output type and which pin level means "pressed" */
+typedef struct {
+    bool open_drain;
+    bool pressed_pin_high;   /* pin level while pressed (direct: low) */
+    bool idle_hiz;           /* released/idle leaves the line undriven */
+} xa_pin_plan_t;
+xa_pin_plan_t xa_pin_plan(uint32_t mode);
+
+/* D6 (NC hold) change times around a NO edge at t: break before make, like the real switch.
+ * press: NC let go at t - lead; release: NC held again at t + lead */
+uint32_t xa_nc_time(uint32_t t_no_edge, bool press, uint32_t lead_ticks);
+
+/* host watchdog: true when the host sent nothing for timeout_ms (ms counters, wrap safe). A
+ * run (auto or self test) is stopped then, so a board left powered without its PC never keeps
+ * pressing. The page sends STATUS every second while connected. */
+bool xa_host_lost(uint32_t now_ms, uint32_t last_rx_ms, uint32_t timeout_ms);
 
 void xa_config_default(xa_config_t *c);
 /* key=value setter. 0 = ok, -1 = unknown key, -2 = bad or out-of-range value (unchanged) */
@@ -87,6 +115,17 @@ typedef struct { uint32_t t; xa_ref_kind_t kind; } xa_ref_t;
 xa_ref_t xa_pick_ref(uint32_t t_oc, uint32_t t_report, uint32_t window_ticks,
                      const uint32_t *caps, unsigned ncaps,
                      const uint32_t *extis, unsigned nextis, int32_t cal_ticks);
+
+/*
+ * Manual (hand) presses with the A0 sense line: the reference of a button change reported at
+ * t_rep is the first capture of the last burst of sense edges before it. Only captures after
+ * t_after (the previous button change) and at most max_ticks before t_rep count; a burst is a
+ * run of captures less than quiet_ticks apart (contact bounce). caps are in time order and
+ * `complete` says no capture since t_after was dropped; when the burst reaches back to the
+ * oldest capture kept and earlier ones were dropped, its start is unknown: false.
+ */
+bool xa_manual_ref(const uint32_t *caps, unsigned ncaps, bool complete, uint32_t t_after,
+                   uint32_t t_rep, uint32_t quiet_ticks, uint32_t max_ticks, uint32_t *ref);
 
 /* ---- statistics ------------------------------------------------------------------------- */
 
@@ -184,6 +223,7 @@ typedef enum {
     XA_CMD_CAL_CLEAR,
     XA_CMD_CFG,         /* CFG k=v [k=v ...] ; CFG alone prints it */
     XA_CMD_AUTO,        /* AUTO : print the AUTO state line */
+    XA_CMD_PROBE,       /* PROBE : read-only look at the A0 sense line (no output is driven) */
     XA_CMD_BAD          /* an auto command with bad arguments: ERR line */
 } xa_cmd_kind_t;
 
@@ -204,6 +244,7 @@ int xa_fmt_config(char *buf, size_t n, const xa_config_t *c);
 
 typedef struct {
     bool opto;
+    bool open_drain;           /* D5 was open drain: the release rises through pull-ups only */
     uint32_t n;                /* edges per direction requested */
     xa_stats_t rise, fall;     /* output edge -> captured edge, ticks */
     uint32_t lost;             /* edges with no capture in the window */
@@ -211,9 +252,31 @@ typedef struct {
     xa_stats_t exti;           /* output edge -> EXTI stamp */
 } xa_selftest_t;
 
-/* direct loopback passes when nothing was lost and every delay is <= 1 us; the opto loopback
- * passes when nothing was lost and every delay is <= window */
+/* direct loopback passes when nothing was lost and every delay is <= 1 us (the release edge of
+ * an open-drain D5 rises through the A0 pull-up: <= 5 us); the opto loopback passes when
+ * nothing was lost and every delay is <= window */
 bool xa_selftest_pass(const xa_selftest_t *t, uint32_t window_ticks);
+
+/* ---- probe (is the switch line fit for direct drive?) ----------------------------------- */
+
+typedef struct {
+    uint32_t samples;        /* A0 level samples taken, outputs released */
+    uint32_t high;           /* of them high */
+    uint32_t edges;          /* A0 captures during the probe */
+    bool mouse;              /* a HID mouse is enumerated */
+    bool weak;               /* reserved for compatibility, passive PROBE leaves false */
+} xa_probe_t;
+
+typedef enum {
+    XA_PROBE_OK = 0,         /* steady high, no edges: a pulled-up switch line */
+    XA_PROBE_LOW,            /* steady low: pressed, the COM/GND side, or an active-high line */
+    XA_PROBE_ACTIVE,         /* edges or a mixed level while untouched: scanned matrix or noise */
+    XA_PROBE_NO_MOUSE        /* nothing enumerated: the line may be unpowered */
+} xa_probe_verdict_t;
+
+xa_probe_verdict_t xa_probe_verdict(const xa_probe_t *p);
+/* PROBE;samples=;high=;edges=;weak=0|1;verdict=ok|low|active|no_mouse */
+int xa_fmt_probe(char *buf, size_t n, const xa_probe_t *p);
 int xa_fmt_selftest(char *buf, size_t n, const xa_selftest_t *t, uint32_t window_ticks);
 
 #endif /* XA_CORE_H */
